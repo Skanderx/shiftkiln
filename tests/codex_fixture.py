@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Offline, deterministic child process. The test owns the executable and its directory."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).resolve().parent
+
+def send(data):
+    print(json.dumps(data), flush=True)
+
+def setting(name, default=""):
+    path = root / name
+    return path.read_text().strip() if path.exists() else default
+
+def note(event):
+    with (root / "calls").open("a") as f:
+        print(event, file=f)
+
+def wait_for_test():
+    deadline = time.monotonic() + 10
+    while (root / "wait").exists() and time.monotonic() < deadline:
+        time.sleep(.03)
+
+assert not {"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "GITHUB_TOKEN"}.intersection(os.environ)
+if sys.argv[1] == "app-server":
+    note("usage")
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        if method == "initialize":
+            result = {"userAgent":"codex"}
+        elif method == "initialized":
+            send({"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"}})
+            continue
+        elif method == "account/read":
+            assert request["params"]["refreshToken"] is False
+            result = {"requiresOpenaiAuth":True,"account":{"type":setting("account","chatgpt"),"planType":"plus"}}
+        elif method == "account/rateLimits/read":
+            if setting("pause_at") == "usage":
+                wait_for_test()
+            primary = {"usedPercent":int(setting("used","4")),"windowDurationMins":300,
+                       "resetsAt":int(setting("reset",str(int(time.time())+7200)))}
+            secondary = {"usedPercent":int(setting("week","30")),"windowDurationMins":10080,
+                         "resetsAt":int(time.time())+604800}
+            result = {"ordinaryUsageAllowed":True,"rateLimits":{"limitId":"codex","primary":primary,"secondary":secondary}}
+            if setting("mode") == "no_meters":
+                result = {}
+        else:
+            raise AssertionError("Unexpected request")
+        send({"id":request["id"],"result":result})
+    sys.exit(0)
+
+assert sys.argv[1] == "exec" and sys.argv[-1] == "-"
+assert "--ephemeral" in sys.argv and "--json" in sys.argv
+assert "--dangerously-bypass-approvals-and-sandbox" not in sys.argv
+role = sys.argv[sys.argv.index("--sandbox")+1]
+prompt = sys.stdin.read()
+assert "fixture task" in prompt
+assert "private-check-marker" not in prompt
+send({"type":"thread.started","thread_id":"local"})
+send({"type":"turn.started"})
+mode = setting("mode")
+if role == "workspace-write":
+    note("implement")
+    if setting("pause_at") == "implement":
+        wait_for_test()
+    if mode == "hard":
+        (root / "used").write_text("100")
+        send({"type":"turn.failed","error":{"message":"You've hit your usage limit."}})
+        sys.exit(1)
+    if mode == "crash":
+        sys.exit(9)
+    target = Path("example.txt")
+    if mode == "fail_once" and "check failed" not in prompt.lower():
+        target.write_text("red")
+    elif mode == "fail_check":
+        target.write_text("red")
+    elif mode != "noop":
+        with target.open("a") as out:
+            out.write("green\n")
+    if mode == "wait_review":
+        (root / "used").write_text("85")
+    answer = "Implemented the example"
+elif role == "read-only":
+    note("review")
+    assert "--output-schema" in sys.argv
+    assert Path("example.txt").read_text().endswith("green\n")
+    if mode == "hard_review":
+        (root / "used").write_text("100")
+        send({"type":"turn.failed","error":{"message":"You've hit your usage limit."}})
+        sys.exit(1)
+    if mode == "review_edit":
+        Path("example.txt").write_text("drift")
+    answer = json.dumps({"verdict":"revise" if mode=="revise" else "approve","summary":"Review findings"})
+    if mode == "malformed":
+        answer = "approved"
+else:
+    raise AssertionError("Unexpected permission mode")
+send({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":answer}})
+send({"type":"turn.completed","usage":{}})

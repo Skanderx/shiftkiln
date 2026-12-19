@@ -1,0 +1,393 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use serde_json::json;
+use shiftkiln::{Schedule, State, Status, Store, Task, Worker, local_time, now};
+use std::{
+    io::{self, Read},
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "A local queue for coding tasks. Run checks and review on isolated Git branches.",
+    after_help = "First run: init --check 'cargo test'  →  add 'Fix the parser'  →  resume  →  run\nThe desktop app also runs the worker. Use --json for scripts and agents."
+)]
+struct Cli {
+    /// Private queue directory. Defaults to the per-user data directory.
+    #[arg(long, global = true, env = "SHIFTKILN_HOME")]
+    home: Option<PathBuf>,
+    /// Print a single JSON value. Errors use stderr and a nonzero exit code.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Register a trusted Git repository and the command that verifies changes.
+    Init {
+        #[arg(default_value = ".")]
+        repo: PathBuf,
+        /// One executable with arguments, e.g. 'cargo test --locked'.
+        #[arg(long)]
+        check: String,
+        /// Optional shorter check to catch failures before the full suite.
+        #[arg(long)]
+        quick: Option<String>,
+    },
+    /// Queue a task. The title doubles as the instructions when --prompt is omitted.
+    Add {
+        title: String,
+        /// Task details and acceptance criteria. Use - to read from stdin.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Registered repository. Required if there is more than one.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Idempotency key unique within a repository.
+        #[arg(long)]
+        key: Option<String>,
+        /// Start from the approved commit of another task in this repository.
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Show the worker, queue, schedule and last measured usage.
+    Status,
+    /// List tasks in queue order, including held and finished tasks.
+    List,
+    /// Inspect one task, its check logs, branch and recent steps.
+    Show { id: u64 },
+    /// Allow the current step to finish and persist a pause across restarts.
+    Pause,
+    /// Clear manual pause and request a fresh preflight on the next model step.
+    Resume,
+    /// Set the daily local work window (22:00-07:00) or allow all hours (off).
+    Schedule { range: String },
+    /// Stop starting model calls when any usage window reaches this percent used.
+    Limit {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=100))]
+        percent: u8,
+    },
+    /// Ask the installed Codex CLI for current usage without starting a model.
+    Usage,
+    /// Requeue held work. A new note requests a fresh implementation and checks.
+    Retry {
+        id: u64,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Cancel queued or held work. Its files stay on disk.
+    Cancel { id: u64 },
+    /// Run a foreground worker. Respects the saved pause, schedule and usage limit.
+    Run {
+        /// Process at most one task, returning immediately at any wait.
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string(value)?)
+    } else {
+        println!("{}", message.as_ref())
+    }
+    Ok(())
+}
+
+fn summary(t: &Task, s: &State) -> serde_json::Value {
+    json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,
+        "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
+        "phase":t.phase,"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+}
+
+fn status(store: &Store, as_json: bool) -> Result<()> {
+    let s = store.read()?;
+    let v = s.overview(store.online()?, now());
+    let counts = |status| {
+        s.tasks
+            .iter()
+            .filter(|t| t.status == status && !s.is_active(t.id))
+            .count()
+    };
+    let (queued, held, done) = (
+        counts(Status::Queued),
+        counts(Status::Held),
+        counts(Status::Done),
+    );
+    let usage = usage_text(&s);
+    let hours = s
+        .schedule
+        .as_ref()
+        .map_or_else(|| "All hours".into(), Schedule::label);
+    let worker = if v.worker_online { "online" } else { "offline" };
+    let msg = format!(
+        "{} · {}\nWorker {worker} · {hours} local · Limit {}% used\n{usage}\n{queued} queued · {held} held · {done} done",
+        v.mode.label(),
+        v.reason,
+        s.limit
+    );
+    emit(
+        as_json,
+        &json!({"version":s.version,"worker":v,"paused":s.paused,"limit":s.limit,"schedule":s.schedule,
+        "usage":s.usage,"queued":queued,"held":held,"done":done,"active":s.active,"projects":s.projects}),
+        msg,
+    )
+}
+fn usage_text(s: &State) -> String {
+    let Some(u) = &s.usage else {
+        return "Usage unknown · run shiftkiln usage".into();
+    };
+    let rows = u
+        .windows
+        .iter()
+        .map(|m| {
+            let reset = m
+                .resets_at
+                .map(local_time)
+                .unwrap_or_else(|| "unknown".into());
+            format!("{} · {}% used · resets {reset}", m.name, m.used)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Codex · measured {}\n{rows}", local_time(u.checked_at))
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+fn execute(cli: Cli) -> Result<()> {
+    let store = Store::open(cli.home)?;
+    let j = cli.json;
+    match cli.command.unwrap_or(Action::Status) {
+        Action::Init { repo, check, quick } => {
+            let p = store.register(&repo, &check, quick.as_deref())?;
+            emit(
+                j,
+                &p,
+                format!(
+                    "Registered {} · Check with {}\nQueue work with shiftkiln add 'Task title'",
+                    p.root.display(),
+                    p.check
+                ),
+            )
+        }
+        Action::Add {
+            title,
+            prompt,
+            key,
+            after,
+            repo,
+        } => {
+            let details = match prompt.as_deref() {
+                Some("-") => {
+                    let mut text = String::new();
+                    io::stdin().take(32769).read_to_string(&mut text)?;
+                    ensure!(text.len() <= 32768, "Task description too long");
+                    text
+                }
+                Some(text) => text.into(),
+                None => title.clone(),
+            };
+            let t = store.enqueue(repo.as_deref(), &title, &details, key.as_deref(), after)?;
+            let s = store.read()?;
+            emit(
+                j,
+                &summary(&t, &s),
+                format!(
+                    "#{} · {} · {}\n{}",
+                    t.id,
+                    t.status.label(),
+                    t.title,
+                    s.overview(store.online()?, now()).reason
+                ),
+            )
+        }
+        Action::Status => status(&store, j),
+        Action::List => {
+            let s = store.read()?;
+            let mut lines = vec![];
+            for t in &s.tasks {
+                let state = if s.is_active(t.id) {
+                    "Running"
+                } else {
+                    t.status.label()
+                };
+                lines.push(format!(
+                    "#{}  {state:<10} {:<12} {} · {}",
+                    t.id,
+                    t.phase.label(),
+                    t.project.name(),
+                    t.title
+                ))
+            }
+            if lines.is_empty() {
+                lines.push("No tasks yet. Use shiftkiln add 'Task title'.".into())
+            }
+            emit(
+                j,
+                &s.tasks.iter().map(|t| summary(t, &s)).collect::<Vec<_>>(),
+                lines.join("\n"),
+            )
+        }
+        Action::Show { id } => {
+            let s = store.read()?;
+            let t = s.task(id)?;
+            let logs = store.logs(id);
+            let dir = store.worktree(id);
+            let events = s.events.iter().filter(|e| e.id == id).collect::<Vec<_>>();
+            let mut lines = vec![
+                format!(
+                    "#{} · {} · {}",
+                    id,
+                    t.title,
+                    if s.is_active(id) {
+                        "Running"
+                    } else {
+                        t.status.label()
+                    }
+                ),
+                format!(
+                    "{} · {} implementation {}",
+                    t.phase.label(),
+                    t.attempts,
+                    if t.attempts == 1 { "call" } else { "calls" }
+                ),
+                t.prompt.clone(),
+                format!(
+                    "Branch {}\nWorktree {}\nCheck logs {}",
+                    t.branch(),
+                    dir.display(),
+                    logs.display()
+                ),
+            ];
+            if !t.base.is_empty() {
+                lines.push(format!("Base {}", t.base));
+            } else if let Some(base) = &t.source_commit {
+                lines.push(format!("Base {base}"));
+            } else if let Some(parent) = t.after {
+                lines.push(format!("Builds on task #{parent}"));
+            }
+            if let Some(sha) = &t.commit {
+                lines.push(format!("Commit {sha}"))
+            }
+            for item in [&t.note, &t.implementation, &t.review, &t.local_failure] {
+                if !item.is_empty() {
+                    lines.push(item.clone())
+                }
+            }
+            for e in &events {
+                lines.push(format!(
+                    "{}  {}  {}s  {}",
+                    local_time(e.at),
+                    e.phase.label(),
+                    e.seconds,
+                    e.message
+                ))
+            }
+            // Agents only need the log directory. Avoid sending local check output to a model.
+            let mut task = serde_json::to_value(t)?;
+            if let Some(fields) = task.as_object_mut() {
+                fields.remove("local_failure");
+            }
+            emit(
+                j,
+                &json!({
+                    "task":task,
+                    "active":s.active.as_ref().filter(|a| a.id == id),
+                    "events":events,
+                    "branch":t.branch(),
+                    "worktree":dir,
+                    "logs":logs
+                }),
+                lines.join("\n"),
+            )
+        }
+        Action::Pause => {
+            store.set_paused(true)?;
+            status(&store, j)
+        }
+        Action::Resume => {
+            store.set_paused(false)?;
+            status(&store, j)
+        }
+        Action::Schedule { range } => {
+            store.set_schedule(if range == "off" {
+                None
+            } else {
+                Some(range.parse()?)
+            })?;
+            status(&store, j)
+        }
+        Action::Limit { percent } => {
+            store.set_limit(percent)?;
+            status(&store, j)
+        }
+        Action::Usage => {
+            let u = store.refresh()?;
+            emit(j, &u, usage_text(&store.read()?))
+        }
+        Action::Retry { id, note } => {
+            let t = store.retry(id, &note)?;
+            emit(
+                j,
+                &summary(&t, &store.read()?),
+                format!("Queued #{id} for retry."),
+            )
+        }
+        Action::Cancel { id } => {
+            let t = store.cancel(id)?;
+            emit(
+                j,
+                &summary(&t, &store.read()?),
+                format!("Cancelled #{id}. Files retained."),
+            )
+        }
+        Action::Run { once } => {
+            // SAFETY: the handler only sets a static atomic flag. The worker
+            // finishes its active step and releases its file lease normally.
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                unsafe {
+                    signal_hook_registry::register(signal, || STOP.store(true, Ordering::Relaxed))
+                }
+                .context("Could not register shutdown handler")?;
+            }
+            let w = Worker::acquire(store.clone())?;
+            if once {
+                w.once(&STOP)?;
+            } else {
+                if !j {
+                    status(&store, false)?;
+                    eprintln!("Watching the queue. Control-C stops after the current step.");
+                }
+                w.serve(&STOP)?;
+            }
+            drop(w);
+            status(&store, j)
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() && std::env::args_os().skip(1).any(|s| s == "--json") => {
+            eprintln!("{}", json!({"error":error.to_string().trim()}));
+            return std::process::ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
+    let j = cli.json;
+    if let Err(e) = execute(cli) {
+        let message = format!("{e:#}");
+        if j {
+            eprintln!("{}", json!({"error":message}));
+        } else {
+            eprintln!("shiftkiln: {message}");
+        }
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}

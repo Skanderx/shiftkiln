@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# First-time per-user installation. Leave any previous installation untouched.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app="$HOME/Applications/Shiftkiln.app"
+cli="$HOME/.local/bin/shiftkiln"
+for dest in "$app" "$cli"; do
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        echo "Already exists: $dest. See the upgrade instructions in README.md." >&2
+        exit 1
+    fi
+done
+scripts/package-macos
+mkdir -p "$HOME/Applications" "$HOME/.local/bin"
+ditto "${CARGO_TARGET_DIR:-$PWD/target}/Shiftkiln.app" "$app"
+codesign --verify --strict --deep "$app"
+ln -s "$app/Contents/MacOS/shiftkiln-cli" "$cli"
+printf 'Installed %s and %s\n' "$app" "$cli"
+printf 'Open Shiftkiln from Finder. The queue starts paused.\n'

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Local checks and public CI use the same offline provider fixture.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo fmt --all -- --check
+if [[ "$(uname -s)" == Darwin ]]; then
+    cargo clippy --locked --features ui-tests --all-targets -- -D warnings
+    cargo test --locked --features ui-tests
+    cargo build --locked --features desktop --bins
+else
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+    cargo build --locked --bin shiftkiln
+fi

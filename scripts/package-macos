@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ "$(uname -s)" == Darwin ]] || { echo 'This package requires macOS.' >&2; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --release --locked --features desktop --bins
+version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
+app="$CARGO_TARGET_DIR/Shiftkiln.app"
+contents="$app/Contents"
+icons="$CARGO_TARGET_DIR/Shiftkiln.iconset"
+mkdir -p "$icons" "$contents/MacOS" "$contents/Resources"
+xcrun swift scripts/icon.swift "$icons"
+iconutil -c icns "$icons" -o "$contents/Resources/Shiftkiln.icns"
+install -m 755 "$CARGO_TARGET_DIR/release/shiftkiln-app" "$contents/MacOS/Shiftkiln"
+install -m 755 "$CARGO_TARGET_DIR/release/shiftkiln" "$contents/MacOS/shiftkiln-cli"
+install -m 644 LICENSE "$contents/Resources/LICENSE"
+cat > "$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Shiftkiln</string>
+    <key>CFBundleDisplayName</key><string>Shiftkiln</string>
+    <key>CFBundleExecutable</key><string>Shiftkiln</string>
+    <key>CFBundleIdentifier</key><string>io.github.skanderx.shiftkiln</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleIconFile</key><string>Shiftkiln.icns</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$contents/Info.plist"
+codesign --force --sign - "$contents/MacOS/shiftkiln-cli"
+codesign --force --sign - "$app"
+codesign --verify --strict --deep "$app"
+printf 'Built %s\n' "$app"
