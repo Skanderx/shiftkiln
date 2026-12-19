@@ -2280,3 +2280,6 @@ fn parallel_limit_at_admission_preserves_the_other_branch_and_its_provider() {
 
 #[path = "queue/factory.rs"]
 mod factory_tests;
+
+#[path = "queue/audit.rs"]
+mod audit_tests;

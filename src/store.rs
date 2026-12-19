@@ -118,6 +118,15 @@ pub(crate) fn private_dir(dir: &Path) -> Result<()> {
 
 impl Store {
     pub fn open(home: Option<PathBuf>) -> Result<Self> {
+        Self::open_home(home, true)
+    }
+
+    /// Inspect without initializing a missing queue directory.
+    pub fn inspect(home: Option<PathBuf>) -> Result<Self> {
+        Self::open_home(home, false)
+    }
+
+    fn open_home(home: Option<PathBuf>, create: bool) -> Result<Self> {
         let home = match home.or_else(|| env::var_os("SHIFTKILN_HOME").map(PathBuf::from)) {
             Some(path) => path,
             None => {
@@ -134,7 +143,7 @@ impl Store {
             !home.as_os_str().is_empty(),
             "Use a dedicated directory for Shiftkiln"
         );
-        if !home.try_exists()? {
+        if create && !home.try_exists()? {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)

@@ -2,9 +2,27 @@
 
 Use the installed `shiftkiln` executable. It reads and writes the same queue as the desktop app. There is no daemon, port, MCP setup or agent session needed to submit or inspect a task.
 
-The owner registers each trusted repository, its checks and optional Try command, chooses the implementer and usage limits, and starts the worker. An agent that only needs to plan work should use `status`, `plan`, `list`, `show`, `stats` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
+The owner registers each trusted repository, its checks and optional Try command, chooses the implementer and usage limits, and starts the worker. An agent that only needs to plan work should use `audit`, `status`, `plan`, `list`, `show`, `stats` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
 
 Leave `try` and all review decisions to the human owner. Launch commands can execute project code. A private correction draft may contain information the owner has not agreed to send. Do not call `review ID preview` or confirm a draft from a planning agent.
+
+## Review an unexplained stop with Codex
+
+For a real investigation, give a separate reviewing agent read-only access and allow only `shiftkiln --json audit`. Keep operational data out of tests. Use this one-shot instruction for Codex.
+
+> Run `shiftkiln --json audit` once. Report only the class, reason code, task numbers, phases and suggested inspection step. Prioritize anomalies. Stop after that report. Do not poll, schedule another check, read task text, drafts or logs, inspect credentials, contact a provider, measure usage, start a worker, submit work, retry or change anything.
+
+The plain command `shiftkiln audit` shows the same findings. Both read one queue snapshot and observe the worker lock once. The lock can change between those observations. A successful command can include anomalies. A missing directory, invalid queue or failed inspection returns `audit_unavailable` and a nonzero exit code. Leave access and recovery decisions to the owner.
+
+| Class | How to interpret the snapshot |
+| --- | --- |
+| `idle` | `no_work` means there are no open tasks or claims to inspect. |
+| `wait` | `ready` can be normal for up to a minute while the worker sleeps. `queued`, `resource_busy`, `scheduled`, `provider_wait`, `paused` and `draining` reflect dispatch policy. Two claims can drain after pause or a change to single-task mode. |
+| `wait` | `running`, `usage_probe` and `deadline_cleanup` describe claimed work. Local checks and probes need no model deadline. Elapsed time alone cannot prove a stall. |
+| `wait` | `held`, `needs_input` and `awaiting_checks` leave decisions with the owner. `dependency`, `cancelled_dependency`, `approval` and `integration` identify a prerequisite, correction or combined-base gate. Preserve Git safeguards and human review. |
+| `offline` | `worker_offline` means dispatchable work has no observed worker. |
+| `recovery` | `offline_claim` means a recorded claim may need recovery. Have the owner inspect worker status. |
+| `anomaly` | `missing_task`, `claim_not_queued`, `claim_phase_mismatch` and `done_without_commit` identify inconsistent records. `check_conflict`, `git_conflict` and `provider_conflict` identify both claims on an exclusive resource. Refer the numbers to the owner. |
 
 ## Plan independent work first
 
@@ -73,6 +91,7 @@ A successful `--json` operation emits a single JSON value on stdout. Errors emit
 
 | Command | Result |
 | --- | --- |
+| `audit` | Redacted `findings` array. Each item has `class`, `reason`, nullable `task` and `phase`, nullable `related` and `related_phase`, and a fixed `next` inspection hint. |
 | `plan` | Open tasks and branches with `base`, `dependencies`, `factory`, `benchmark`, `after`, `waiting_for`, `waiting_on` and `state`. `ready` lists dependency-ready IDs with no known quota wait. `next_step` also checks pause, hours and available slots. It describes eligibility if the worker is running. |
 | `status` | `worker` has `mode`, `reason`, `next_at`, `task_id`, `provider` and `worker_online`. Top-level fields include `version`, `paused`, `implementer`, `reviewer`, `providers`, `schedule`, `queued`, `held`, `needs_input`, `done`, `active` and `projects`. |
 | `add`, `retry`, `cancel` | One summary with `id`, `title`, `project`, `key`, `after`, `status`, `phase`, `needs_input`, `implementer`, `reviewer`, `provider`, `waiting_on`, `attempts`, `commit` and `updated_at`. |
