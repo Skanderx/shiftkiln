@@ -41,7 +41,7 @@ pub struct Event {
     pub tokens: Option<Tokens>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionStats {
     pub attempts: usize,
     pub reviews: usize,
@@ -50,13 +50,13 @@ pub struct SessionStats {
     pub tokens: Option<Tokens>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Providers {
     pub codex: SessionStats,
     pub claude: SessionStats,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub steps: usize,
     pub legacy_steps: usize,
@@ -76,6 +76,14 @@ pub struct Stats {
 
 impl State {
     pub(crate) fn record(&mut self, event: Event) {
+        if let Some(b) = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == event.id)
+            .and_then(|t| t.benchmark.as_mut())
+        {
+            b.stats.observe(&event);
+        }
         if self.events.len() >= HISTORY_LIMIT {
             self.events.drain(..=self.events.len() - HISTORY_LIMIT);
         }
@@ -89,50 +97,60 @@ impl State {
             .iter()
             .filter(|e| id.is_none_or(|id| e.id == id))
         {
-            stats.steps += 1;
-            let ms = event
-                .elapsed_ms
-                .unwrap_or_else(|| event.seconds.saturating_mul(1000));
-            stats.elapsed_ms = stats.elapsed_ms.saturating_add(ms);
-            match event.outcome {
-                StepOutcome::Legacy => {
-                    stats.legacy_steps += 1;
-                    continue;
-                }
-                StepOutcome::Committed => stats.commits += 1,
-                StepOutcome::Revision => stats.revisions += 1,
-                StepOutcome::RevisionLimit => stats.revision_limits += 1,
-                StepOutcome::NeedsInput => stats.needs_input += 1,
-                StepOutcome::Limited => stats.limits += 1,
-                StepOutcome::Failed => stats.failures += 1,
-                StepOutcome::Interrupted => stats.interruptions += 1,
-                StepOutcome::Passed => {}
-            }
-            if matches!(event.phase, Phase::QuickCheck | Phase::Check) {
-                stats.checks += 1;
-                stats.check_ms = stats.check_ms.saturating_add(ms);
-                if matches!(
-                    event.outcome,
-                    StepOutcome::Revision | StepOutcome::RevisionLimit | StepOutcome::Failed
-                ) {
-                    stats.failed_checks += 1;
-                }
-            }
-            let sessions = match event.provider {
-                Some(Provider::Codex) => &mut stats.providers.codex,
-                Some(Provider::Claude) => &mut stats.providers.claude,
-                None => continue,
-            };
-            sessions.attempts += 1;
-            sessions.reviews += usize::from(event.phase == Phase::Review);
-            sessions.elapsed_ms = sessions.elapsed_ms.saturating_add(ms);
-            if let Some(tokens) = event.tokens {
-                sessions.reports += 1;
-                let sum = sessions.tokens.get_or_insert_default();
-                sum.input = sum.input.saturating_add(tokens.input);
-                sum.output = sum.output.saturating_add(tokens.output);
-            }
+            stats.observe(event);
         }
         stats
+    }
+}
+
+impl Stats {
+    fn observe(&mut self, event: &Event) {
+        let stats = self;
+        stats.steps += 1;
+        let ms = event
+            .elapsed_ms
+            .unwrap_or_else(|| event.seconds.saturating_mul(1000));
+        stats.elapsed_ms = stats.elapsed_ms.saturating_add(ms);
+        match event.outcome {
+            StepOutcome::Legacy => {
+                stats.legacy_steps += 1;
+                return;
+            }
+            StepOutcome::Committed => stats.commits += 1,
+            StepOutcome::Revision => stats.revisions += 1,
+            StepOutcome::RevisionLimit => stats.revision_limits += 1,
+            StepOutcome::NeedsInput => stats.needs_input += 1,
+            StepOutcome::Limited => stats.limits += 1,
+            StepOutcome::Failed => stats.failures += 1,
+            StepOutcome::Interrupted => stats.interruptions += 1,
+            StepOutcome::Passed => {}
+        }
+        if matches!(
+            event.phase,
+            Phase::QuickCheck | Phase::Check | Phase::Integration
+        ) {
+            stats.checks += 1;
+            stats.check_ms = stats.check_ms.saturating_add(ms);
+            if matches!(
+                event.outcome,
+                StepOutcome::Revision | StepOutcome::RevisionLimit | StepOutcome::Failed
+            ) {
+                stats.failed_checks += 1;
+            }
+        }
+        let sessions = match event.provider {
+            Some(Provider::Codex) => &mut stats.providers.codex,
+            Some(Provider::Claude) => &mut stats.providers.claude,
+            None => return,
+        };
+        sessions.attempts += 1;
+        sessions.reviews += usize::from(event.phase == Phase::Review);
+        sessions.elapsed_ms = sessions.elapsed_ms.saturating_add(ms);
+        if let Some(tokens) = event.tokens {
+            sessions.reports += 1;
+            let sum = sessions.tokens.get_or_insert_default();
+            sum.input = sum.input.saturating_add(tokens.input);
+            sum.output = sum.output.saturating_add(tokens.output);
+        }
     }
 }

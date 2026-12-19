@@ -1,11 +1,18 @@
 //! Shiftkiln's CLI and native app share the same queue, dispatch policy and worker.
 mod activity;
+mod capture;
 mod check;
 mod claude;
 mod codex;
+mod factory;
+pub use factory::{Assignment, Benchmark, Factory, ReplayPlan, Route};
 mod harness;
+mod hold;
+mod launch;
 mod model;
+pub use launch::Trial;
 mod provider;
+mod review;
 mod store;
 mod worker;
 mod worktree;
@@ -14,6 +21,7 @@ pub use activity::*;
 pub use harness::REVIEWER;
 pub use model::*;
 pub use provider::Meter;
+pub use review::*;
 pub use store::{Store, Submission};
 pub use worker::Worker;
 

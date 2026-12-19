@@ -4,6 +4,10 @@ A developer connects a trusted checkout, queues work, checks when the worker can
 
 This review covers first launch, Queue, Activity, Settings, Connect repository, New task and task detail in the English macOS app. It includes waiting, failure, confirmation and close states. The project uses GPUI, gpui-base, one light theme and a minimum window of 396 × 454 points. The [contributor instructions](../AGENTS.md), [plan](plan.md), [CLI contract](agent-cli.md) and [native exercise](../README.md#develop) define the conventions. All data here is synthetic. Frequency of use and time savings beyond counted interactions are assumptions.
 
+## Independent branches
+
+[Settings](interface/settings.png) lets the owner choose one task or up to two. [New task](interface/add.png) explains the independent branch default. The [queue with two active tasks](interface/parallel.png) names both steps and keeps Pause available. The native exercise switches the setting, saves it alongside a concurrent limit edit and renders both running and pausing states with synthetic data.
+
 ## What to borrow
 
 | Source | Observed decision | Effort saved and adaptation | Limit |
@@ -45,15 +49,20 @@ B takes more layout work and reserves less width for long titles during inspecti
 | [First launch](interface/welcome.png) | [Settings](interface/settings.png) | [Queue at minimum size](interface/queue-396.png) |
 | [Connect repository](interface/repository.png) | [New task](interface/add.png) | [Task and answer](interface/multiline.png) |
 | [Queue at full size](queue.png) | [Activity](activity.png) | [Reproduce the screens](../README.md#develop) |
+| [Try a commit](interface/try.png) | [Report a problem](interface/report.png) | [Run a human review](human-review.md) |
+| [Agent report](interface/agent-reply.png) | [Compact report](interface/agent-reply-320.png) | [How to continue](../README.md#when-a-task-stops) |
 
 ### Interaction changes
 
 The toolbar keeps Pause available while work is enabled. First launch has one main action, **Connect repository**. Once a task is waiting, **Resume** becomes the primary action on Queue. Work hours, reset times and deadlines share a local 24-hour strip. The workshop changes from daylight to moonlight when the worker waits for hours or quota. Its windows glow during a step. Each cone leans as its reading approaches the configured limit. Text gives the state, percentages, ages and times independently.
 
 - **Queue and task detail.** A question or held step opens directly from Queue. Held still lists all exceptions. A blank retry repeats the held step. Typing a multiline reply changes the button to **Send and restart**. Cancellation requires confirmation. At 920 points and above the source list stays beside the task. Below that, Back returns to the source list.
+- **Agent replies.** A question puts the decision and answer field first. A request for verification offers **Check existing edits** above the formatted report. The offline exercise verifies that the action stays visible at 320 and 850 points, copying preserves the Markdown and checking edits leaves a paused queue paused.
 - **Activity.** The [new view](activity.png) groups consecutive steps, keeps chronological order and divides recorded time among providers, checks and other work. When no steps exist, the next action depends on whether a project or task exists.
 - **Settings and Connect repository.** Usage limits have live comparisons against the last unexpired readings. The working-hours preview shares the worker’s clock rules. Cancelling a connection returns to the originating section. Reloading after a conflicting edit protects unsaved values. Repository trust, check permissions and optional failure hints appear before saving.
 - **New task.** The selected project is visible with its path and commands one selection away. Building on a task is optional. The footer keeps the recipients and submission action visible. If the default implementer changes, the existing recipient check still blocks submission until the draft uses the new default or the original default is restored.
+
+- **Finished work.** A successful worker result has its own human review. Try verifies the recorded commit before launching it. Checked steps, a saved guide and a private fix draft survive closing the app. The explicit Queue fix control is the only desktop path from a draft to a dependent task. A changed recipient disables that action until the draft is previewed again.
 
 ## Review after implementation
 
@@ -71,13 +80,18 @@ All five original findings were addressed. During verification a separate access
 
 ## Verification
 
-- `scripts/check` passed on macOS. Formatting, Clippy with warnings denied, 36 unit tests, 49 integration tests and the desktop and CLI binaries passed. The separate CLI-only run of `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` passed 32 unit and 49 integration tests. These suites overlap.
-- Build with `cargo build --locked --features ui-tests --example verify-ui`, then run `target/debug/examples/verify-ui target/screens --sweep`. With a custom Cargo target directory, use its `debug/examples` directory. The equivalent one-command run is in [Develop](../README.md#develop). The native Metal exercise passed with 123 captures at 14 window widths. The count represents scenes captured during interaction sequences.
+- `scripts/check` passed on macOS. Formatting, Clippy with warnings denied, three offline simulator tests, 36 unit tests, 57 integration tests and the desktop and CLI binaries passed. The separate CLI-only run of `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` passed 32 unit and 57 integration tests. These suites overlap.
+- Build with `cargo build --locked --features ui-tests --example verify-ui`, then run `target/debug/examples/verify-ui target/screens --sweep`. With a custom Cargo target directory, use its `debug/examples` directory. The equivalent one-command run is in [Develop](../README.md#develop). The native Metal exercise passed with 149 captures at 14 window widths. The count represents scenes captured during interaction sequences.
 - The main Queue and detail pass sampled 320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280 and 1440 points. Additional scenes covered 640, 840 and 1072. The two narrowest widths deliberately go below the Mac window minimum. Every captured button had a name, a target at least 24 points on each axis and horizontal bounds inside the window within one point. The first question action fit vertically throughout the main width pass.
 - On a fresh queue, open Activity, start a connection, go back and register a temporary checkout. Submit an incomplete form, toggle hint sharing and complete the connection by keyboard. Switch the implementer while drafting. Submission remains disabled until the new recipient is confirmed. A concurrent edit to an unrelated preference survives saving. A conflicting change leaves the stored hours intact and exposes Reload settings.
 - Open a held question in one selection. Type a multiline answer. Try to navigate, keep editing, then explicitly discard. Test an actual retry, a cancelled task with two-step confirmation, opening a prerequisite and going back, and closing with unsaved work. In a queue of 52 tasks and 10 repositories, load more, inspect tasks 52 and 51 and press Escape. The original row returned to the same coordinates.
 - Inspect work outside scheduled hours, quota waits, active and pausing workers, a blocked provider, an imminent deadline, a failed check and closing the app. The fixture uses an isolated worker lease. Only the empty close exercise starts an idle worker. Real queue data and live provider calls are excluded. Tests cover overnight hours, spring and autumn clock changes, stale readings and incomplete token totals.
 
-**Not verified** — Manual VoiceOver output, macOS display zoom, the Finder folder picker and live subscription accounts. The tests use typed paths, synthetic readings and an offscreen renderer at 2× scale. The reviewed app uses one light theme and English copy.
+- At 320, 396, 920 and 1280 points, inspect a real temporary task commit, check and accept it, restart, report a failed step, edit and discard the draft. At 1100 points, prefill an iOS launch command, use `/bin/pwd` to verify the actual launch directory, attach an image from the test clipboard, reject a changed implementer, confirm an edited draft and reuse the guide on an independent task. Failure and Stop use harmless local programs. The fixture never starts Simulator.
+- A separate manual smoke test used a disposable SwiftUI project and a new iPhone 17 simulator. The launched screen showed the task revision. Both Git checkouts stayed clean. The temporary simulator was removed.
+
+**Project workflows.** Run `verify-ui` with `--factory-only` to open a synthetic repository, review and activate its definition, preview a case and queue it while paused. The exercise checks that the preview creates no tasks, submits a separate task with the selected gate and opens the recorded trial at 320 points. The full sweep includes this path.
+
+**Not verified** — Manual VoiceOver output, macOS display zoom, the Finder folder and screenshot pickers, physical phones and live subscription accounts. The tests use typed paths, synthetic readings and an offscreen renderer at 2× scale. The reviewed app uses one light theme and English copy.
 
 **Approve** for the inspected scope. No high-severity finding remains.

@@ -66,8 +66,8 @@ impl Panel {
     fn navigation(&self, width: f32, cx: &Context<Self>) -> Div {
         let compact = width < 675.;
         let screen = match self.screen {
-            Screen::Detail(_) => self.origin(),
-            Screen::Repository => Screen::Settings,
+            Screen::Detail(_) | Screen::Feedback | Screen::Launcher => self.origin(),
+            Screen::Repository | Screen::Factory => Screen::Settings,
             Screen::Add => Screen::Queue,
             s => s,
         };
@@ -323,34 +323,46 @@ impl Panel {
             .tasks
             .iter()
             .filter(|t| t.status == Status::Held)
-            .max_by_key(|t| (t.blocker.is_some(), t.updated_at))
+            .max_by_key(|t| (t.needs_input(), t.updated_at))
     }
 
     fn attention(&self, width: f32, cx: &Context<Self>) -> Option<gpui_base::Button> {
         let t = self.attention_task()?;
         let compact = width < 640.;
-        let (id, name, reason, action, symbol) = if let Some(b) = &t.blocker {
-            (
-                "question",
-                format!("{} asks  ·  #{}", b.provider.label(), t.id),
-                b.reason.as_str(),
-                "Answer",
-                ANSWER,
-            )
-        } else {
-            (
-                "attention",
-                format!("{} held  ·  #{}", t.phase.label(), t.id),
-                t.note
-                    .lines()
-                    .next()
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or(&t.title),
-                "Inspect",
-                ALERT,
-            )
-        };
-        let summary = bold(reason.to_owned(), 14., INK).truncate();
+        let (id, name, reason, action, symbol) =
+            if let Some(b) = t.blocker.as_ref().filter(|_| t.needs_input()) {
+                (
+                    "question",
+                    format!("{} asks  ·  #{}", b.provider.label(), t.id),
+                    b.message(),
+                    "Answer",
+                    ANSWER,
+                )
+            } else if t.can_check_edits() {
+                (
+                    "attention",
+                    format!("Awaiting checks  ·  #{}", t.id),
+                    "Shiftkiln can test the edits.",
+                    "Inspect",
+                    ALERT,
+                )
+            } else {
+                (
+                    "attention",
+                    format!("{} held  ·  #{}", t.phase.label(), t.id),
+                    t.blocker
+                        .as_ref()
+                        .map_or(t.note.as_str(), |b| b.message())
+                        .lines()
+                        .next()
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or(&t.title),
+                    "Inspect",
+                    ALERT,
+                )
+            };
+        let reason = replies::preview(reason);
+        let summary = bold(reason.clone(), 14., INK).truncate();
         let link = row()
             .gap(px(6.))
             .flex_none()
@@ -422,9 +434,7 @@ impl Panel {
         let compact = width < 800.;
         for (i, t) in tasks.iter().take(self.per_page).enumerate() {
             let active = self.state.is_active(t.id) && self.online;
-            let dependency = t
-                .after
-                .filter(|id| self.state.task(*id).is_ok_and(|p| p.status != Status::Done));
+            let dependency = self.state.dependency_wait(t);
             let waiting = self.state.waiting_on(t, at);
             let (status, ink) = match t.status {
                 Status::Queued if active => ("Running", RUST),
@@ -432,13 +442,21 @@ impl Panel {
                 Status::Queued if dependency.is_some() || waiting.is_some() => ("Waiting", AMBER),
                 Status::Queued if next == Some(t.id) => ("Next", TEAL),
                 Status::Queued => ("Queued", MUTED),
+                Status::Done if t.commit.is_some() => (
+                    t.human.status().label(),
+                    if t.human.draft.is_some() { AMBER } else { TEAL },
+                ),
                 Status::Done => ("Done", TEAL),
                 Status::Cancelled => ("Cancelled", MUTED),
-                Status::Held if t.blocker.is_some() => ("Needs input", AMBER),
+                Status::Held if t.blocker.is_some() => (t.status_label(false), AMBER),
                 Status::Held => ("Held", RED),
             };
-            let detail = if let Some(parent) = dependency {
-                format!("After #{parent}")
+            let detail = if let Some((parent, reason)) = dependency {
+                match reason {
+                    "approval" => format!("Approve #{parent}"),
+                    "integration" => "Combine branches".to_string(),
+                    _ => format!("After #{parent}"),
+                }
             } else if let Some(p) = waiting {
                 format!(
                     "{} · {}",
@@ -449,19 +467,19 @@ impl Panel {
                         "Implement"
                     }
                 )
+            } else if t.can_check_edits() {
+                "Check existing edits".into()
             } else if t.status == Status::Held {
-                t.blocker.as_ref().map_or_else(
-                    || t.note.lines().next().unwrap_or("Inspect task").to_string(),
-                    |b| b.reason.clone(),
-                )
+                replies::preview(t.blocker.as_ref().map_or(t.note.as_str(), |b| b.message()))
+            } else if let Some(fix) = t.human.fix_id {
+                format!("Fix #{fix}")
             } else if t.status == Status::Done
                 && let Some(sha) = &t.commit
             {
                 sha.chars().take(8).collect()
             } else if active {
                 self.state
-                    .active
-                    .as_ref()
+                    .active_for(t.id)
                     .map_or("", |a| {
                         if a.probing {
                             "Checking usage"
@@ -538,6 +556,31 @@ impl Panel {
             );
         }
         if tasks.is_empty() && offset == 0 {
+            let waiting = self.state.to_review();
+            if self.filter == Filter::Current && waiting > 0 {
+                let label = if waiting == 1 {
+                    "1 result ready to review".to_string()
+                } else {
+                    format!("{waiting} results ready to review")
+                };
+                return list
+                    .child(line())
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .py(px(16.))
+                            .justify_between()
+                            .child(section(label))
+                            .child(secondary(
+                                "see-finished",
+                                "Review results",
+                                Act::Pick(Filter::Finished),
+                                cx,
+                            )),
+                    )
+                    .child(line());
+            }
             let (title, guide) = match self.filter {
                 Filter::Current => (
                     "No tasks queued",
@@ -609,12 +652,22 @@ impl Panel {
                 .child(
                     col()
                         .flex_1()
-                        .when(reload, |s| s.min_w(px(240.)))
+                        .when(reload || self.review_ui.failed_launch.is_some(), |s| {
+                            s.min_w(px(210.))
+                        })
                         .child(label(text.clone(), 14., ink))
                         .id("feedback")
                         .role(role)
                         .aria_label(text.clone()),
                 )
+                .when_some(self.review_ui.failed_launch, |s, id| {
+                    s.flex_wrap().child(secondary(
+                        "show-try-log",
+                        "Show Try log",
+                        Act::Review(ReviewAct::ShowLog(id)),
+                        cx,
+                    ))
+                })
                 .when(reload, |s| {
                     s.flex_wrap().child(secondary(
                         "reload",
@@ -636,6 +689,8 @@ impl Panel {
             Screen::Settings => "Discard your settings changes?",
             Screen::Repository => "Discard the repository details?",
             Screen::Detail(_) => "Discard your reply?",
+            Screen::Feedback => "Discard this feedback edit?",
+            Screen::Launcher => "Discard the Try command change?",
             _ => "Discard this task draft?",
         };
         col()
@@ -682,8 +737,7 @@ impl Panel {
     fn closing_panel(&self, width: f32) -> Div {
         let detail = self
             .state
-            .active
-            .as_ref()
+            .running()
             .map(|a| {
                 let stage = if a.probing {
                     "Checking usage"
@@ -696,7 +750,13 @@ impl Panel {
                     duration((now() - a.since).max(0) as u64)
                 )
             })
-            .unwrap_or_else(|| "Saving queue state…".into());
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = if detail.is_empty() {
+            "Saving queue state…".into()
+        } else {
+            detail
+        };
         col()
             .size_full()
             .items_center()
@@ -776,7 +836,13 @@ impl Panel {
             );
         } else if matches!(
             self.screen,
-            Screen::Detail(_) | Screen::Repository | Screen::Add | Screen::Settings
+            Screen::Detail(_)
+                | Screen::Repository
+                | Screen::Factory
+                | Screen::Add
+                | Screen::Settings
+                | Screen::Launcher
+                | Screen::Feedback
         ) {
             page_width = page_width.min(if matches!(self.screen, Screen::Settings | Screen::Add) {
                 1100.
@@ -790,7 +856,10 @@ impl Panel {
             Screen::Queue => self.queue_panel(inner, false, cx),
             Screen::Activity => self.activity_panel(inner, false, cx),
             Screen::Settings => self.settings(inner, cx),
+            Screen::Factory => self.factory_page(cx),
             Screen::Repository => self.connect(inner, cx),
+            Screen::Launcher => self.launcher_form(cx),
+            Screen::Feedback => self.feedback_form(cx),
             Screen::Add => self.add(inner, cx),
             Screen::Detail(id) => self.detail(id, inner, cx),
         };
@@ -857,12 +926,36 @@ impl Render for Panel {
         {
             anchor.scroll_to(w, cx);
         }
-        app.child(self.navigation(width, cx)).child(content).when(
-            matches!(
-                self.screen,
-                Screen::Settings | Screen::Repository | Screen::Add
-            ),
-            |s| s.child(self.form_footer(width, cx)),
-        )
+        app.child(self.navigation(width, cx))
+            .when_some(self.review_ui.running_task(), |s, id| {
+                s.child(
+                    row()
+                        .flex_none()
+                        .px(px(14.))
+                        .py(px(4.))
+                        .gap(px(9.))
+                        .justify_center()
+                        .bg(rgb(TINT))
+                        .child(bold(format!("Trying task #{id}"), 14., TEAL))
+                        .child(secondary(
+                            "stop-try",
+                            "Stop command",
+                            Act::Review(ReviewAct::Stop),
+                            cx,
+                        )),
+                )
+            })
+            .child(content)
+            .when(
+                matches!(
+                    self.screen,
+                    Screen::Settings
+                        | Screen::Repository
+                        | Screen::Add
+                        | Screen::Launcher
+                        | Screen::Feedback
+                ),
+                |s| s.child(self.form_footer(width, cx)),
+            )
     }
 }

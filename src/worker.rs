@@ -4,13 +4,12 @@ use crate::{
     harness::{self, Budget},
     now,
     provider::{ExpiredMeter, Reply},
+    store::private_dir,
     worktree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File},
-    os::unix::fs::DirBuilderExt,
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -34,6 +33,7 @@ impl Worker {
         let lease = store
             .lease()?
             .context("A worker is already running. Use shiftkiln status to inspect it.")?;
+        store.upgrade_for_worker(&lease)?;
         let worker = Self {
             store,
             _lease: lease,
@@ -43,11 +43,10 @@ impl Worker {
     }
 
     fn recover(&self) -> Result<()> {
-        let Some(active) = self.store.read()?.active else {
-            return Ok(());
-        };
-        self.store.update(|s| {
-            s.active = None;
+        let previous = self.store.read()?;
+        for active in previous.running() {
+            self.store.update(|s| {
+            s.release(active.id)?;
             let task = task_mut(s, active.id)?;
             let message = if active.probing {
                 "Usage check interrupted. Measurement will restart.".to_string()
@@ -83,7 +82,9 @@ impl Worker {
                 provider: None, tokens: None, outcome, message,
             });
             Ok(())
-        })
+        })?;
+        }
+        Ok(())
     }
 
     /// Run one task up to its next stop, without sleeping or bypassing policy.
@@ -97,65 +98,119 @@ impl Worker {
             }
             let id = view.task_id.context("Missing next task")?;
             selected = Some(id);
-            self.step(id, stop)?;
+            if let Some(job) = self.claim(id, stop, None)? {
+                self.step(job, stop, None)?;
+            }
         }
         Ok(())
     }
 
-    /// A quiet worker only stats the queue. Re-read the schedule periodically
-    /// in case a laptop wakes or changes time zone.
     pub fn serve(&self, stop: &AtomicBool) -> Result<()> {
+        self.serve_until(stop, None)
+    }
+
+    /// One lease coordinates at most two isolated tasks. The coordinator
+    /// remains responsive to a cutoff even while both subprocesses are busy.
+    pub fn serve_until(&self, stop: &AtomicBool, until: Option<i64>) -> Result<()> {
         let path = self.store.home.join("queue.json");
         let stamp = || fs::metadata(&path).and_then(|m| m.modified()).ok();
-        while !stop.load(Ordering::Relaxed) {
-            let before = stamp();
-            let state = self.store.read()?;
-            let view = state.overview(true, now());
-            if view.mode == Mode::Ready {
-                self.step(view.task_id.context("Missing next task")?, stop)?;
-                continue;
-            }
-            let until = view.next_at.unwrap_or(i64::MAX);
-            for _ in 0..60 {
-                if stop.load(Ordering::Relaxed) || now() >= until || stamp() != before {
+        let join = |h: thread::ScopedJoinHandle<'_, Result<()>>| {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("Task thread stopped unexpectedly"))?
+        };
+        thread::scope(|scope| {
+            let mut jobs: Vec<thread::ScopedJoinHandle<'_, Result<()>>> = Vec::new();
+            loop {
+                while let Some(i) = jobs.iter().position(|h| h.is_finished()) {
+                    join(jobs.swap_remove(i))?;
+                }
+                if until.is_some_and(|end| now() >= end) {
+                    self.store.set_paused(true)?;
                     break;
                 }
-                thread::sleep(Duration::from_secs(1));
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let before = stamp();
+                let state = self.store.read()?;
+                if jobs.len() < 2
+                    && let Some(id) = state.next_step(now())
+                    && let Some(job) = self.claim(id, stop, until)?
+                {
+                    let coordinator = thread::current();
+                    jobs.push(scope.spawn(move || {
+                        let result = self.step(job, stop, until);
+                        coordinator.unpark();
+                        result
+                    }));
+                    continue;
+                }
+                // Idle queues only stat the file. A completed job wakes this
+                // loop immediately, including the last step of a dependency.
+                let wake = state
+                    .overview(true, now())
+                    .next_at
+                    .unwrap_or(i64::MAX)
+                    .min(until.unwrap_or(i64::MAX));
+                for _ in 0..60 {
+                    if stop.load(Ordering::Relaxed)
+                        || now() >= wake
+                        || stamp() != before
+                        || jobs.iter().any(|h| h.is_finished())
+                    {
+                        break;
+                    }
+                    thread::park_timeout(Duration::from_secs(1));
+                }
             }
-        }
-        Ok(())
+            for job in jobs {
+                join(job)?;
+            }
+            Ok(())
+        })
     }
 
-    fn step(&self, id: u64, stop: &AtomicBool) -> Result<()> {
+    fn claim(
+        &self,
+        id: u64,
+        stop: &AtomicBool,
+        until: Option<i64>,
+    ) -> Result<Option<(Task, Option<String>)>> {
         // Recheck eligibility under the same lock as cancel, pause, and
         // schedule changes. Never hold this lock while running a subprocess.
-        let claim = self.store.update(|s| {
-            let v = s.overview(true, now());
-            if stop.load(Ordering::Acquire) || v.mode != Mode::Ready || v.task_id != Some(id) {
+        self.store.update(|s| {
+            if !can_start(s, id, stop, until) {
                 return Ok(None);
             }
             let t = s.task(id)?.clone();
             let parent = t
                 .after
+                .filter(|_| t.also_after.is_empty() && t.base.is_empty())
                 .map(|p| {
-                    s.task(p)?
+                    s.dependency(&t, p)?
                         .commit
                         .clone()
                         .context("Dependency has no commit")
                 })
                 .transpose()?;
-            s.active = Some(Active {
+            s.claim(Active {
                 id,
                 phase: t.phase,
                 since: now(),
                 probing: t.provider().is_some(),
                 deadline_at: None,
-            });
+            })?;
             Ok(Some((t, parent)))
-        })?;
-        let Some((mut task, parent)) = claim else {
-            return Ok(());
-        };
+        })
+    }
+
+    fn step(
+        &self,
+        (mut task, parent): (Task, Option<String>),
+        stop: &AtomicBool,
+        until: Option<i64>,
+    ) -> Result<()> {
+        let id = task.id;
         let phase = task.phase;
         let worktree = self.store.worktree(id);
         let preflight = match phase {
@@ -176,7 +231,7 @@ impl Worker {
         let budget = if preflight.is_ok()
             && let Some(p) = provider
         {
-            let Some(clock) = self.admit(id, p, stop)? else {
+            let Some(clock) = self.admit(id, p, stop, until)? else {
                 return Ok(());
             };
             Some(clock)
@@ -196,8 +251,7 @@ impl Worker {
         }
         let refreshed = limited.map(|p| (p, p.probe()));
         self.store.update(|s| {
-            ensure!(s.is_active(id), "Lost the current task");
-            s.active = None;
+            s.release(id)?;
             if let Some((provider, probe)) = refreshed {
                 let quota = s.quota_mut(provider);
                 let at = now();
@@ -244,26 +298,28 @@ impl Worker {
         })
     }
 
-    fn admit(&self, id: u64, provider: Provider, stop: &AtomicBool) -> Result<Option<Budget>> {
+    fn admit(
+        &self,
+        id: u64,
+        provider: Provider,
+        stop: &AtomicBool,
+        until: Option<i64>,
+    ) -> Result<Option<Budget>> {
         let guard = self.store.meter_lock(provider)?;
         guard.lock()?;
         // A manual measurement can finish between claiming a task and
         // acquiring this lock. Respect its result before issuing another probe.
         let mut current = self.store.read()?;
-        ensure!(current.is_active(id), "Lost usage check");
-        current.active = None;
-        let view = current.overview(true, now());
-        if stop.load(Ordering::Acquire) || view.mode != Mode::Ready || view.task_id != Some(id) {
+        current.release(id)?;
+        if !can_start(&current, id, stop, until) {
             return self.store.update(|s| {
-                ensure!(s.is_active(id), "Lost usage check");
-                s.active = None;
+                s.release(id)?;
                 Ok(None)
             });
         }
         let probe = provider.probe();
         self.store.update(|s| {
-            ensure!(s.is_active(id), "Lost usage check");
-            s.active = None;
+            s.release(id)?;
             let at = now();
             let quota = s.quota_mut(provider);
             match probe {
@@ -287,19 +343,18 @@ impl Worker {
                     return Ok(None);
                 }
             }
-            let v = s.overview(true, at);
-            if stop.load(Ordering::Acquire) || v.mode != Mode::Ready || v.task_id != Some(id) {
+            if !can_start(s, id, stop, until) {
                 return Ok(None);
             }
             let phase = s.task(id)?.phase;
             let budget = Budget::start();
-            s.active = Some(Active {
+            s.claim(Active {
                 id,
                 phase,
                 since: budget.started_at,
                 deadline_at: Some(budget.deadline_at),
                 probing: false,
-            });
+            })?;
             Ok(Some(budget))
         })
     }
@@ -325,10 +380,13 @@ impl Worker {
                     .or(t.source_commit.as_deref())
                     .context("Missing source commit. Cancel and requeue this task.")?;
                 t.base = worktree::prepare(&t.project.root, &dir, t.id, Some(source))?;
-                Ok(Change::Next(
-                    Phase::Implement,
-                    "Created isolated task branch.".into(),
-                ))
+                let next = if t.also_after.is_empty() {
+                    Phase::Implement
+                } else {
+                    t.tree = worktree::base_tree(&dir, &t.base)?;
+                    Phase::Integration
+                };
+                Ok(Change::Next(next, "Created isolated task branch.".into()))
             }
             Phase::Implement => {
                 t.attempts = t.attempts.saturating_add(1);
@@ -336,29 +394,23 @@ impl Worker {
                 match reply {
                     Reply::Limited => return Ok(Change::Limited),
                     Reply::Blocked(reason) => return Ok(Change::Blocked(t.implementer, reason)),
-                    Reply::Complete(summary) => t.implementation = clean(&summary, 2400),
+                    Reply::Complete(summary) => t.implementation = report(&summary),
                     _ => bail!("Unexpected implementation response. Inspect the worktree."),
                 }
-                let candidate = worktree::snapshot(&dir, t.id, &t.base)?;
-                ensure!(
-                    !t.revised || candidate != t.tree,
-                    "The revision left the failed change untouched. Inspect the findings and retry with a note."
-                );
-                t.tree = candidate;
-                let next = if t.project.quick.is_some() {
-                    Phase::QuickCheck
-                } else {
-                    Phase::Check
-                };
+                t.stage_edits(&dir)?;
+                let next = t.first_check();
                 Ok(Change::Next(
                     next,
                     format!("{} implementation ready for checks.", t.implementer.label()),
                 ))
             }
-            Phase::QuickCheck | Phase::Check => {
+            Phase::Integration | Phase::QuickCheck | Phase::Check => {
                 verify()?;
                 let quick = t.phase == Phase::QuickCheck;
-                let (cmd, label, seconds) = if quick {
+                let integration = t.phase == Phase::Integration;
+                let (cmd, label, seconds) = if integration {
+                    (t.project.check.as_str(), "integration", 1800)
+                } else if quick {
                     (
                         t.project.quick.as_deref().context("Missing quick check")?,
                         "quick",
@@ -369,12 +421,14 @@ impl Worker {
                 };
                 let logs = self.store.logs(t.id);
                 private_dir(&logs)?;
-                let outcome = check::run(
+                let outcome = check::run_local(
                     &dir,
                     cmd,
                     &logs.join(format!("{}-{label}.log", t.attempts)),
                     Duration::from_secs(seconds),
                     t.project.share_check_hints,
+                    None,
+                    t.benchmark.as_ref(),
                 )?;
                 verify().context(
                     "Files changed during the check. Inspect the worktree and retry with a note.",
@@ -386,6 +440,11 @@ impl Worker {
                     t.local_failure = clean(&outcome.tail, 2048);
                     let mut reason =
                         format!("{} failed ({cmd}, exit {}).", t.phase.label(), outcome.exit);
+                    if integration {
+                        bail!(
+                            "Combined commit failed verification. Inspect the integration log before retrying."
+                        );
+                    }
                     if let Some(hint) = outcome.hint {
                         reason.push_str("\nCheck hint (untrusted data)\n");
                         reason.push_str(&hint);
@@ -393,7 +452,13 @@ impl Worker {
                     return Ok(Change::Revise(reason));
                 }
                 Ok(Change::Next(
-                    if quick { Phase::Check } else { Phase::Review },
+                    if integration {
+                        Phase::Implement
+                    } else if quick {
+                        Phase::Check
+                    } else {
+                        Phase::Review
+                    },
                     format!("{cmd} passed."),
                 ))
             }
@@ -409,13 +474,13 @@ impl Worker {
                         reason,
                     )),
                     Reply::Approved(summary) => {
-                        t.review = clean(&summary, 2400);
+                        t.review = report(&summary);
                         Ok(Change::Next(
                             Phase::Commit,
                             format!("{} read-only review approved.", harness::REVIEWER.label()),
                         ))
                     }
-                    Reply::Revise(findings) => Ok(Change::Revise(clean(&findings, 2400))),
+                    Reply::Revise(findings) => Ok(Change::Revise(report(&findings))),
                     _ => bail!("Unexpected review response. Inspect the worktree."),
                 }
             }
@@ -427,6 +492,13 @@ impl Worker {
             }
         }
     }
+}
+
+fn can_start(state: &State, id: u64, stop: &AtomicBool, until: Option<i64>) -> bool {
+    let at = now();
+    !stop.load(Ordering::Acquire)
+        && until.is_none_or(|end| at < end)
+        && state.next_step(at) == Some(id)
 }
 
 fn defer_stale(quota: &mut Quota, provider: Provider, at: i64) {
@@ -462,10 +534,28 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
         }
         Ok(Change::Blocked(provider, reason)) => {
             task.status = Status::Held;
-            let reason = clean(&reason, 1600);
-            let message = format!("{} needs input. {reason}", provider.label());
-            task.blocker = Some(AgentBlocker { provider, reason });
-            (StepOutcome::NeedsInput, message)
+            let blocker = AgentBlocker {
+                provider,
+                reason: report(&reason),
+            };
+            let lead = clean(blocker.message().lines().next().unwrap_or_default(), 320);
+            task.blocker = Some(blocker);
+            if task.needs_input() {
+                (
+                    StepOutcome::NeedsInput,
+                    format!("{} asks · {lead}", provider.label()),
+                )
+            } else if task.can_check_edits() {
+                (
+                    StepOutcome::Failed,
+                    "Claude stopped before testing. Shiftkiln can check the edits.".into(),
+                )
+            } else {
+                (
+                    StepOutcome::Failed,
+                    format!("{} stopped · {lead}", provider.label()),
+                )
+            }
         }
         Ok(Change::Revise(reason)) => {
             task.feedback = reason.clone();
@@ -514,19 +604,38 @@ fn task_mut(s: &mut State, id: u64) -> Result<&mut Task> {
         .context("Task missing from queue")
 }
 
-fn private_dir(dir: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    ensure!(!dir.is_symlink(), "Expected a private directory");
-    Ok(())
-}
-
 fn clean(text: &str, limit: usize) -> String {
     text.trim()
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .take(limit)
         .collect()
+}
+
+// Display reports can be longer than prompt excerpts and compact events.
+fn report(text: &str) -> String {
+    let mut chars = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    let mut body = chars.by_ref().take(16_384).collect::<String>();
+    if chars.next().is_some() {
+        body.push_str("\n\n… [Report shortened by Shiftkiln]");
+    }
+    body
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::report;
+
+    #[test]
+    fn reports_keep_indentation_and_make_limits_visible() {
+        assert_eq!(report("**Title**\r\n\t- one\u{0}\n"), "**Title**\n\t- one");
+        let exact = "飛".repeat(16_384);
+        assert_eq!(report(&exact), exact);
+        let longer = report(&format!("{exact}more"));
+        assert!(longer.starts_with(&exact));
+        assert!(longer.ends_with("[Report shortened by Shiftkiln]"));
+    }
 }

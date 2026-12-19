@@ -2,6 +2,12 @@
 
 The goal is one small local tool for a developer who wants to queue coding work, bound model usage, and return to inspectable changes. A single Rust library owns policy. The Mac desktop app and command line are clients of that library. One worker takes the oldest runnable task, skipping work that needs an unfinished prerequisite or an unavailable provider.
 
+## Plan for parallel work
+
+Identify independent outcomes before assigning task IDs. Fork two changes from a shared approved Git commit when neither needs the other's edits. Reserve dependencies for code that must already exist. Make the intended integration and combined test explicit. A release still needs verification of the combined tree.
+
+The [agent workflow](agent-cli.md#plan-independent-work-first) exposes branch bases and waiting tasks. The optional two-task setting lets one worker overlap checks with implementation or review. Keep one check at a time for projects that use a shared simulator or test database, and one model call per provider. Both slots use the same schedule, usage guards, manual pause and crash recovery. Default to one task on fresh installations and retain an existing parallel setting on upgrade.
+
 ## What shaped the design
 
 A retrospective of long coding runs surfaced repeated repairs, long inactive periods, repeated expensive verification and ambiguity over what had actually finished. Historical logs stay private. The articles below shaped the design. They offer engineering ideas. Only [provider documentation](provider.md#provider-policy-decisions) informs the supported authentication path.
@@ -16,6 +22,7 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 | [Using LLM-as-a-judge to score and improve your software factory](https://x.com/i/status/2130381209163170159) | Record step durations, holds and outcomes first. Measure where time goes without adding a model call to score every turn. |
 | [What every Agent Harness is missing](https://glass.ramp.com/news/what-every-agent-harness-is-missing) | Keep provider dispatch and role-specific context in the [headless harness](../src/harness.rs). Keep admission, Git verification and storage independent of prompts and the native window. |
 | [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/) | State the goal, success criteria, real deadline and tooling boundaries. Ask for missing decisions, skip duplicate checks, and measure outcomes and token coverage from actual attempts. |
+| [One Document, Two Hands](https://sunilpai.dev/posts/one-document-two-hands/) | Let the owner open the exact finished worktree and point to a failed step. Reuse that commit and scenario in the next task after explicit confirmation. |
 
 [GPUI](https://github.com/zed-industries/gpui) supplies the native window and renderer. [GPUI Base](https://github.com/longbridge/gpui-kit) supplies accessible input and button primitives. The renderer also lets us verify real interactions offline.
 
@@ -28,6 +35,18 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 5. **Make both clients usable.** The [CLI](../src/main.rs) supports JSON, stdin and idempotent task submissions. The [desktop app](../src/desktop/mod.rs) exposes the next action, schedule, measured limits, waiting reasons, review results and task files. [Native checks](../examples/verify_ui.rs) exercise clicks, keyboard shortcuts, focus, empty states and compact windows.
 6. **Ship from the same checks.** [CI](../.github/workflows/check.yml) runs [scripts/check](../scripts/check) on Linux and macOS. The native Metal exercise is separate so hosted runners can build and test without a GPU. The [package script](../scripts/package-macos) builds a locally signed app with the same CLI.
 
+## Versioned project workflows
+
+The [local Open Factory profile](open-factory.md) uses [validated YAML and Markdown](../src/factory/mod.rs) for guidance and conditional routes. The owner chooses an exact snapshot and keeps control of executable checks and provider policy. Keep the existing phase machine in charge of scheduling, verification and Git. An explicit acceptance gate delays only unprepared dependents. Multiple parents require a supplied combined commit, ancestry checks and one full integration check before a provider session.
+
+[Replay cases](../src/factory/benchmark.rs) start at exact local commits. Preview without spending usage, verify the definition, provider and check registration again when queueing, and keep counters per case. [Offline tests](../tests/queue/factory.rs) cover stale previews, missing objects, provider mismatches, role separation, approval after a correction, failed integration and upgrades under a worker lease.
+
+## Human review
+
+The [shared review model](../src/review.rs) and [launcher](../src/launch.rs) keep owner decisions separate from completion. Verify the existing Git result before a manual launch. Keep guide text inert. Save notes and screenshot evidence locally. Confirm a revision against the displayed recipient and create at most one child in the same queue write. Copy a saved guide without copying its decision or choosing a different starting commit.
+
+[Try, Guide and feedback](human-review.md) use the existing desktop and CLI. Synchronized before-and-after playback remains outside this release.
+
 ## Two-provider acceptance criteria
 
 - Pin the implementer at enqueue and keep it through retries, one permitted repair and changes to the default. Treat version 1 tasks as Codex tasks. Test duplicate keys and a default change while drafting.
@@ -37,7 +56,7 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 
 ## How to evaluate a harness change
 
-Roles are compiled into the app. Each pairs an instruction builder and a permitted CLI operation with the provider used for admission. Repositories cannot load executable plugins. An independent read-only review remains the owner's final quality check. There are no intermediate grading calls or mandatory subagent steps.
+Provider operations and their permissions are compiled into the app. Workflows supply role-specific text. Each pairs an instruction builder and a permitted CLI operation with the provider used for admission. Repositories cannot load executable plugins. A fresh read-only review remains the last automated judgment. There are no intermediate grading calls or mandatory subagent steps.
 
 Use `scripts/check` to exercise the [offline scenarios](../tests/queue.rs) with real Git trees and deterministic provider responses. Compare outcomes, model attempts and checks for each case. The two CLI fixtures log the operations they receive, so the assertions can catch an unwanted call even if it fails.
 

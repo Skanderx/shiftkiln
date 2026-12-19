@@ -20,9 +20,26 @@ pub struct Submission<'a> {
     pub title: &'a str,
     pub prompt: &'a str,
     pub acceptance: Option<&'a str>,
+    pub steps: &'a [String],
+    pub guide_from: Option<u64>,
     pub key: Option<&'a str>,
     pub after: Option<u64>,
+    pub also_after: &'a [u64],
     pub expected: Option<Provider>,
+    pub route: Option<&'a str>,
+    /// Empty means the caller saw a repository without a definition.
+    pub expect_factory: Option<&'a str>,
+}
+
+/// Callers cannot bypass approval or override a Git base through Submission.
+/// Only a confirmed owner correction or a validated replay uses these paths.
+pub(crate) enum Origin<'a> {
+    New,
+    Correction,
+    Replay {
+        base: &'a str,
+        benchmark: &'a crate::Benchmark,
+    },
 }
 
 /// One local queue. Mutations take the short state lock. The worker takes a
@@ -39,7 +56,8 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
     struct Version {
         version: u32,
     }
-    let mut state: State = match serde_json::from_slice::<Version>(bytes)?.version {
+    let version = serde_json::from_slice::<Version>(bytes)?.version;
+    let mut state: State = match version {
         1 => {
             let mut old: serde_json::Value = serde_json::from_slice(bytes)?;
             old["implementer"] = "codex".into();
@@ -50,20 +68,52 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
             }
             serde_json::from_value(old)?
         }
-        2 => serde_json::from_slice(bytes)?,
+        2..=5 => serde_json::from_slice(bytes)?,
         QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
     };
-    // Only a new registration can grant permission to share diagnostics.
+    state.factories.clear();
+    for t in &mut state.tasks {
+        t.factory = None;
+        t.correction = false;
+        t.benchmark = None;
+        t.also_after.clear();
+        t.integrated_commits.clear();
+    }
+    if version == 5 {
+        return Ok(state);
+    }
+    state.parallel = false;
+    state.second = None;
+    if version == 4 {
+        return Ok(state);
+    }
+    // Preserve v3 diagnostic consent. Legacy data cannot opt into a launcher.
     for project in state
         .projects
         .iter_mut()
         .chain(state.tasks.iter_mut().map(|t| &mut t.project))
     {
-        project.share_check_hints = false;
+        if version < 3 {
+            project.share_check_hints = false;
+        }
+        project.try_command = None;
     }
-    state.version = QUEUE_VERSION;
+    for task in &mut state.tasks {
+        task.human = Default::default();
+        task.steps.clear();
+        task.guide_from = None;
+    }
     Ok(state)
+}
+
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    ensure!(!dir.is_symlink(), "Expected a private directory");
+    Ok(())
 }
 
 impl Store {
@@ -108,7 +158,7 @@ impl Store {
     pub fn logs(&self, id: u64) -> PathBuf {
         self.home.join("checks").join(id.to_string())
     }
-    fn lock_file(&self, name: &str) -> Result<File> {
+    pub(crate) fn lock_file(&self, name: &str) -> Result<File> {
         Ok(File::options()
             .create(true)
             .truncate(false)
@@ -120,10 +170,26 @@ impl Store {
     }
     pub(crate) fn lease(&self) -> Result<Option<File>> {
         let f = self.lock_file("worker.lock")?;
-        match f.try_lock() {
-            Ok(()) => Ok(Some(f)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e.into()),
+        // A status reader briefly takes a shared lock on this same file.
+        // Only retry if we can prove there is no exclusive worker. Bound the
+        // wait in case a reader keeps the file locked indefinitely.
+        let start = std::time::Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Some(f)),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            match f.try_lock_shared() {
+                Ok(()) => f.unlock()?,
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+            ensure!(
+                start.elapsed() < std::time::Duration::from_millis(100),
+                "A status reader is holding the worker lock. Try again."
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
     /// Inspection must work for callers with read-only access to the queue.
@@ -145,6 +211,14 @@ impl Store {
         }
     }
     pub fn read(&self) -> Result<State> {
+        let mut state = self.load()?;
+        state.version = QUEUE_VERSION;
+        Ok(state)
+    }
+
+    // Decode legacy fields, but retain the disk version until we hold both
+    // locks. Even a new registration must not strand a running older worker.
+    fn load(&self) -> Result<State> {
         let path = self.home.join("queue.json");
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -161,15 +235,44 @@ impl Store {
             (1..=100).contains(&state.codex.limit) && (1..=100).contains(&state.claude.limit),
             "Unsupported queue version or limit. Check the queue file."
         );
+        ensure!(
+            state.second.is_none()
+                || state
+                    .active
+                    .as_ref()
+                    .zip(state.second.as_ref())
+                    .is_some_and(|(a, b)| a.id != b.id),
+            "Invalid concurrent task claims"
+        );
         if let Some(s) = &state.schedule {
             format!("{}-{}", s.start, s.end).parse::<Schedule>()?;
         }
         Ok(state)
     }
+    pub(crate) fn upgrade_for_worker(&self, lease: &File) -> Result<()> {
+        if self.load()?.version != QUEUE_VERSION {
+            self.transaction(Some(lease), |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn update<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        self.transaction(None, f)
+    }
+    fn transaction<T>(
+        &self,
+        worker: Option<&File>,
+        f: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
         let lock = self.lock_file("queue.lock")?;
         lock.lock()?;
-        let mut state = self.read()?;
+        let mut state = self.load()?;
+        let _upgrade_lease = if state.version != QUEUE_VERSION && worker.is_none() {
+            Some(self.lease()?.context("An older Shiftkiln worker is running. Finish its current step and quit it before upgrading the queue.")?)
+        } else {
+            None
+        };
+        state.version = QUEUE_VERSION;
         let out = f(&mut state)?;
         let mut tmp = NamedTempFile::new_in(&self.home)?;
         serde_json::to_writer(&mut tmp, &state)?;
@@ -195,6 +298,18 @@ impl Store {
         quick: Option<&str>,
         share_check_hints: bool,
     ) -> Result<Project> {
+        self.register_project(root, check_command, quick, share_check_hints, None)
+    }
+
+    pub fn register_project(
+        &self,
+        root: &Path,
+        check_command: &str,
+        quick: Option<&str>,
+        share_check_hints: bool,
+        try_command: Option<&str>,
+    ) -> Result<Project> {
+        let try_command = try_command.map(crate::launch::validate).transpose()?;
         let full = check::checked_args(check_command, None)?;
         // A repeated command provides no extra evidence. Keep the full timeout.
         let quick = match quick {
@@ -211,6 +326,7 @@ impl Store {
             check: check_command.trim().into(),
             quick: quick.map(|s| s.trim().into()),
             share_check_hints,
+            try_command,
         };
         self.update(|state| {
             state.projects.retain(|p| p.root != project.root);
@@ -249,20 +365,37 @@ impl Store {
             key,
             after,
             expected,
-            acceptance: None,
+            ..Default::default()
         })
     }
 
     pub fn submit(&self, input: Submission<'_>) -> Result<Task> {
+        self.update(|s| Self::append(s, input, Origin::New))
+    }
+
+    pub(crate) fn append(s: &mut State, input: Submission<'_>, origin: Origin<'_>) -> Result<Task> {
+        let correction = matches!(origin, Origin::Correction);
         let Submission {
             repo,
+            steps,
+            guide_from,
             title,
             prompt,
             acceptance,
             key,
             after,
+            also_after,
             expected,
+            route,
+            expect_factory,
         } = input;
+        let check_factory = |actual: Option<&str>| -> Result<()> {
+            ensure!(
+                expect_factory.is_none_or(|p| p == actual.unwrap_or_default()),
+                "Factory changed. Inspect it before submitting again."
+            );
+            Ok(())
+        };
         let acceptance = acceptance.map(str::trim);
         if let Some(criteria) = acceptance {
             ensure!(
@@ -300,84 +433,190 @@ impl Store {
                 "Use a nonempty task key up to 128 bytes"
             );
         }
-        let root = repo.map(worktree::root).transpose()?;
-        self.update(|s| {
-            let parent = after.map(|id| s.task(id)).transpose()?;
-            let selected = root.as_ref().or_else(|| parent.map(|p| &p.project.root));
-            let project = match selected {
-                Some(path) => s.projects.iter().find(|p| &p.root == path),
-                None if s.projects.len() <= 1 => s.projects.first(),
-                None => bail!("Choose a repository with --repo"),
-            }
-            .context("Register this repository and its check with shiftkiln init first")?;
-            if let Some(p) = parent {
-                ensure!(
-                    p.project.root == project.root,
-                    "A dependency must use the same repository"
-                );
-            }
-            if let Some(k) = key
-                && let Some(t) = s
-                    .tasks
-                    .iter()
-                    .find(|t| t.key.as_deref() == Some(k) && t.project.root == project.root)
-            {
-                ensure!(
-                    t.title == title
-                        && t.prompt == prompt
-                        && t.acceptance.as_deref() == acceptance
-                        && t.after == after,
-                    "That key belongs to a different task. Inspect it or use a new key."
-                );
-                check_provider(t.implementer)?;
-                return Ok(t.clone());
-            }
-            check_provider(s.implementer)?;
+        // Replay plans already carry a canonical, registered root and a
+        // validated commit. Never invoke Git once per case under the queue lock.
+        let root = match origin {
+            Origin::Replay { .. } => Some(repo.context("Missing replay repository")?.to_owned()),
+            _ => repo.map(worktree::root).transpose()?,
+        };
+        let parent = after.map(|id| s.task(id)).transpose()?;
+        let guide = guide_from.map(|id| s.task(id)).transpose()?;
+        let selected = root
+            .as_ref()
+            .or_else(|| parent.or(guide).map(|p| &p.project.root));
+        let project = match selected {
+            Some(path) => s.projects.iter().find(|p| &p.root == path),
+            None if s.projects.len() <= 1 => s.projects.first(),
+            None => bail!("Choose a repository with --repo"),
+        }
+        .context("Register this repository and its check with shiftkiln init first")?;
+        if let Some(p) = parent {
             ensure!(
-                parent.is_none_or(|p| p.status != Status::Cancelled),
-                "Choose a dependency that has not been cancelled"
+                p.project.root == project.root,
+                "A dependency must use the same repository"
             );
-            let id = s
+        }
+        ensure!(
+            also_after.is_empty() || after.is_some() && also_after.len() < 16,
+            "Use up to 16 prerequisites"
+        );
+        for (i, &id) in also_after.iter().enumerate() {
+            let extra = s.task(id)?;
+            ensure!(
+                Some(id) != after && !also_after[..i].contains(&id),
+                "Specify each prerequisite once"
+            );
+            ensure!(
+                extra.project.root == project.root && extra.status != Status::Cancelled,
+                "Choose a non-cancelled prerequisite from this project"
+            );
+        }
+        let steps = if let Some(source) = guide {
+            ensure!(
+                steps.is_empty(),
+                "Choose a previous guide or supply your own steps"
+            );
+            ensure!(
+                source.project.root == project.root,
+                "Reuse a guide from this repository"
+            );
+            source.finished_commit()?;
+            source.guide()
+        } else {
+            crate::review::validate_steps(steps)?
+        };
+        if let Some(k) = key
+            && let Some(t) = s
                 .tasks
-                .last()
-                .map_or(0, |t| t.id)
-                .checked_add(1)
-                .context("Task ID overflow")?;
-            let at = now();
-            let task = Task {
-                id,
-                implementer: s.implementer,
-                project: project.clone(),
-                title: title.into(),
-                prompt: prompt.into(),
-                acceptance: acceptance.map(str::to_owned),
-                key: key.map(Into::into),
-                after,
-                status: Status::Queued,
-                phase: Phase::Prepare,
-                created_at: at,
-                updated_at: at,
-                attempts: 0,
-                source_commit: after
-                    .is_none()
-                    .then(|| worktree::source_commit(&project.root))
-                    .transpose()?,
-                base: String::new(),
-                tree: String::new(),
-                local_failure: String::new(),
-                commit: None,
-                note: String::new(),
-                blocker: None,
-                implementation: String::new(),
-                review: String::new(),
-                feedback: String::new(),
-                guidance: String::new(),
-                previous_question: None,
-                revised: false,
-                interrupted: false,
-            };
-            s.tasks.push(task.clone());
-            Ok(task)
+                .iter()
+                .find(|t| t.key.as_deref() == Some(k) && t.project.root == project.root)
+        {
+            ensure!(
+                t.title == title
+                    && t.prompt == prompt
+                    && t.acceptance.as_deref() == acceptance
+                    && t.steps == steps
+                    && t.guide_from == guide_from
+                    && t.after == after
+                    && t.also_after == also_after
+                    && t.factory
+                        .as_ref()
+                        .map_or("default", |f| f.route.name.as_str())
+                        == route.unwrap_or("default")
+                    && (route.is_none() || t.factory.is_some()),
+                "That key belongs to a different task. Inspect it or use a new key."
+            );
+            check_provider(t.implementer)?;
+            check_factory(t.factory.as_ref().map(|f| f.fingerprint.as_str()))?;
+            return Ok(t.clone());
+        }
+        check_provider(s.implementer)?;
+        let active = s.factories.get(&project.root);
+        check_factory(active.map(|f| f.fingerprint.as_str()))?;
+        ensure!(
+            route.is_none() || active.is_some(),
+            "Import a factory before choosing a route"
+        );
+        let factory = if correction {
+            // A confirmed correction carries the original guidance, even
+            // after a new import. Never attach a newly imported route.
+            let pinned = parent.context("Missing correction parent")?.factory.clone();
+            ensure!(
+                pinned
+                    .as_ref()
+                    .and_then(|f| f.route.implementer)
+                    .is_none_or(|p| p == s.implementer),
+                "This correction requires the original route's implementer. Review provider settings."
+            );
+            pinned
+        } else {
+            active
+                .map(|f| f.assign(route.unwrap_or("default"), s.implementer))
+                .transpose()?
+        };
+        ensure!(
+            parent.is_none_or(|p| p.status != Status::Cancelled),
+            "Choose a dependency that has not been cancelled"
+        );
+        let id = s
+            .tasks
+            .last()
+            .map_or(0, |t| t.id)
+            .checked_add(1)
+            .context("Task ID overflow")?;
+        let at = now();
+        let task = Task {
+            id,
+            implementer: s.implementer,
+            // Try uses the current registration, never a command from task data.
+            project: Project {
+                try_command: None,
+                ..project.clone()
+            },
+            title: title.into(),
+            prompt: prompt.into(),
+            acceptance: acceptance.map(str::to_owned),
+            steps,
+            guide_from,
+            human: Default::default(),
+            key: key.map(Into::into),
+            after,
+            also_after: also_after.to_vec(),
+            integrated_commits: Vec::new(),
+            factory,
+            correction,
+            benchmark: match origin {
+                Origin::Replay { benchmark, .. } => Some(benchmark.clone()),
+                _ => None,
+            },
+            status: Status::Queued,
+            phase: Phase::Prepare,
+            created_at: at,
+            updated_at: at,
+            attempts: 0,
+            source_commit: match origin {
+                Origin::Replay { base, .. } => Some(base.to_owned()),
+                _ if after.is_none() => Some(worktree::source_commit(&project.root)?),
+                _ => None,
+            },
+            base: String::new(),
+            tree: String::new(),
+            local_failure: String::new(),
+            commit: None,
+            note: String::new(),
+            blocker: None,
+            implementation: String::new(),
+            review: String::new(),
+            feedback: String::new(),
+            guidance: String::new(),
+            previous_question: None,
+            revised: false,
+            interrupted: false,
+        };
+        s.tasks.push(task.clone());
+        Ok(task)
+    }
+    /// The owner supplies an already combined commit. Never merge or modify
+    /// a source branch, even if Git could resolve all siblings automatically.
+    pub fn integrate(&self, id: u64, base: &str) -> Result<Task> {
+        let state = self.read()?;
+        let commits = state.integration_sources(id)?;
+        let repo = &state.task(id)?.project.root;
+        worktree::check_ancestors(repo, base, &commits)?;
+        self.update(|s| {
+            ensure!(
+                s.integration_sources(id)? == commits && s.task(id)?.project.root == *repo,
+                "The prerequisites changed. Review the combined commit again."
+            );
+            let task = s
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .context("Missing task")?;
+            task.source_commit = Some(base.to_owned());
+            task.integrated_commits = commits;
+            task.updated_at = now();
+            Ok(task.clone())
         })
     }
     pub fn set_paused(&self, paused: bool) -> Result<()> {
@@ -436,7 +675,14 @@ impl Store {
                 &original.claude_limit,
                 edited.claude_limit,
             )?;
+            merge(&mut s.parallel, &original.parallel, edited.parallel)?;
             merge(&mut s.schedule, &original.schedule, edited.schedule)
+        })
+    }
+    pub fn set_parallel(&self, parallel: bool) -> Result<()> {
+        self.update(|s| {
+            s.parallel = parallel;
+            Ok(())
         })
     }
     pub fn set_implementer(&self, provider: Provider) -> Result<()> {
@@ -480,11 +726,16 @@ impl Store {
             // The same worktree is kept. A new instruction always goes through
             // implementation and fresh verification, never straight to commit.
             if !note.trim().is_empty() {
+                ensure!(t.phase!=Phase::Integration,"Retry the combined check without a note. To replace this base, cancel and requeue the task.");
                 if !t.base.is_empty() {
                     t.phase = Phase::Implement;
                 }
                 t.guidance = note.trim().into();
-                t.previous_question = t.blocker.take().map(|b| b.reason);
+                if t.needs_input() {
+                    t.previous_question = t.blocker.as_ref().map(|b| b.message().to_owned());
+                } else {
+                    t.previous_question = None;
+                }
                 t.feedback.clear();
                 t.tree.clear();
                 t.review.clear();
@@ -505,10 +756,8 @@ impl Store {
                 "Pause and wait for the current step before cancelling"
             );
             ensure!(
-                !s.tasks
-                    .iter()
-                    .any(|t| t.after == Some(id)
-                        && matches!(t.status, Status::Queued | Status::Held)),
+                !s.tasks.iter().any(|t| t.dependencies().any(|p| p == id)
+                    && matches!(t.status, Status::Queued | Status::Held)),
                 "Cancel dependent tasks first"
             );
             let t = s

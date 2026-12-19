@@ -1,10 +1,14 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
 mod controls;
+mod factory;
 mod forms;
+mod human;
 mod ledger;
 mod panels;
 mod print;
+mod replies;
+mod review;
 mod shift;
 
 use crate::{
@@ -13,6 +17,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use controls::*;
+use factory::{FactoryAct, FactoryUi};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, Menu, MenuItem, OsAction,
     PathPromptOptions, ScrollHandle, Window, actions, div, point, prelude::*, px, rgb,
@@ -21,6 +26,7 @@ use gpui_base::{
     Root,
     input::{self, InputAccessibility, InputState, TextareaState},
 };
+use human::{ReviewAct, ReviewUi};
 use panels::{duration, grouped};
 use std::{
     collections::HashMap,
@@ -111,11 +117,14 @@ pub fn mount(store: Store, live: bool, window: &mut Window, cx: &mut App) -> Ent
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Queue,
+    Factory,
     Activity,
     Settings,
     Repository,
     Add,
     Detail(u64),
+    Launcher,
+    Feedback,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Filter {
@@ -126,6 +135,8 @@ enum Filter {
 #[derive(Clone, Copy)]
 enum Act {
     Go(Screen),
+    Review(ReviewAct),
+    Factory(FactoryAct),
     Inspect(u64, usize),
     SetPaused(bool),
     RetryUsage(Provider),
@@ -141,6 +152,8 @@ enum Act {
     Confirm(u64),
     Keep,
     Retry(u64),
+    CheckEdits(u64),
+    RetryNote,
     Reveal(u64, bool),
     Copy(u64),
     Dismiss,
@@ -150,6 +163,7 @@ enum Act {
     Usage(Provider),
     Repositories,
     Dependency,
+    Parallel(bool),
     ReloadSettings,
     CancelForm,
     Close,
@@ -166,6 +180,9 @@ struct Form {
     acceptance: Entity<TextareaState>,
     after: Entity<InputState>,
     retry: Entity<TextareaState>,
+    steps: Entity<TextareaState>,
+    problem: Entity<TextareaState>,
+    launcher: Entity<InputState>,
     start: Entity<InputState>,
     end: Entity<InputState>,
     codex_limit: Entity<InputState>,
@@ -179,6 +196,7 @@ impl Form {
             &self.after,
             &self.check,
             &self.quick,
+            &self.launcher,
             &self.path,
             &self.start,
             &self.end,
@@ -188,9 +206,15 @@ impl Form {
         .into_iter()
         .map(|f| f.focus_handle(cx))
         .chain(
-            [&self.instructions, &self.acceptance, &self.retry]
-                .into_iter()
-                .map(|f| f.focus_handle(cx)),
+            [
+                &self.instructions,
+                &self.acceptance,
+                &self.retry,
+                &self.steps,
+                &self.problem,
+            ]
+            .into_iter()
+            .map(|f| f.focus_handle(cx)),
         )
         .find(|h| h.is_focused(w))
     }
@@ -210,6 +234,8 @@ impl Form {
             "How will you know the change works?",
             2,
         );
+        let steps = text("Review steps", "One action and expected result per line", 3);
+        let problem = text("What happened?", "What did you see instead?", 4);
         let retry = text(
             "Your answer or retry note",
             "Add context for both agents",
@@ -227,8 +253,11 @@ impl Form {
             path: single("Repository folder", "/path/to/project"),
             check: single("Check command", "cargo test --locked"),
             quick: single("Quick check", "cargo fmt --check"),
+            launcher: single("Try command", "open index.html"),
+            steps,
+            problem,
             title: single("Task title", "Handle empty search results"),
-            after: single("Build on task", "Task number"),
+            after: single("Build on task", "Task numbers, e.g. 4, 7"),
             instructions,
             acceptance,
             retry,
@@ -274,12 +303,17 @@ struct Panel {
     project: Option<PathBuf>,
     focus: FocusHandle,
     form: Form,
+    review_ui: ReviewUi,
+    factory_ui: FactoryUi,
     custom: bool,
     share_hints: bool,
     settings_start: Preferences,
     implementer: Provider,
+    parallel: bool,
     measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
+    retry_note: bool,
+    preparing_checks: Option<u64>,
     error: Option<String>,
     notice: Option<String>,
     scroll: ScrollHandle,
@@ -295,6 +329,7 @@ struct Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.review_ui.stop();
         self.quit.store(true, Ordering::Release);
     }
 }
@@ -324,12 +359,17 @@ impl Panel {
             project: None,
             focus,
             form: Form::new(w, cx),
+            review_ui: ReviewUi::default(),
+            factory_ui: FactoryUi::default(),
             custom: false,
             share_hints: false,
             settings_start: State::default().preferences(),
             implementer: Provider::Codex,
+            parallel: false,
             measurements: HashMap::new(),
             confirming: None,
+            retry_note: false,
+            preparing_checks: None,
             error: None,
             notice: None,
             scroll: ScrollHandle::new(),
@@ -387,8 +427,13 @@ impl Panel {
         self.worker = Some(thread::spawn(move || Worker::acquire(store)?.serve(&stop)));
     }
 
+    fn work_finished(&self) -> bool {
+        self.worker.is_none() && !self.review_ui.running() && self.preparing_checks.is_none()
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.worker.is_none() {
+        self.review_ui.stop();
+        if self.work_finished() {
             return true;
         }
         self.quit.store(true, Ordering::Release);
@@ -423,7 +468,9 @@ impl Panel {
         if self.worker.as_ref().is_some_and(|j| j.is_finished()) {
             let result = self.worker.take().unwrap().join();
             if self.closing {
-                w.remove_window();
+                if self.work_finished() {
+                    w.remove_window();
+                }
                 return;
             }
             match result {
@@ -458,10 +505,14 @@ impl Panel {
                     || !value(&self.form.after).is_empty()
                     || !self.form.instructions.read(cx).value().is_empty()
                     || !self.form.acceptance.read(cx).value().is_empty()
+                    || !self.form.steps.read(cx).value().is_empty()
+                    || self.review_ui.guide_from.is_some()
             }
+            Screen::Launcher | Screen::Feedback => self.review_dirty(cx),
             Screen::Settings => {
                 let old = &self.settings_start;
                 old.implementer != self.implementer
+                    || old.parallel != self.parallel
                     || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
                     || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
                     || old.schedule.is_some() != self.custom
@@ -472,9 +523,14 @@ impl Panel {
             }
             Screen::Repository => {
                 self.share_hints
-                    || [&self.form.path, &self.form.check, &self.form.quick]
-                        .iter()
-                        .any(|f| !value(f).is_empty())
+                    || [
+                        &self.form.path,
+                        &self.form.check,
+                        &self.form.quick,
+                        &self.form.launcher,
+                    ]
+                    .iter()
+                    .any(|f| !value(f).is_empty())
             }
             Screen::Detail(_) => !self.form.retry.read(cx).value().is_empty(),
             _ => false,
@@ -558,14 +614,34 @@ impl Panel {
 
     fn enter(&mut self, screen: Screen, w: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.review_ui.failed_launch = None;
         self.notice = None;
         self.confirming = None;
+        self.retry_note = false;
+        self.review_ui.discarding = false;
         if self.screen == Screen::Add {
+            self.review_ui.guide_open = false;
+            self.review_ui.guide_from = None;
             self.clear_task_form(w, cx);
+        }
+        if self.screen == Screen::Launcher {
+            self.review_ui.launcher = None;
+            self.form
+                .launcher
+                .update(cx, |s, cx| s.set_value("", w, cx));
+        }
+        if self.screen == Screen::Feedback {
+            self.review_ui.editor = None;
+            self.form.problem.update(cx, |s, cx| s.set_value("", w, cx));
         }
         if self.screen == Screen::Repository {
             self.share_hints = false;
-            for f in [&self.form.path, &self.form.check, &self.form.quick] {
+            for f in [
+                &self.form.path,
+                &self.form.check,
+                &self.form.quick,
+                &self.form.launcher,
+            ] {
                 f.update(cx, |s, cx| s.set_value("", w, cx));
             }
         }
@@ -583,6 +659,7 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.parallel = self.state.parallel;
                 self.implementer = self.state.implementer;
                 self.custom = self.state.schedule.is_some();
                 let schedule = self.state.schedule.clone().unwrap_or(Schedule {
@@ -594,17 +671,19 @@ impl Panel {
                 set(&self.form.codex_limit, self.state.codex.limit.to_string());
                 set(&self.form.claude_limit, self.state.claude.limit.to_string());
             }
+            Screen::Launcher | Screen::Feedback => self.focus_review(w, cx),
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
             Screen::Add => {
                 self.implementer = self.state.implementer;
                 if self.project.is_none() {
                     self.project = self.state.projects.first().map(|p| p.root.clone());
                 }
+                self.reset_route();
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
             Screen::Detail(id) => {
                 self.form.retry.update(cx, |s, cx| s.set_value("", w, cx));
-                if self.state.task(id).is_ok_and(|t| t.blocker.is_some()) {
+                if self.state.task(id).is_ok_and(|t| t.needs_input()) {
                     self.form.retry.update(cx, |s, cx| s.focus(w, cx));
                 }
             }
@@ -617,7 +696,11 @@ impl Panel {
         for f in [&self.form.title, &self.form.after] {
             f.update(cx, |s, cx| s.set_value("", w, cx));
         }
-        for f in [&self.form.instructions, &self.form.acceptance] {
+        for f in [
+            &self.form.instructions,
+            &self.form.acceptance,
+            &self.form.steps,
+        ] {
             f.update(cx, |s, cx| s.set_value("", w, cx));
         }
     }
@@ -642,6 +725,7 @@ impl Panel {
                             p.form.path.read(cx).value().as_str() != folder.to_string_lossy();
                         if changed {
                             p.form.quick.update(cx, |s, cx| s.set_value("", w, cx));
+                            p.form.launcher.update(cx, |s, cx| s.set_value("", w, cx));
                         }
                         p.form
                             .path
@@ -666,6 +750,7 @@ impl Panel {
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let value = |f: &Entity<InputState>| f.read(cx).value().trim().to_string();
         match self.screen {
+            Screen::Launcher | Screen::Feedback => self.save_review(w, cx)?,
             Screen::Settings => {
                 let percent = |field, name: &str| {
                     value(field)
@@ -686,6 +771,7 @@ impl Panel {
                     &self.settings_start,
                     Preferences {
                         implementer: self.implementer,
+                        parallel: self.parallel,
                         codex_limit: percent(&self.form.codex_limit, "Codex")?,
                         claude_limit: percent(&self.form.claude_limit, "Claude")?,
                         schedule: times,
@@ -702,11 +788,13 @@ impl Panel {
                     "Enter the command that checks this repository."
                 );
                 let quick = value(&self.form.quick);
-                let project = self.store.register_with_hints(
+                let cmd = value(&self.form.launcher);
+                let project = self.store.register_project(
                     Path::new(&path),
                     &value(&self.form.check),
                     (!quick.is_empty()).then_some(&quick),
                     self.share_hints,
+                    (!cmd.is_empty()).then_some(&cmd),
                 )?;
                 self.project = Some(project.root);
                 self.read();
@@ -725,18 +813,26 @@ impl Panel {
                 );
                 let prompt = self.form.instructions.read(cx).value().to_string();
                 let parent = value(&self.form.after);
-                let after = if parent.is_empty() {
-                    None
+                let parents = if parent.is_empty() {
+                    Vec::new()
                 } else {
-                    Some(
-                        parent
-                            .trim_start_matches('#')
-                            .parse()
-                            .context("Enter an existing task number or leave it empty.")?,
-                    )
+                    parent.split(',').map(|s|s.trim().trim_start_matches('#').parse::<u64>()
+                        .context("Enter existing task numbers separated by commas or leave it empty.")).collect::<Result<Vec<_>>>()?
                 };
                 let criteria = self.form.acceptance.read(cx).value().trim().to_string();
+                let steps = self
+                    .form
+                    .steps
+                    .read(cx)
+                    .value()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                 let t = self.store.submit(Submission {
+                    steps: &steps,
+                    guide_from: self.review_ui.guide_from,
                     repo: self.project.as_deref(),
                     title: &title,
                     prompt: if prompt.trim().is_empty() {
@@ -745,7 +841,11 @@ impl Panel {
                         &prompt
                     },
                     acceptance: (!criteria.is_empty()).then_some(&criteria),
-                    after,
+                    after: parents.first().copied(),
+                    also_after: parents.get(1..).unwrap_or_default(),
+                    route: (!self.factory_ui.expected.is_empty())
+                        .then_some(self.factory_ui.route.as_str()),
+                    expect_factory: Some(&self.factory_ui.expected),
                     expected: Some(self.implementer),
                     ..Default::default()
                 })?;
@@ -792,7 +892,14 @@ impl Panel {
             }
         } else {
             let leaves = match cmd {
-                Act::Home => self.confirming.is_none() && !self.repositories && !self.dependency,
+                Act::Home => {
+                    self.confirming.is_none()
+                        && !self.repositories
+                        && !self.dependency
+                        && !self.review_ui.guide_open
+                        && !self.review_ui.discarding
+                }
+                Act::Review(ReviewAct::Configure(_)) | Act::Factory(FactoryAct::Open(_)) => true,
                 Act::Go(target) => target != self.screen,
                 Act::Inspect(id, _) => self.screen != Screen::Detail(id),
                 Act::Pick(_) | Act::CancelForm | Act::ReloadSettings | Act::Close => true,
@@ -805,6 +912,7 @@ impl Panel {
             cmd
         };
         self.error = None;
+        self.review_ui.failed_launch = None;
         self.notice = None;
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
@@ -824,7 +932,7 @@ impl Panel {
         matches!(
             self.measurements.get(&provider),
             Some(Measurement::Checking)
-        ) || self.state.active.as_ref().is_some_and(|a| {
+        ) || self.state.running().any(|a| {
             a.probing
                 && self
                     .state
@@ -858,6 +966,16 @@ impl Panel {
     fn handle(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         match cmd {
             Act::Go(screen) => self.go(screen, w, cx),
+            Act::Review(action) => self.handle_review(action, w, cx)?,
+            Act::Factory(a) => self.handle_factory(a, w, cx)?,
+            Act::Home if self.screen == Screen::Factory && self.factory_ui.nested() => {
+                self.handle_factory(FactoryAct::Back, w, cx)?
+            }
+            Act::Home if self.review_ui.discarding => self.review_ui.discarding = false,
+            Act::Home if self.review_ui.guide_open => {
+                self.review_ui.guide_open = false;
+                self.form.title.update(cx, |s, cx| s.focus(w, cx));
+            }
             Act::ReloadSettings => {
                 self.read();
                 if self.error.is_none() {
@@ -925,6 +1043,7 @@ impl Panel {
                 self.start()
             }
             Act::Start => self.start(),
+            Act::Parallel(enabled) => self.parallel = enabled,
             Act::Implementer(provider) => {
                 self.implementer = provider;
                 if self.screen == Screen::Add {
@@ -970,11 +1089,14 @@ impl Panel {
                         self.form.title.read(cx).value().is_empty()
                             && self.form.instructions.read(cx).value().is_empty()
                             && self.form.acceptance.read(cx).value().is_empty()
-                            && self.form.after.read(cx).value().is_empty(),
+                            && self.form.after.read(cx).value().is_empty()
+                            && self.form.steps.read(cx).value().is_empty()
+                            && self.review_ui.guide_from.is_none(),
                         "Clear the draft or cancel it before switching repositories."
                     );
                 }
                 self.project = Some(selected.clone());
+                self.reset_route();
                 self.repositories = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
@@ -1001,6 +1123,25 @@ impl Panel {
                 self.notice = Some(format!("Cancelled task #{id}. Its files stay on disk."));
             }
             Act::Retry(id) => self.retry(id, w, cx)?,
+            Act::RetryNote => {
+                self.retry_note = !self.retry_note;
+                if self.retry_note {
+                    self.form.retry.update(cx, |s, cx| s.focus(w, cx));
+                } else {
+                    w.focus(&self.focus, cx);
+                }
+            }
+            Act::CheckEdits(id) => {
+                ensure!(
+                    self.form.retry.read(cx).value().trim().is_empty(),
+                    "Finish your note first"
+                );
+                ensure!(
+                    self.preparing_checks.is_none(),
+                    "Wait for the current snapshot to finish"
+                );
+                self.prepare_checks(id, w, cx);
+            }
             Act::Copy(id) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.state.task(id)?.branch()));
                 self.notice = Some("Branch name copied.".into());

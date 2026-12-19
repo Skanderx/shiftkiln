@@ -86,6 +86,39 @@ pub fn source_commit(repo: &Path) -> Result<String> {
     Ok(commit)
 }
 
+pub(crate) fn require_commit(repo: &Path, sha: &str) -> Result<()> {
+    oid(sha)?;
+    ensure!(
+        read(
+            repo,
+            &["rev-parse", "--verify", &format!("{sha}^{{commit}}")]
+        )? == sha,
+        "Expected an exact local Git commit"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_ancestors(repo: &Path, base: &str, commits: &[String]) -> Result<()> {
+    require_commit(repo, base)?;
+    for sha in commits {
+        oid(sha)?;
+        ensure!(
+            git(repo)
+                .args(["merge-base", "--is-ancestor", sha, base])
+                .output()?
+                .status
+                .success(),
+            "Combined commit must contain {sha}"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn base_tree(dir: &Path, sha: &str) -> Result<String> {
+    oid(sha)?;
+    read(dir, &["rev-parse", "--verify", &format!("{sha}^{{tree}}")])
+}
+
 fn reject_submodules(dir: &Path, rev: &str) -> Result<()> {
     let modes = read(dir, &["ls-tree", "-r", "--format=%(objectmode)", rev])?;
     ensure!(

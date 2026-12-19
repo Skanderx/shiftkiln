@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr};
 
 use crate::{Event, Meter};
 
-pub(crate) const QUEUE_VERSION: u32 = 3;
+pub(crate) const QUEUE_VERSION: u32 = 6;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -130,6 +130,9 @@ pub struct Project {
     pub quick: Option<String>,
     #[serde(default)]
     pub share_check_hints: bool,
+    /// Optional owner-selected program. Only an explicit Try runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub try_command: Option<String>,
 }
 impl Project {
     pub fn name(&self) -> String {
@@ -145,6 +148,7 @@ impl Project {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Prepare,
+    Integration,
     Implement,
     QuickCheck,
     Check,
@@ -155,6 +159,7 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Prepare => "Prepare",
+            Self::Integration => "Integration",
             Self::Implement => "Implement",
             Self::QuickCheck => "Quick check",
             Self::Check => "Check",
@@ -216,8 +221,25 @@ pub struct Task {
     pub prompt: String,
     #[serde(default)]
     pub acceptance: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub guide_from: Option<u64>,
+    #[serde(default)]
+    pub human: crate::HumanReview,
     pub key: Option<String>,
     pub after: Option<u64>,
+    #[serde(default)]
+    pub also_after: Vec<u64>,
+    #[serde(default)]
+    pub integrated_commits: Vec<String>,
+    #[serde(default)]
+    pub factory: Option<crate::Assignment>,
+    /// Only an owner-confirmed correction may use an unaccepted gated parent.
+    #[serde(default)]
+    pub correction: bool,
+    #[serde(default)]
+    pub benchmark: Option<crate::Benchmark>,
     pub status: Status,
     pub phase: Phase,
     pub created_at: i64,
@@ -246,11 +268,23 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn dependencies(&self) -> impl Iterator<Item = u64> + '_ {
+        self.after
+            .into_iter()
+            .chain(self.also_after.iter().copied())
+    }
+
+    pub fn acceptance_gate(&self) -> Option<&str> {
+        self.factory.as_ref()?.route.gate.as_deref()
+    }
+
     pub fn status_label(&self, active: bool) -> &'static str {
         if active {
             "Running"
-        } else if self.blocker.is_some() {
+        } else if self.needs_input() {
             "Needs input"
+        } else if self.can_check_edits() {
+            "Awaiting checks"
         } else {
             self.status.label()
         }
@@ -385,8 +419,15 @@ pub struct State {
     pub codex: Quota,
     pub claude: Quota,
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub factories: std::collections::BTreeMap<PathBuf, crate::Factory>,
     pub tasks: Vec<Task>,
+    /// Keep the oldest claim first so single-task clients have a stable focus.
     pub active: Option<Active>,
+    #[serde(default)]
+    pub second: Option<Active>,
+    #[serde(default)]
+    pub parallel: bool,
     pub events: Vec<Event>,
 }
 
@@ -400,8 +441,11 @@ impl Default for State {
             codex: Quota::default(),
             claude: Quota::default(),
             projects: vec![],
+            factories: Default::default(),
             tasks: vec![],
             active: None,
+            second: None,
+            parallel: false,
             events: vec![],
         }
     }
@@ -451,6 +495,7 @@ pub struct Overview {
 /// Editable settings are separate from the provider's latest readings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
+    pub parallel: bool,
     pub implementer: Provider,
     pub codex_limit: u8,
     pub claude_limit: u8,
@@ -460,6 +505,7 @@ pub struct Preferences {
 impl State {
     pub fn preferences(&self) -> Preferences {
         Preferences {
+            parallel: self.parallel,
             implementer: self.implementer,
             codex_limit: self.codex.limit,
             claude_limit: self.claude.limit,
@@ -493,11 +539,73 @@ impl State {
             .find(|t| t.id == id)
             .context("No task with this ID")
     }
-    fn eligible(&self, task: &Task) -> bool {
-        task.status == Status::Queued
-            && task
-                .after
-                .is_none_or(|id| self.task(id).is_ok_and(|p| p.status == Status::Done))
+    pub fn dependency(&self, task: &Task, id: u64) -> Result<&Task> {
+        let mut parent = self.task(id)?;
+        while !task.correction && parent.acceptance_gate().is_some() {
+            let Some(fix) = parent.human.fix_id else {
+                break;
+            };
+            let child = self.task(fix)?;
+            ensure!(
+                fix > parent.id
+                    && child.correction
+                    && child.after == Some(parent.id)
+                    && child.project.root == task.project.root,
+                "Invalid correction chain"
+            );
+            parent = child;
+        }
+        Ok(parent)
+    }
+
+    /// Once a worktree is prepared the source is pinned. A later restart
+    /// of a human checklist must never strand a running step.
+    pub fn dependency_wait(&self, task: &Task) -> Option<(u64, &'static str)> {
+        if task.status != Status::Queued || !task.base.is_empty() {
+            return None;
+        }
+        let mut combined = !task.also_after.is_empty() && task.source_commit.is_some();
+        for (index, id) in task.dependencies().enumerate() {
+            let Ok(parent) = self.dependency(task, id) else {
+                return Some((id, "waiting"));
+            };
+            let Ok(sha) = parent.finished_commit() else {
+                return Some((parent.id, "waiting"));
+            };
+            if !task.correction
+                && parent.acceptance_gate().is_some()
+                && parent.human.status() != crate::HumanStatus::Accepted
+            {
+                return Some((parent.id, "approval"));
+            }
+            combined &= task.integrated_commits.get(index).is_some_and(|s| s == sha);
+        }
+        (!task.also_after.is_empty() && !combined).then_some((task.id, "integration"))
+    }
+
+    /// Compare the exact dependency revisions again after Git ancestry checks
+    /// outside the queue lock. A concurrent human correction invalidates a join.
+    pub(crate) fn integration_sources(&self, id: u64) -> Result<Vec<String>> {
+        let t = self.task(id)?;
+        ensure!(
+            t.status == Status::Queued
+                && !self.is_active(id)
+                && t.base.is_empty()
+                && !t.also_after.is_empty(),
+            "Choose a pending task with multiple prerequisites"
+        );
+        ensure!(
+            self.dependency_wait(t)
+                .is_none_or(|(_, reason)| reason == "integration"),
+            "Wait for all required commits and human approvals"
+        );
+        t.dependencies()
+            .map(|id| Ok(self.dependency(t, id)?.finished_commit()?.to_owned()))
+            .collect()
+    }
+
+    pub fn eligible(&self, task: &Task) -> bool {
+        task.status == Status::Queued && self.dependency_wait(task).is_none()
     }
 
     /// A pause or unfinished dependency is distinct from a provider wait.
@@ -530,8 +638,86 @@ impl State {
         }
         waiting
     }
+    pub fn running(&self) -> impl Iterator<Item = &Active> {
+        self.active.iter().chain(self.second.iter())
+    }
+    pub fn active_for(&self, id: u64) -> Option<&Active> {
+        self.running().find(|a| a.id == id)
+    }
     pub fn is_active(&self, id: u64) -> bool {
-        self.active.as_ref().is_some_and(|a| a.id == id)
+        self.active_for(id).is_some()
+    }
+    pub(crate) fn claim(&mut self, active: Active) -> Result<()> {
+        ensure!(
+            !self.is_active(active.id) && self.second.is_none(),
+            "Step already claimed"
+        );
+        if self.active.is_some() {
+            self.second = Some(active);
+        } else {
+            self.active = Some(active);
+        }
+        Ok(())
+    }
+    pub(crate) fn release(&mut self, id: u64) -> Result<()> {
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            self.active = self.second.take();
+        } else {
+            ensure!(
+                self.second.as_ref().is_some_and(|a| a.id == id),
+                "Lost the current task"
+            );
+            self.second = None;
+        }
+        Ok(())
+    }
+
+    /// Select a free step under the same policy used for single-task runs.
+    /// Never speculate on a dependency. Keep one suite, one Git mutation
+    /// and one admission per provider in flight, even across repositories.
+    pub fn next_step(&self, at: i64) -> Option<u64> {
+        if self.paused
+            || self
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.next_open(at).is_some())
+        {
+            return None;
+        }
+        let Some(active) = &self.active else {
+            return self
+                .select(at)
+                .and_then(|(t, gate)| matches!(gate, Gate::Ready).then_some(t.id));
+        };
+        if !self.parallel || self.second.is_some() {
+            return None;
+        }
+        let busy = self.task(active.id).ok()?;
+        let ready =
+            |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
+        // Finish a second draft before opening a third worktree. Work waiting
+        // on its provider doesn't reserve the spare slot.
+        let other = self
+            .tasks
+            .iter()
+            .filter(ready)
+            .find(|t| t.phase != Phase::Prepare)
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .filter(ready)
+                    .find(|t| t.required_provider() != busy.provider())
+            })?;
+        if busy.provider().is_some() && busy.provider() == other.required_provider() {
+            return None;
+        }
+        let checking =
+            |phase| matches!(phase, Phase::QuickCheck | Phase::Check | Phase::Integration);
+        let git = |phase| matches!(phase, Phase::Prepare | Phase::Commit);
+        if checking(busy.phase) && checking(other.phase) || git(busy.phase) && git(other.phase) {
+            return None;
+        }
+        Some(other.id)
     }
     pub fn overview(&self, online: bool, at: i64) -> Overview {
         let next = self.select(at);
@@ -568,6 +754,25 @@ impl State {
                     None,
                 );
             }
+            if let Some(b) = &self.second {
+                let step = |a: &Active| {
+                    if a.probing {
+                        "Checking usage"
+                    } else {
+                        a.phase.label()
+                    }
+                };
+                let work = format!("#{} {} · #{} {}", a.id, step(a), b.id, step(b));
+                return report(
+                    if self.paused {
+                        Mode::Pausing
+                    } else {
+                        Mode::Running
+                    },
+                    work,
+                    None,
+                );
+            }
             if self.paused {
                 return report(
                     Mode::Pausing,
@@ -587,10 +792,48 @@ impl State {
             return report(Mode::Paused, "Resume to allow new steps.".into(), None);
         }
         let Some((task, gate)) = next else {
-            if let Some(t) = self.tasks.iter().find(|t| t.blocker.is_some()) {
+            if let Some(t) = self
+                .tasks
+                .iter()
+                .find(|t| t.needs_input())
+                .or_else(|| self.tasks.iter().find(|t| t.can_check_edits()))
+            {
                 return report(
                     Mode::Attention,
-                    format!("Task #{} needs input. Open it in Held to reply.", t.id),
+                    if t.needs_input() {
+                        format!("Task #{} needs input. Open it in Held to reply.", t.id)
+                    } else {
+                        format!(
+                            "Task #{} stopped before testing. Open it in Held to check the edits.",
+                            t.id
+                        )
+                    },
+                    None,
+                );
+            }
+            if let Some((id, _)) = self
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Queued)
+                .filter_map(|t| self.dependency_wait(t))
+                .find(|(_, why)| *why == "integration")
+            {
+                return report(
+                    Mode::Attention,
+                    format!("Task #{id} needs a commit containing all prerequisites."),
+                    None,
+                );
+            }
+            if let Some((id, _)) = self
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Queued)
+                .filter_map(|t| self.dependency_wait(t))
+                .find(|(_, why)| *why == "approval")
+            {
+                return report(
+                    Mode::Attention,
+                    format!("Try task #{id} and accept it to release dependent work."),
                     None,
                 );
             }

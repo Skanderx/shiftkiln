@@ -1,9 +1,13 @@
+#[path = "cli/factory.rs"]
+mod factory_cli;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use factory_cli::{BenchAction, FactoryAction, bench, factory};
 use serde::Serialize;
 use serde_json::json;
 use shiftkiln::{
-    Provider, REVIEWER, Schedule, State, Status, Store, Submission, Task, Worker, local_time, now,
+    Provider, REVIEWER, ReviewEdit, Schedule, Screenshot, State, Status, Store, Submission, Task,
+    Worker, local_time, now,
 };
 use std::{
     io::{self, Read},
@@ -30,6 +34,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Plan, queue or evaluate historical cases. Only queue creates work.
+    Bench {
+        #[command(subcommand)]
+        action: BenchAction,
+    },
+    /// Inspect or install a local Open Factory definition.
+    Factory {
+        #[command(subcommand)]
+        action: FactoryAction,
+    },
     /// Register a trusted Git repository and the command that verifies changes.
     Init {
         #[arg(default_value = ".")]
@@ -43,6 +57,9 @@ enum Action {
         /// Let trusted checks send a short failure hint via SHIFTKILN_HINT_FILE.
         #[arg(long)]
         share_check_hints: bool,
+        /// Optional trusted command to launch a finished task, e.g. 'open index.html'.
+        #[arg(long = "try")]
+        try_command: Option<String>,
     },
     /// Queue a task. The title doubles as the instructions when --prompt is omitted.
     Add {
@@ -53,18 +70,39 @@ enum Action {
         /// What must be true for this change to count as done.
         #[arg(long)]
         accept: Option<String>,
+        /// What a person should do and observe. Repeat for more steps.
+        #[arg(long = "step", conflicts_with = "guide_from")]
+        steps: Vec<String>,
+        /// Reuse a completed task's guide without changing the base commit.
+        #[arg(long)]
+        guide_from: Option<u64>,
         /// Registered repository. Required if there is more than one.
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Idempotency key unique within a repository.
         #[arg(long)]
         key: Option<String>,
-        /// Start from the approved commit of another task in this repository.
+        /// Wait for an approved commit. Repeat for a combined base via integrate.
         #[arg(long)]
-        after: Option<u64>,
+        after: Vec<u64>,
         /// Reject the task if the selected implementer differs from this provider.
         #[arg(long)]
         expect_implementer: Option<Provider>,
+        /// Choose a named route in the imported factory (default if omitted).
+        #[arg(long)]
+        route: Option<String>,
+        /// Require the exact reviewed factory fingerprint.
+        #[arg(long)]
+        expect_factory: Option<String>,
+    },
+    /// Pin an existing combined commit for a task with several prerequisites.
+    Integrate { id: u64, commit: String },
+    /// Show independent branches, their pinned bases and unfinished prerequisites.
+    Plan,
+    /// Allow two independent Git tasks to overlap. One call per provider and one check at a time.
+    Parallel {
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
     },
     /// Show the worker, queue, schedule and last measured usage.
     Status,
@@ -74,6 +112,14 @@ enum Action {
     List,
     /// Inspect one task, its check logs, branch and recent steps.
     Show { id: u64 },
+    /// Launch the verified task worktree with its repository's Try command.
+    Try { id: u64 },
+    /// View or record a local human review, separate from automated checks.
+    Review {
+        id: u64,
+        #[command(subcommand)]
+        edit: Option<ReviewAction>,
+    },
     /// Allow the current step to finish and persist a pause across restarts.
     Pause,
     /// Clear manual pause and request a fresh preflight on the next model step.
@@ -99,6 +145,9 @@ enum Action {
         id: u64,
         #[arg(long, default_value = "")]
         note: String,
+        /// Queue host checks on existing edits when a file-only agent stopped before testing.
+        #[arg(long, conflicts_with = "note")]
+        checks: bool,
     },
     /// Cancel queued or held work. Its files stay on disk.
     Cancel { id: u64 },
@@ -107,7 +156,45 @@ enum Action {
         /// Process at most one task, returning immediately at any wait.
         #[arg(long)]
         once: bool,
+        /// Pause the queue at this Unix second and finish steps already in progress.
+        #[arg(long, conflicts_with = "once", value_parser = clap::value_parser!(i64).range(1..))]
+        until: Option<i64>,
     },
+}
+
+#[derive(Subcommand)]
+enum ReviewAction {
+    /// Mark a step as verified (numbered from 1).
+    Pass { step: usize },
+    /// Clear a step.
+    Uncheck { step: usize },
+    /// Accept this commit locally after checking all steps. Never merges.
+    Accept,
+    /// Clear the decision and replay this guide.
+    Restart,
+    /// Pin this guide in the new task form for the same repository.
+    SaveGuide,
+    /// Remove this guide from the new task form.
+    UnsaveGuide,
+    /// Save or edit a private draft. Nothing is queued.
+    Draft {
+        #[arg(long)]
+        step: usize,
+        /// What happened. Use - to read from stdin.
+        #[arg(long)]
+        note: String,
+        /// Keep a local PNG or JPEG copy, never sent to providers.
+        #[arg(long, conflicts_with = "remove_screenshot")]
+        screenshot: Option<PathBuf>,
+        #[arg(long)]
+        remove_screenshot: bool,
+    },
+    /// View the task text, recipients and revision before confirming.
+    Preview,
+    /// Confirm the exact draft revision shown by preview.
+    QueueFix { revision: u64 },
+    /// Discard a private draft and its local copy of the screenshot.
+    Discard,
 }
 
 fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Result<()> {
@@ -120,10 +207,99 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
 }
 
 fn summary(t: &Task, s: &State) -> serde_json::Value {
-    json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,
+    json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
         "implementer":t.implementer,"reviewer":REVIEWER,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
-        "phase":t.phase,"needs_input":t.blocker.is_some(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+        "human_review":(t.status == Status::Done).then(||t.human.status()),
+        "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
+        "phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+}
+
+fn plan(store: &Store, as_json: bool) -> Result<()> {
+    let s = store.read()?;
+    let at = now();
+    let mut items = Vec::new();
+    let mut ready = Vec::new();
+    let mut lines = Vec::new();
+    for t in s
+        .tasks
+        .iter()
+        .filter(|t| matches!(t.status, Status::Queued | Status::Held))
+    {
+        let parent = t
+            .after
+            .filter(|_| t.also_after.is_empty())
+            .map(|id| s.dependency(t, id))
+            .transpose()?;
+        let base = if !t.base.is_empty() {
+            Some(t.base.as_str())
+        } else {
+            t.source_commit
+                .as_deref()
+                .or_else(|| parent.and_then(|p| p.commit.as_deref()))
+        };
+        let wait = s.dependency_wait(t);
+        let prerequisite = wait
+            .filter(|(_, why)| *why != "integration")
+            .map(|(id, _)| id);
+        let state = if s.is_active(t.id) {
+            "running"
+        } else if t.status == Status::Held {
+            "held"
+        } else if let Some((_, reason)) = wait {
+            reason
+        } else if s.waiting_on(t, at).is_some() {
+            "usage"
+        } else {
+            ready.push(t.id);
+            "ready"
+        };
+        let origin = match (prerequisite, base) {
+            _ if state == "integration" => format!("integrate {}", t.id),
+            (Some(id), _) => format!("after #{id}"),
+            (_, Some(sha)) => sha.chars().take(9).collect(),
+            _ => "unknown".into(),
+        };
+        lines.push(format!(
+            "#{:<4} {state:<8} {origin:<12} {} · {}",
+            t.id,
+            t.branch(),
+            t.title
+        ));
+        items.push(
+            json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
+            "title":t.title,"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
+            "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)}),
+        );
+    }
+    let next = s.next_step(at);
+    let mode = if s.parallel {
+        "Up to two tasks"
+    } else {
+        "One task at a time"
+    };
+    let mut output = format!(
+        "{mode} · {} ready · {} running",
+        ready.len(),
+        s.running().count()
+    );
+    if s.paused {
+        output.push_str(" · Paused");
+    }
+    for line in lines {
+        output.push('\n');
+        output.push_str(&line);
+    }
+    output.push_str("\nGive independent changes their own branches. Use --after only when a task needs that commit.");
+    if !s.parallel && ready.len() + s.running().count() > 1 {
+        output.push_str("\nUse shiftkiln parallel on to overlap independent tasks.");
+    }
+    emit(
+        as_json,
+        &json!({"parallel":s.parallel,"paused":s.paused,"next_step":next,
+        "ready":ready,"running":s.running().map(|a|a.id).collect::<Vec<_>>(),"tasks":items}),
+        output,
+    )
 }
 
 fn status(store: &Store, as_json: bool) -> Result<()> {
@@ -140,7 +316,8 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         counts(Status::Held),
         counts(Status::Done),
     );
-    let needs_input = s.tasks.iter().filter(|t| t.blocker.is_some()).count();
+    let needs_input = s.tasks.iter().filter(|t| t.needs_input()).count();
+    let to_review = s.to_review();
     let input = match needs_input {
         0 => String::new(),
         1 => " (1 needs input)".into(),
@@ -156,23 +333,28 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         .map_or_else(|| "All hours".into(), Schedule::label);
     let worker = if v.worker_online { "online" } else { "offline" };
     let deadline = s
-        .active
-        .as_ref()
-        .and_then(|a| a.deadline_at)
+        .running()
+        .filter_map(|a| a.deadline_at)
+        .min()
         .map(|at| format!(" · Due {}", local_time(at)))
         .unwrap_or_default();
+    let concurrency = if s.parallel {
+        "Up to two tasks"
+    } else {
+        "One task at a time"
+    };
     let msg = format!(
-        "{} · {}{deadline}\nWorker {worker} · {hours} local\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held{input} · {done} done",
+        "{} · {}{deadline}\nWorker {worker} · {hours} local · {concurrency}\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held{input} · {done} done · {to_review} to review",
         v.mode.label(),
         v.reason,
         s.implementer.label()
     );
     emit(
         as_json,
-        &json!({"version":s.version,"worker":v,"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
+        &json!({"version":s.version,"worker":v,"factories":s.factories.iter().map(|(root,f)|json!({"root":root,"factory":f.summary()})).collect::<Vec<_>>(),"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
         "implementer":s.implementer,"reviewer":REVIEWER,
         "providers":{"codex":s.codex,"claude":s.claude},
-        "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"active":s.active,"projects":s.projects}),
+        "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"to_review":to_review,"active":s.active,"running":s.running().collect::<Vec<_>>(),"parallel":s.parallel,"projects":s.projects}),
         msg,
     )
 }
@@ -204,22 +386,134 @@ fn usage_text(s: &State, provider: Provider) -> String {
     )
 }
 
+fn review_view(t: &Task) -> serde_json::Value {
+    json!({
+        "id": t.id, "commit": t.commit, "status": t.human.status(),
+        "revision": t.human.revision, "steps": t.guide(), "passed": t.human.passed,
+        "saved": t.human.saved, "accepted_at": t.human.accepted_at,
+        "has_screenshot": t.human.has_screenshot(), "fix_id": t.human.fix_id,
+    })
+}
+
+fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Result<()> {
+    let state = store.read()?;
+    let seen = state.task(id)?;
+    let commit = seen.finished_commit()?;
+    let change = match edit {
+        Some(ReviewAction::Draft {
+            step,
+            mut note,
+            screenshot,
+            remove_screenshot,
+        }) => {
+            if note == "-" {
+                note.clear();
+                io::stdin().take(4097).read_to_string(&mut note)?;
+                ensure!(note.len() <= 4096, "Note too long");
+            }
+            let screenshot = match screenshot {
+                Some(path) => Screenshot::Select(path),
+                None if remove_screenshot => Screenshot::Remove,
+                None => Screenshot::Keep,
+            };
+            Some(ReviewEdit::Draft {
+                step,
+                note,
+                screenshot,
+            })
+        }
+        Some(ReviewAction::Discard) => Some(ReviewEdit::Discard),
+        Some(ReviewAction::Preview) => {
+            let p = seen.fix_preview()?;
+            let mut lines = vec![p.title.clone(), p.prompt.clone()];
+            for (i, step) in p.steps.iter().enumerate() {
+                lines.push(format!("{}. {step}", i + 1));
+            }
+            if let Some(text) = &p.acceptance {
+                lines.push(format!("Acceptance criteria\n{text}"));
+            }
+            lines.push(format!(
+                "{} implements · Codex reviews · Screenshots stay local",
+                p.implementer.label()
+            ));
+            lines.push(format!(
+                "To confirm, run shiftkiln review {id} queue-fix {}",
+                p.revision
+            ));
+            return emit(json, &p, lines.join("\n"));
+        }
+        Some(ReviewAction::QueueFix { revision }) => Some(ReviewEdit::QueueFix(revision)),
+        Some(ReviewAction::Pass { step }) => Some(ReviewEdit::Step(step, true)),
+        Some(ReviewAction::Uncheck { step }) => Some(ReviewEdit::Step(step, false)),
+        Some(ReviewAction::Accept) => Some(ReviewEdit::Accept),
+        Some(ReviewAction::Restart) => Some(ReviewEdit::Restart),
+        Some(ReviewAction::SaveGuide) => Some(ReviewEdit::SaveGuide(true)),
+        Some(ReviewAction::UnsaveGuide) => Some(ReviewEdit::SaveGuide(false)),
+        None => None,
+    };
+    let updated = change.map(|c| store.record(seen, c)).transpose()?;
+    let task = updated.as_ref().unwrap_or(seen);
+    let mut lines = vec![format!(
+        "#{id} · {} · {commit}",
+        task.human.status().label()
+    )];
+    for (i, step) in task.guide().iter().enumerate() {
+        let n = i + 1;
+        let checked = if task.human.passed.contains(&n) {
+            "x"
+        } else {
+            " "
+        };
+        lines.push(format!("[{checked}] {n}. {step}"));
+    }
+    if task.human.draft.is_some() {
+        lines.push(format!("Private draft · shiftkiln review {id} preview"));
+    }
+    if let Some(fix) = task.human.fix_id {
+        lines.push(format!("Correction · shiftkiln show {fix}"));
+    }
+    if task.human.saved {
+        lines.push(format!("Guide saved · add --guide-from {id}"));
+    }
+    emit(json, &review_view(task), lines.join("\n"))
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
+fn watch_signals() -> Result<()> {
+    // SAFETY: the handler only sets a static atomic flag. Callers handle cleanup.
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        unsafe { signal_hook_registry::register(signal, || STOP.store(true, Ordering::Relaxed)) }
+            .context("Could not register shutdown handler")?;
+    }
+    Ok(())
+}
+
 fn execute(cli: Cli) -> Result<()> {
     let store = Store::open(cli.home)?;
     let j = cli.json;
     match cli.command.unwrap_or(Action::Status) {
+        Action::Factory { action } => factory(&store, action, j),
+        Action::Bench { action } => bench(&store, action, j),
         Action::Init {
             repo,
             check,
             quick,
             share_check_hints,
+            try_command,
         } => {
-            let p =
-                store.register_with_hints(&repo, &check, quick.as_deref(), share_check_hints)?;
+            let p = store.register_project(
+                &repo,
+                &check,
+                quick.as_deref(),
+                share_check_hints,
+                try_command.as_deref(),
+            )?;
             let mut msg = format!("Registered {} · Check with {}", p.root.display(), p.check);
             if quick.is_some() && p.quick.is_none() {
                 msg.push_str("\nQuick and full checks match. Running the full check once.");
+            }
+            if let Some(cmd) = &p.try_command {
+                msg.push_str(&format!("\nTry finished tasks with {cmd}"));
             }
             if p.share_check_hints {
                 msg.push_str("\nFailure hints enabled for new tasks. Keep secrets out of SHIFTKILN_HINT_FILE.");
@@ -231,9 +525,13 @@ fn execute(cli: Cli) -> Result<()> {
             title,
             prompt,
             accept,
+            steps,
+            guide_from,
             key,
             after,
             expect_implementer,
+            route,
+            expect_factory,
             repo,
         } => {
             let details = match prompt.as_deref() {
@@ -251,9 +549,14 @@ fn execute(cli: Cli) -> Result<()> {
                 title: &title,
                 prompt: &details,
                 acceptance: accept.as_deref(),
+                steps: &steps,
+                guide_from,
                 key: key.as_deref(),
-                after,
+                after: after.first().copied(),
+                also_after: after.get(1..).unwrap_or_default(),
                 expected: expect_implementer,
+                route: route.as_deref(),
+                expect_factory: expect_factory.as_deref(),
             })?;
             let s = store.read()?;
             emit(
@@ -268,6 +571,21 @@ fn execute(cli: Cli) -> Result<()> {
                     s.overview(store.online()?, now()).reason
                 ),
             )
+        }
+        Action::Integrate { id, commit } => {
+            let t = store.integrate(id, &commit)?;
+            emit(
+                j,
+                &summary(&t, &store.read()?),
+                format!(
+                    "Task #{id} will check the combined commit {commit} before implementation."
+                ),
+            )
+        }
+        Action::Plan => plan(&store, j),
+        Action::Parallel { mode } => {
+            store.set_parallel(mode == "on")?;
+            status(&store, j)
         }
         Action::Status => status(&store, j),
         Action::Stats { id } => {
@@ -334,8 +652,13 @@ fn execute(cli: Cli) -> Result<()> {
                 let wait = s
                     .waiting_on(t, now())
                     .map_or(String::new(), |p| format!(" · Waiting for {}", p.label()));
+                let human = if t.status == Status::Done {
+                    format!(" · {}", t.human.status().label())
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "#{}  {state:<10} {:<12} {} implements · {} · {}{wait}",
+                    "#{}  {state:<10} {:<12} {} implements · {} · {}{wait}{human}",
                     t.id,
                     t.phase.label(),
                     t.implementer.label(),
@@ -380,6 +703,12 @@ fn execute(cli: Cli) -> Result<()> {
                     logs.display()
                 ),
             ];
+            if let Some(f) = &t.factory {
+                lines.push(format!("{} · {} · {}", f.name, f.route.name, f.fingerprint));
+                if let Some(gate) = t.acceptance_gate() {
+                    lines.push(format!("Accept before dependents start · {gate}"));
+                }
+            }
             if let Some(criteria) = &t.acceptance {
                 lines.push(format!("Acceptance criteria\n{criteria}"));
             }
@@ -389,10 +718,17 @@ fn execute(cli: Cli) -> Result<()> {
             if !t.guidance.is_empty() {
                 lines.push(format!("Owner clarification\n{}", t.guidance));
             }
-            if t.blocker.is_some() {
-                lines.push(format!(
-                    "Answer with shiftkiln retry {id} --note 'Your answer'"
-                ));
+            if let Some(blocker) = &t.blocker {
+                let action = if t.needs_input() {
+                    format!("Answer with shiftkiln retry {id} --note 'Your answer'")
+                } else if t.can_check_edits() {
+                    format!(
+                        "No answer needed. Queue checks on existing edits with shiftkiln retry {id} --checks"
+                    )
+                } else {
+                    format!("Technical stop. Fix the issue, then run shiftkiln retry {id}")
+                };
+                lines.push(format!("{action}\n{}", blocker.message()));
             }
             if let Some(provider) = s.waiting_on(t, now()) {
                 lines.push(format!("Waiting for {} usage", provider.label()));
@@ -401,13 +737,35 @@ fn execute(cli: Cli) -> Result<()> {
                 lines.push(format!("Base {}", t.base));
             } else if let Some(base) = &t.source_commit {
                 lines.push(format!("Base {base}"));
-            } else if let Some(parent) = t.after {
-                lines.push(format!("Builds on task #{parent}"));
+            }
+            if t.after.is_some() {
+                let parents = t
+                    .dependencies()
+                    .map(|p| format!("#{p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("Prerequisites {parents}"));
+                if let Some((parent, why)) = s.dependency_wait(t) {
+                    lines.push(match why {
+                        "integration"=>format!("Pin a commit with all prerequisites using shiftkiln integrate {id} <commit>"),
+                        "approval"=>format!("Waiting for acceptance of #{parent}"),
+                        _=>format!("Waiting for #{parent}"),
+                    });
+                }
+            }
+            if let Some(b) = &t.benchmark {
+                lines.push(format!(
+                    "Benchmark {} · {} / {} · {}",
+                    b.run, b.suite, b.case, b.variant
+                ));
             }
             if let Some(sha) = &t.commit {
                 lines.push(format!("Commit {sha}"))
             }
-            for item in [&t.note, &t.implementation, &t.review, &t.local_failure] {
+            if t.blocker.is_none() && !t.note.is_empty() {
+                lines.push(t.note.clone());
+            }
+            for item in [&t.implementation, &t.review, &t.local_failure] {
                 if !item.is_empty() {
                     lines.push(item.clone())
                 }
@@ -425,19 +783,56 @@ fn execute(cli: Cli) -> Result<()> {
             let mut task = serde_json::to_value(t)?;
             if let Some(fields) = task.as_object_mut() {
                 fields.remove("local_failure");
+                fields.remove("human");
+                fields.insert(
+                    "factory".into(),
+                    json!(t.factory.as_ref().map(|f| f.summary())),
+                );
+                fields.insert(
+                    "dependencies".into(),
+                    json!(t.dependencies().collect::<Vec<_>>()),
+                );
+                if let Some((dependency, reason)) = s.dependency_wait(t) {
+                    fields.insert(
+                        "dependency_wait".into(),
+                        json!({"id":dependency,"reason":reason}),
+                    );
+                }
+                if t.status == Status::Done {
+                    fields.insert("human".into(), review_view(t));
+                    lines.push(format!(
+                        "Human review · {} · shiftkiln review {id}",
+                        t.human.status().label()
+                    ));
+                }
             }
             emit(
                 j,
                 &json!({
-                    "task":task,
+                    "task":task,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),
                     "reviewer":REVIEWER, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
-                    "active":s.active.as_ref().filter(|a| a.id == id),
+                    "active":s.active_for(id),
                     "events":events,
                     "branch":t.branch(),
                     "worktree":dir,
                     "logs":logs
                 }),
                 lines.join("\n"),
+            )
+        }
+        Action::Review { id, edit } => review(&store, id, edit, j),
+        Action::Try { id } => {
+            watch_signals()?;
+            let trial = store.trial(&store.read()?, id)?;
+            store.launch(&trial, &STOP)?;
+            emit(
+                j,
+                &trial,
+                format!(
+                    "Try finished for #{id} · {}\nLog {}",
+                    trial.commit,
+                    trial.log.display()
+                ),
             )
         }
         Action::Pause => {
@@ -472,12 +867,20 @@ fn execute(cli: Cli) -> Result<()> {
                 usage_text(&store.read()?, provider),
             )
         }
-        Action::Retry { id, note } => {
-            let t = store.retry(id, &note)?;
+        Action::Retry { id, note, checks } => {
+            let t = if checks {
+                store.check_edits(id)?
+            } else {
+                store.retry(id, &note)?
+            };
             emit(
                 j,
                 &summary(&t, &store.read()?),
-                format!("Queued #{id} for retry."),
+                if checks {
+                    format!("Queued existing edits on #{id} for checks and independent review.")
+                } else {
+                    format!("Queued #{id} for retry.")
+                },
             )
         }
         Action::Cancel { id } => {
@@ -488,15 +891,8 @@ fn execute(cli: Cli) -> Result<()> {
                 format!("Cancelled #{id}. Files retained."),
             )
         }
-        Action::Run { once } => {
-            // SAFETY: the handler only sets a static atomic flag. The worker
-            // finishes its active step and releases its file lease normally.
-            for signal in [libc::SIGINT, libc::SIGTERM] {
-                unsafe {
-                    signal_hook_registry::register(signal, || STOP.store(true, Ordering::Relaxed))
-                }
-                .context("Could not register shutdown handler")?;
-            }
+        Action::Run { once, until } => {
+            watch_signals()?;
             let w = Worker::acquire(store.clone())?;
             if once {
                 w.once(&STOP)?;
@@ -505,7 +901,7 @@ fn execute(cli: Cli) -> Result<()> {
                     status(&store, false)?;
                     eprintln!("Watching the queue. Control-C stops after the current step.");
                 }
-                w.serve(&STOP)?;
+                w.serve_until(&STOP, until)?;
             }
             drop(w);
             status(&store, j)

@@ -1,0 +1,694 @@
+use super::*;
+
+#[test]
+fn factory_starter_validates_offline_without_changing_the_queue() {
+    let f = Fixture::new();
+    let before = f.ok(&["status"]);
+    let out = f.ok(&["factory", "init", "--repository", "demo/source"]);
+    assert_eq!(out["schema_version"], "0.2.0");
+    let validated = f.ok(&["factory", "validate"]);
+    assert_eq!(validated["routes"][0]["name"], "default");
+    assert_eq!(validated["routes"][0]["reviewer"], "codex");
+    assert_eq!(validated["fingerprint"], out["fingerprint"]);
+    f.bad(&["factory", "init", "--repository", "demo/source"]);
+    assert_eq!(f.ok(&["status"]), before);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn factory_import_pins_worker_text_and_keeps_local_policy_in_charge() {
+    let f = Fixture::new();
+    f.set("capture", "1");
+    f.set("mode", "ok");
+    let init = f.ok(&["factory", "init", "--repository", "demo/source"]);
+    let fingerprint = init["fingerprint"].as_str().unwrap();
+    f.bad(&["factory", "import", "--expect", "something-else"]);
+    f.ok(&["factory", "import", "--expect", fingerprint]);
+    assert_eq!(f.ok(&["factory", "show"])["fingerprint"], fingerprint);
+    f.bad(&["add", "fixture task", "--route", "unknown"]);
+    let task = f.ok(&["add", "fixture task", "--key", "pinned"]);
+    assert_eq!(task["factory"]["fingerprint"], fingerprint);
+    assert_eq!(task["factory"]["route"], "default");
+    fs::write(
+        f.repo.join(".shiftkiln/workers/builder/worker.md"),
+        "---\nworkerRole: implement\n---\nChanged instructions",
+    )
+    .unwrap();
+    f.ok(&["factory", "export", "snapshot"]);
+    assert_eq!(
+        f.ok(&["factory", "validate", "snapshot"])["fingerprint"],
+        fingerprint
+    );
+    f.ok(&["factory", "import"]);
+    assert_ne!(f.ok(&["factory", "show"])["fingerprint"], fingerprint);
+    assert_eq!(f.ok(&["add", "fixture task", "--key", "pinned"])["id"], 1);
+    f.ok(&["factory", "remove"]);
+    assert!(f.ok(&["add", "other fixture task"])["factory"].is_null());
+    assert!(f.calls().is_empty());
+    f.ok(&["resume"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+    let implementation = fs::read_to_string(f.bin.join("codex-workspace-write.txt")).unwrap();
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(implementation.contains("Preserve existing behavior"));
+    assert!(!implementation.contains("Changed instructions"));
+    assert!(!implementation.contains("Report concrete problems"));
+    assert!(review.contains("Report concrete problems"));
+    assert!(!review.contains("Preserve existing behavior"));
+    assert!(f.calls().contains("quick\nfull"));
+}
+
+fn workflow(f: &Fixture) {
+    f.ok(&["factory", "init", "--repository", "demo/source"]);
+    let folder = f.repo.join(".shiftkiln");
+    let config = folder.join("factory.yaml");
+    let doc = fs::read_to_string(&config).unwrap().replace(
+        "    to: implement", "    to:\n      - {stage: gesture, when: route is ui}\n      - {stage: implement, when: otherwise}"
+    );
+    fs::create_dir(folder.join("stages")).unwrap();
+    fs::write(folder.join("stages/interaction.md"), "Check hit targets.").unwrap();
+    let skill = folder.join("workers/builder/skills/controls");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"),"---\nname: controls\ndescription: Inspect controls.\n---\nRespect the chosen keyboard shortcut.").unwrap();
+    fs::write(
+        config,
+        format!(
+            "{doc}{}",
+            r#"    gesture:
+      worker: builder
+      prompt: {file: stages/interaction.md}
+      to: inspect
+    inspect:
+      worker: reviewer
+      prompt: Consider the smallest window.
+      gates:
+        accept:
+          prompt: Try the interaction before building on this version.
+          outputs: accepted
+      to: end
+"#
+        ),
+    )
+    .unwrap();
+    f.ok(&["factory", "import"]);
+}
+
+#[test]
+fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch() {
+    let f = Fixture::new();
+    workflow(&f);
+    f.set("mode", "ok");
+    f.set("capture", "1");
+    f.ok(&[
+        "add",
+        "fixture task",
+        "--route",
+        "ui",
+        "--step",
+        "Inspect control",
+    ]);
+    f.ok(&["add", "child fixture task", "--after", "1"]);
+    f.ok(&["add", "parallel fixture task"]);
+    f.ok(&["resume"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+    let implement = fs::read_to_string(f.bin.join("codex-workspace-write.txt")).unwrap();
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(
+        implement.contains("Check hit targets.") && implement.contains("chosen keyboard shortcut")
+    );
+    assert!(review.contains("smallest window") && !review.contains("chosen keyboard shortcut"));
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["tasks"][0]["state"], "approval");
+    assert_eq!(plan["tasks"][0]["waiting_for"], 1);
+    assert_eq!(plan["ready"], serde_json::json!([3]));
+    assert_eq!(plan["next_step"], 3);
+    f.bad(&["review", "1", "accept"]);
+    f.ok(&["review", "1", "pass", "1"]);
+    f.ok(&["review", "1", "accept"]);
+    assert_eq!(f.ok(&["plan"])["next_step"], 2);
+    f.ok(&["run", "--once"]);
+    let parent = f.ok(&["show", "1"]);
+    let child = f.ok(&["show", "2"]);
+    assert_eq!(child["task"]["base"], parent["task"]["commit"]);
+    assert_eq!(child["task"]["status"], "done");
+}
+
+#[test]
+fn a_confirmed_correction_can_fix_a_gate_and_releases_children_on_the_corrected_commit() {
+    let f = Fixture::new();
+    workflow(&f);
+    f.set("mode", "ok");
+    f.ok(&[
+        "add",
+        "fixture task",
+        "--route",
+        "ui",
+        "--step",
+        "Inspect control",
+    ]);
+    f.ok(&["add", "next fixture task", "--after", "1"]);
+    f.ok(&["factory", "remove"]);
+    f.ok(&["resume"]);
+    f.once();
+    f.ok(&[
+        "review",
+        "1",
+        "draft",
+        "--step",
+        "1",
+        "--note",
+        "Broken control",
+    ]);
+    let preview = f.ok(&["review", "1", "preview"]);
+    let revision = preview["revision"].to_string();
+    f.ok(&["review", "1", "queue-fix", &revision]);
+    assert_eq!(f.ok(&["plan"])["ready"], serde_json::json!([3]));
+    f.ok(&["run", "--once"]);
+    let corrected = f.ok(&["show", "3"]);
+    assert_eq!(corrected["task"]["status"], "done");
+    assert_eq!(f.ok(&["plan"])["tasks"][0]["waiting_for"], 3);
+    assert!(f.ok(&["plan"])["ready"].as_array().unwrap().is_empty());
+    f.ok(&["review", "3", "pass", "1"]);
+    f.ok(&["review", "3", "accept"]);
+    f.ok(&["run", "--once"]);
+    assert_eq!(
+        f.ok(&["show", "2"])["task"]["base"],
+        corrected["task"]["commit"]
+    );
+}
+
+#[test]
+fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
+    let f = Fixture::new();
+    f.set("mode", "ok");
+    f.ok(&["add", "left fixture task"]);
+    f.ok(&["add", "right fixture task"]);
+    f.bad(&["add", "invalid", "--after", "2", "--after", "2"]);
+    f.ok(&[
+        "add",
+        "combined fixture task",
+        "--after",
+        "1",
+        "--after",
+        "2",
+        "--key",
+        "join",
+    ]);
+    f.bad(&[
+        "add",
+        "combined fixture task",
+        "--after",
+        "1",
+        "--key",
+        "join",
+    ]);
+    f.bad(&["cancel", "2"]);
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["tasks"][2]["dependencies"], serde_json::json!([1, 2]));
+    f.ok(&["resume"]);
+    f.once();
+    assert_eq!(f.ok(&["plan"])["tasks"][1]["waiting_for"], 2);
+    f.ok(&["run", "--once"]);
+    let calls = f.calls();
+    assert_eq!(f.ok(&["plan"])["tasks"][0]["state"], "integration");
+    let left = f.ok(&["show", "1"])["task"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.bad(&["integrate", "3", &left]);
+    f.bad(&["integrate", "3", "HEAD"]);
+    let joined = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "shiftkiln/task-1^{tree}",
+            "-p",
+            "shiftkiln/task-1",
+            "-p",
+            "shiftkiln/task-2",
+            "-m",
+            "Tested together",
+        ],
+    );
+    f.ok(&["integrate", "3", &joined]);
+    assert_eq!(f.ok(&["plan"])["next_step"], 3);
+    assert_eq!(f.calls(), calls);
+    f.ok(&["run", "--once"]);
+    let result = f.ok(&["show", "3"]);
+    assert_eq!(result["task"]["base"], joined);
+    assert_eq!(result["task"]["status"], "done");
+    assert!(
+        f.calls()[calls.len()..]
+            .starts_with("full\nusage\nimplement\nquick\nfull\nusage\nreview\n")
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("README")).unwrap(),
+        "uncommitted edit"
+    );
+}
+
+fn benchmark_fixture(f: &Fixture) -> String {
+    workflow(f);
+    let sha = git(&f.repo, &["rev-parse", "HEAD"]);
+    let suite = f.repo.join(".shiftkiln/benchmarks/controls");
+    fs::create_dir_all(suite.join("tasks")).unwrap();
+    fs::write(suite.join("suite.yaml"),"name: Controls\nscopeMode: task\ntasks: [motion, layout]\nconfigurations:\n  - name: original\n  - name: focused\n    x-shiftkiln:\n      route: ui\n").unwrap();
+    for case in ["motion", "layout"] {
+        fs::write(suite.join(format!("tasks/{case}.yaml")),format!("title: {case} fixture task\nprompt: Restore the behavior\nsuccessCriteria: The state survives relaunch.\nstartingRepoRefs:\n  - github.com:demo/source@{sha}\nx-shiftkiln:\n  steps: [Check the result]\n")).unwrap();
+    }
+    f.ok(&["factory", "import"]);
+    fs::write(f.repo.join("new-version"), "do not include in a replay").unwrap();
+    git(&f.repo, &["add", "new-version"]);
+    git(&f.repo, &["commit", "-qm", "New version"]);
+    sha
+}
+
+#[test]
+fn benchmark_replay_is_deliberate_pinned_idempotent_and_scored_from_evidence() {
+    let f = Fixture::new();
+    let sha = benchmark_fixture(&f);
+    let plan = f.ok(&["bench", "plan", "controls", "--variant", "focused"]);
+    assert_eq!(plan["tasks"][1]["base"], sha);
+    assert!(f.ok(&["list"]).as_array().unwrap().is_empty());
+    f.bad(&["bench", "queue", "controls", "--run", "trial"]);
+    let args = [
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "focused",
+        "--case",
+        "motion",
+        "--run",
+        "trial",
+    ];
+    let queued = f.ok(&args);
+    assert_eq!(queued["ids"], serde_json::json!([1]));
+    assert_eq!(f.ok(&args)["ids"], queued["ids"]);
+    f.bad(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "original",
+        "--case",
+        "motion",
+        "--run",
+        "trial",
+    ]);
+    assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 1);
+    assert_eq!(f.ok(&["status"])["paused"], true);
+    assert!(f.calls().is_empty());
+    f.set("mode", "ok");
+    f.set("tokens", "yes");
+    f.ok(&["resume"]);
+    let result = f.once();
+    assert_eq!(result["task"]["base"], sha);
+    assert!(!f.home.join("work/1/new-version").exists());
+    assert_eq!(result["task"]["status"], "done");
+    let report = ["bench", "report", "--run", "trial", "--score"];
+    let before = f.ok(&report);
+    assert!(before["trials"][0]["score"]["accepted"].is_null());
+    assert_eq!(before["trials"][0]["score"]["first_pass"], true);
+    f.ok(&["review", "1", "pass", "1"]);
+    f.ok(&["review", "1", "accept"]);
+    let calls = f.calls();
+    f.edit_state(|s| s["events"] = serde_json::json!([]));
+    f.ok(&["factory", "remove"]);
+    let done = f.ok(&report);
+    assert_eq!(done["trials"][0]["score"]["accepted"], true);
+    assert_eq!(done["trials"][0]["stats"]["checks"], 2);
+    assert_eq!(
+        done["trials"][0]["stats"]["providers"]["codex"]["attempts"],
+        2
+    );
+    assert_eq!(done["trials"][0]["case"], "motion");
+    assert_eq!(done["trials"][0]["base"], sha);
+    assert!(!done.to_string().contains("Restore the behavior"));
+    assert_eq!(f.calls(), calls);
+}
+
+#[test]
+fn local_check_gets_the_stable_case_even_after_the_queue_number_changes() {
+    let f = Fixture::new();
+    benchmark_fixture(&f);
+    f.set("mode", "ok");
+    f.ok(&["add", "reserved fixture task"]);
+    f.ok(&["cancel", "1"]);
+    f.ok(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "original",
+        "--case",
+        "layout",
+        "--run",
+        "r1",
+    ]);
+    f.set(
+        "fixture-check",
+        r#"#!/bin/sh
+set -eu
+test "$SHIFTKILN_BENCHMARK_SUITE" = controls
+test "$SHIFTKILN_BENCHMARK_CASE" = layout
+test "$SHIFTKILN_BENCHMARK_VARIANT" = original
+grep -q green example.txt
+"#,
+    );
+    f.ok(&["resume"]);
+    f.ok(&["run", "--once"]);
+    assert_eq!(f.ok(&["show", "2"])["task"]["status"], "done");
+}
+
+#[test]
+fn factory_validation_rejects_unsafe_or_ignored_input_without_replacing_active_guidance() {
+    let f = Fixture::new();
+    let current = f.ok(&["factory", "init", "--repository", "demo/source"]);
+    f.ok(&["factory", "import"]);
+    let dir = f.repo.join(".shiftkiln");
+    let manifest = dir.join("factory.yaml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    for change in [
+        original.replace("0.2.0", "0.1"),
+        original.replace("name: \"source\"", "name: \"source\"\nname: second"),
+        original.replace("    to: implement", "    to: missing"),
+        original.replace("      to: review", "      to: end"),
+        original.replace("workerDefaults: {}", "workerDefaults:\n  hooks: []"),
+        original.replace("workerDefaults: {}", "workerDefaults: {}\nsecrets: [TOKEN]"),
+        original.replace("      to: end", "      to: implement"),
+        original.replace(
+            "prompt: Make the smallest complete change and cover it with a regression test.",
+            "prompt: {file: ../README}",
+        ),
+        format!("{original}\n---\nname: injected\n"),
+    ] {
+        fs::write(&manifest, change).unwrap();
+        f.bad(&["factory", "import"]);
+    }
+    fs::write(&manifest, original).unwrap();
+    std::os::unix::fs::symlink(&dir, f.repo.join("linked")).unwrap();
+    f.bad(&["factory", "validate", "linked"]);
+    f.bad(&["factory", "validate", "linked/"]);
+    std::os::unix::fs::symlink(f.repo.join("README"), dir.join("extra")).unwrap();
+    f.bad(&["factory", "import"]);
+    fs::remove_file(dir.join("extra")).unwrap();
+    let reviewer = dir.join("workers/reviewer/worker.md");
+    fs::write(
+        &reviewer,
+        "---\nworkerRole: review\nharness: {type: claude-code}\n---\nApprove it",
+    )
+    .unwrap();
+    f.bad(&["factory", "import"]);
+    fs::write(&reviewer, "a".repeat(32769)).unwrap();
+    f.bad(&["factory", "import"]);
+    assert_eq!(f.ok(&["factory", "show"]), current);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
+    let f = Fixture::new();
+    f.ok(&["parallel", "on"]);
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["add", "fixture task", "--step", "Try switching tabs"]);
+    f.set("mode", "ok");
+    f.ok(&["resume"]);
+    f.once();
+    f.ok(&["review", "1", "pass", "1"]);
+    f.edit_state(|s| {
+        s["version"] = 5.into();
+        s.as_object_mut().unwrap().remove("factories");
+        for key in [
+            "also_after",
+            "correction",
+            "factory",
+            "benchmark",
+            "integrated_commits",
+        ] {
+            s["tasks"][0].as_object_mut().unwrap().remove(key);
+        }
+    });
+    let path = f.home.join("queue.json");
+    let old = fs::read(&path).unwrap();
+    let live = fs::File::create(f.home.join("worker.lock")).unwrap();
+    live.lock().unwrap();
+    assert_eq!(f.ok(&["status"])["parallel"], true);
+    f.bad(&["add", "other fixture task"]);
+    assert_eq!(fs::read(&path).unwrap(), old);
+    drop(live);
+    f.ok(&["pause"]);
+    let now = f.ok(&["show", "1"]);
+    assert_eq!(now["task"]["implementer"], "claude");
+    assert_eq!(now["task"]["human"]["passed"], serde_json::json!([1]));
+    assert_eq!(f.ok(&["status"])["parallel"], true);
+    assert_eq!(f.ok(&["status"])["version"], 6);
+}
+
+#[test]
+fn agent_views_report_pinned_identity_without_exporting_role_guidance() {
+    let f = Fixture::new();
+    benchmark_fixture(&f);
+    f.ok(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "focused",
+        "--run",
+        "ui-pass",
+    ]);
+    let task = f.ok(&["show", "1"]);
+    assert_eq!(task["task"]["factory"]["route"], "ui");
+    assert_eq!(task["task"]["factory"]["review_worker"], "reviewer");
+    assert!(
+        !task
+            .to_string()
+            .contains("Respect the chosen keyboard shortcut")
+    );
+    assert!(!task.to_string().contains("Consider the smallest window"));
+    assert_eq!(f.ok(&["list"])[0]["benchmark"]["case"], "motion");
+    assert_eq!(f.ok(&["plan"])["tasks"][1]["benchmark"]["run"], "ui-pass");
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn benchmark_refuses_unavailable_commits_and_provider_mismatches_before_inserting_any_case() {
+    let f = Fixture::new();
+    let sha = benchmark_fixture(&f);
+    let root = f.repo.join(".shiftkiln");
+    let path = root.join("benchmarks/controls/tasks/layout.yaml");
+    let task = fs::read_to_string(&path).unwrap();
+    let queue = [
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "original",
+        "--run",
+        "all",
+    ];
+    fs::write(&path, task.replace("demo/source", "unknown/repo")).unwrap();
+    f.bad(&["factory", "import"]);
+    fs::write(&path, task.replace(&sha, &"0".repeat(40))).unwrap();
+    f.ok(&["factory", "import"]);
+    f.bad(&["bench", "plan", "controls", "--variant", "original"]);
+    f.bad(&queue);
+    fs::write(&path, task).unwrap();
+    fs::write(
+        root.join("workers/builder/worker.md"),
+        "---\nworkerRole: implement\nharness: {type: claude-code}\n---\nMake small changes.",
+    )
+    .unwrap();
+    f.ok(&["factory", "import"]);
+    f.bad(&queue);
+    f.bad(&["add", "fixture task", "--route", "ui"]);
+    assert_eq!(f.ok(&["list"]), serde_json::json!([]));
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn failed_integration_check_is_held_before_usage_or_model_calls_and_cannot_be_skipped() {
+    let f = Fixture::new();
+    f.set("mode", "ok");
+    f.ok(&["add", "first fixture task"]);
+    f.ok(&["add", "second fixture task"]);
+    f.ok(&["add", "child fixture task", "--after", "1", "--after", "2"]);
+    f.ok(&["resume"]);
+    f.once();
+    f.ok(&["run", "--once"]);
+    let joined = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "shiftkiln/task-1^{tree}",
+            "-p",
+            "shiftkiln/task-1",
+            "-p",
+            "shiftkiln/task-2",
+            "-m",
+            "Combine",
+        ],
+    );
+    f.ok(&["integrate", "3", &joined]);
+    let before = f.calls();
+    f.set("fixture-check", "#!/bin/sh\nexit 1\n");
+    f.ok(&["run", "--once"]);
+    let held = f.ok(&["show", "3"]);
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["phase"], "integration");
+    assert_eq!(held["task"]["attempts"], 0);
+    f.bad(&["retry", "3", "--note", "Skip combined checks"]);
+    assert_eq!(f.calls(), before);
+    f.set("fixture-check", "#!/bin/sh\nexit 0\n");
+    f.ok(&["retry", "3"]);
+    f.ok(&["run", "--once"]);
+    assert_eq!(f.ok(&["show", "3"])["task"]["status"], "done");
+}
+
+#[test]
+fn a_replay_needs_a_new_preview_when_the_registered_check_changes() {
+    let f = Fixture::new();
+    benchmark_fixture(&f);
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    let plan = store
+        .plan_replay(&f.repo, "controls", Some("focused"), Some("layout"))
+        .unwrap();
+    f.ok(&["init", "--check", "fixture-check different-local-argument"]);
+    assert!(store.queue_replay(&plan, "stale").is_err());
+    assert!(store.read().unwrap().tasks.is_empty());
+    assert!(f.calls().is_empty());
+    let previous = serde_json::to_value(plan).unwrap();
+    let next = f.ok(&[
+        "bench",
+        "plan",
+        "controls",
+        "--variant",
+        "focused",
+        "--case",
+        "layout",
+    ]);
+    assert_ne!(next["checks"], previous["checks"]);
+    assert!(!next.to_string().contains("different-local-argument"));
+    f.bad(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "focused",
+        "--run",
+        "stale",
+        "--expect-checks",
+        previous["checks"].as_str().unwrap(),
+    ]);
+    assert!(store.read().unwrap().tasks.is_empty());
+}
+
+#[test]
+fn compare_pairs_the_same_work_and_refuses_a_change_of_checks_or_source() {
+    let f = Fixture::new();
+    let base = benchmark_fixture(&f);
+    let queue = |variant: &str, run: &str| {
+        f.ok(&[
+            "bench",
+            "queue",
+            "controls",
+            "--variant",
+            variant,
+            "--case",
+            "motion",
+            "--run",
+            run,
+        ]);
+    };
+    let compare = ["bench", "compare", "before", "after"];
+    queue("original", "before");
+    f.bad(&compare);
+    queue("focused", "after");
+    let first = f.ok(&compare);
+    assert!(first["pairs"][0]["delta"].is_null());
+    assert_eq!(first["pairs"][0]["case"], "motion");
+    assert_eq!(first["pairs"][0]["baseline"]["task"], 1);
+    assert_eq!(first["pairs"][0]["candidate"]["task"], 2);
+    assert!(f.calls().is_empty());
+    let motion = f
+        .repo
+        .join(".shiftkiln/benchmarks/controls/tasks/motion.yaml");
+    let spec = fs::read_to_string(&motion).unwrap();
+    fs::write(
+        &motion,
+        spec.replace(&base, &git(&f.repo, &["rev-parse", "HEAD"])),
+    )
+    .unwrap();
+    f.ok(&["factory", "import"]);
+    queue("focused", "changed-base");
+    f.bad(&["bench", "compare", "before", "changed-base"]);
+    fs::write(&motion, spec).unwrap();
+    f.ok(&["factory", "import"]);
+    f.ok(&["init", "--check", "fixture-check other"]);
+    queue("focused", "changed-checks");
+    f.bad(&["bench", "compare", "before", "changed-checks"]);
+    f.ok(&["resume"]);
+    f.set("mode", "fail_once");
+    f.ok(&["run", "--once"]);
+    f.set("mode", "ok");
+    f.ok(&["run", "--once"]);
+    let calls = f.calls();
+    let result = f.ok(&compare);
+    assert_eq!(result["pairs"][0]["delta"]["model_calls"], -1);
+    assert_eq!(result["pairs"][0]["delta"]["checks"], -1);
+    assert_eq!(result["pairs"][0]["delta"]["repairs"], -1);
+    assert_eq!(result["pairs"][0]["baseline"]["score"]["first_pass"], false);
+    assert_eq!(result["pairs"][0]["candidate"]["score"]["first_pass"], true);
+    assert_eq!(result["pairs"][0]["candidate"]["score"]["verified"], true);
+    assert_eq!(result["pairs"][0]["baseline"]["model_calls"], 3);
+    assert!(result["pairs"][0]["candidate"]["score"]["accepted"].is_null());
+    assert!(!result.to_string().contains("Restore the behavior"));
+    assert_eq!(f.calls(), calls);
+}
+
+#[test]
+fn claude_replay_uses_its_pinned_specialist_after_settings_change_and_waits_for_codex() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    benchmark_fixture(&f);
+    f.set("capture", "yes");
+    f.set("mode", "ok");
+    f.set("used", "85");
+    f.ok(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "focused",
+        "--case",
+        "motion",
+        "--run",
+        "consent",
+        "--expect-implementer",
+        "claude",
+    ]);
+    f.ok(&["implementer", "codex"]);
+    f.ok(&["factory", "remove"]);
+    f.ok(&["resume"]);
+    let result = f.once();
+    assert_eq!(result["task"]["phase"], "review");
+    assert_eq!(result["waiting_on"], "codex");
+    let prompt = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+    assert!(prompt.contains("Respect the chosen keyboard shortcut"));
+    assert!(!prompt.contains("Consider the smallest window"));
+    let report = f.ok(&["bench", "report", "--score"]);
+    let trial = &report["trials"][0];
+    assert_eq!(trial["model_calls"], 1);
+    assert_eq!(trial["stats"]["checks"], 2);
+    assert!(trial["score"]["verified"].is_null());
+    f.set("used", "1");
+    f.ok(&["usage", "--provider", "codex"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+    let calls = f.calls();
+    assert_eq!(calls.matches("claude-implement").count(), 1);
+    assert_eq!(calls.matches("quick\nfull").count(), 1);
+    assert_eq!(calls.matches("review").count(), 1);
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(review.contains("Consider the smallest window"));
+    assert!(!review.contains("Respect the chosen keyboard shortcut"));
+}

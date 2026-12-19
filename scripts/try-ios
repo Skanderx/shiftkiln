@@ -1,0 +1,95 @@
+#!/usr/bin/python3 -I
+"""Built into the Mac CLI and desktop app. All arguments are passed verbatim."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+from uuid import UUID
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def run(*command):
+    subprocess.run(command, check=True)
+
+
+def select_device(devices, requested):
+    matches = [
+        d for runtime, group in devices.items() if ".iOS-" in runtime
+        for d in group if d.get("isAvailable")
+        and requested in (d["name"], d["udid"])
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Found {len(matches)} iOS simulators matching {requested!r}. "
+            "Use one exact device name or UDID from xcrun simctl list devices available."
+        )
+    return str(UUID(matches[0]["udid"])).upper()
+
+
+def app_path(settings, derived):
+    apps = [
+        Path(s["TARGET_BUILD_DIR"]) / s["FULL_PRODUCT_NAME"]
+        for item in settings for s in [item["buildSettings"]]
+        if s.get("PRODUCT_TYPE") == "com.apple.product-type.application"
+        and s.get("PLATFORM_NAME") == "iphonesimulator"
+    ]
+    if len(apps) != 1:
+        raise ValueError("Choose a scheme that builds one iOS app for Simulator.")
+    app = apps[0].resolve()
+    if derived not in app.parents or app.suffix != ".app":
+        raise ValueError("Use a custom Try command for nonstandard product directories.")
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="try-ios", description="Build and open a task on an iOS simulator.")
+    parser.add_argument("scheme")
+    parser.add_argument("device", help="Exact iOS simulator name or UDID")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--project", help="Relative .xcodeproj path")
+    source.add_argument("--workspace", help="Relative .xcworkspace path")
+    args = parser.parse_args()
+    if not os.environ.get("SHIFTKILN_TRY_DIR"):
+        raise ValueError("Set this as a Try command and run shiftkiln try ID.")
+    derived = (Path(os.environ["SHIFTKILN_TRY_DIR"]) / "DerivedData").resolve()
+    dev = Path(os.environ.get("DEVELOPER_DIR") or output("/usr/bin/xcode-select", "-p")).resolve()
+    hub = dev.parent / "Applications/DeviceHub.app"
+    simulator = dev / "Applications/Simulator.app"
+    if not (hub.is_dir() or simulator.is_dir()):
+        raise ValueError("Select an Xcode installation that includes Device Hub or Simulator.")
+    simctl = ("/usr/bin/xcrun", "simctl")
+    data = json.loads(output(*simctl, "list", "devices", "available", "-j"))
+    udid = select_device(data["devices"], args.device)
+    build = ["/usr/bin/xcrun", "xcodebuild", "-scheme", args.scheme,
+             "-configuration", "Debug", "-destination", f"platform=iOS Simulator,id={udid}",
+             "-sdk", "iphonesimulator", "-derivedDataPath", derived]
+    if args.project or args.workspace:
+        path = Path(args.project or args.workspace).resolve()
+        if Path.cwd() not in path.parents:
+            raise ValueError("Select a project or workspace inside this task.")
+        build.extend(["-project" if args.project else "-workspace", path])
+    app = app_path(json.loads(output(*build, "-showBuildSettings", "-json")), derived)
+    run(*build, "build")
+    with (app / "Info.plist").open("rb") as file:
+        bundle = plistlib.load(file)["CFBundleIdentifier"]
+    # Boot before opening Device Hub so the window attaches to this device.
+    run(*simctl, "bootstatus", udid, "-b")
+    run(*simctl, "install", udid, app)
+    run(*simctl, "launch", "--terminate-running-process", udid, bundle)
+    if hub.is_dir():
+        run("/usr/bin/open", "-a", hub, f"devices://device/open?id={udid}")
+    else:
+        run("/usr/bin/open", "-a", simulator, "--args", "-CurrentDeviceUDID", udid)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError, plistlib.InvalidFileException) as exc:
+        sys.exit(f"try-ios failed. {exc}")

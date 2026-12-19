@@ -38,6 +38,7 @@ fn session_tokens(s: &crate::SessionStats) -> String {
 fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
     let phases = [
         Phase::Prepare,
+        Phase::Integration,
         Phase::Implement,
         Phase::QuickCheck,
         Phase::Check,
@@ -46,14 +47,17 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
     ];
     let mut rail = row().gap(px(5.));
     let mut index = 0;
-    let total = if t.project.quick.is_some() { 6 } else { 5 };
+    let mut total = 0;
     for phase in phases {
-        if phase == Phase::QuickCheck && t.project.quick.is_none() {
+        if phase == Phase::QuickCheck && t.project.quick.is_none()
+            || phase == Phase::Integration && t.also_after.is_empty()
+        {
             continue;
         }
+        total += 1;
         let current = phase == t.phase && !matches!(t.status, Status::Done | Status::Cancelled);
         if current {
-            index = rail_index(phase, t.project.quick.is_some());
+            index = total;
         }
         let ink = if current {
             if t.status == Status::Held {
@@ -89,17 +93,6 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
         format!("{}  ·  Step {index} of {total}", t.phase.label())
     };
     col().gap(px(8.)).child(bold(status, 14., INK)).child(rail)
-}
-
-fn rail_index(phase: Phase, quick: bool) -> usize {
-    match phase {
-        Phase::Prepare => 1,
-        Phase::Implement => 2,
-        Phase::QuickCheck => 3,
-        Phase::Check => 3 + usize::from(quick),
-        Phase::Review => 4 + usize::from(quick),
-        Phase::Commit => 5 + usize::from(quick),
-    }
 }
 
 impl Panel {
@@ -307,7 +300,7 @@ impl Panel {
                                     .child(bold(e.phase.label(), 14., INK))
                                     .child(label(status, 13., ink)),
                             )
-                            .child(small(e.message.clone()).truncate())
+                            .child(small(replies::preview(&e.message)).truncate())
                             .when(narrow, |s| s.child(small(local_time(e.at)))),
                     )
                     .when(!narrow, |s| s.child(small(local_time(e.at)).flex_none()))
@@ -326,6 +319,9 @@ impl Panel {
 
     fn task_actions(&self, t: &Task, cx: &Context<Self>) -> Div {
         let id = t.id;
+        if self.preparing_checks == Some(id) {
+            return label("Preparing the edits for checks…", 14., TEAL);
+        }
         if self.confirming == Some(id) {
             return col()
                 .gap(px(10.))
@@ -350,9 +346,10 @@ impl Panel {
                         ),
                 );
         }
-        let copy = if self.form.retry.read(cx).value().trim().is_empty() {
+        let empty = self.form.retry.read(cx).value().trim().is_empty();
+        let copy = if empty {
             "Retry this step"
-        } else if t.blocker.is_some() {
+        } else if t.needs_input() {
             "Send and restart"
         } else {
             "Restart with note"
@@ -361,8 +358,30 @@ impl Panel {
             .flex_wrap()
             .gap(px(8.))
             .justify_between()
-            .when(t.status == Status::Held, |s| {
-                s.child(primary("retry", copy, Act::Retry(id), cx))
+            .when(t.can_check_edits() && !self.retry_note, |s| {
+                s.child(primary(
+                    "check-edits",
+                    "Check existing edits",
+                    Act::CheckEdits(id),
+                    cx,
+                ))
+            })
+            .when(
+                t.status == Status::Held && (!t.can_check_edits() || self.retry_note),
+                |s| s.child(primary("retry", copy, Act::Retry(id), cx)),
+            )
+            .when(t.blocker.is_some() && !t.needs_input() && empty, |s| {
+                let title = if self.retry_note {
+                    "Hide note"
+                } else if t.can_check_edits() {
+                    "Give Claude instructions"
+                } else {
+                    "Add a note"
+                };
+                s.child(
+                    secondary("retry-note", title, Act::RetryNote, cx)
+                        .aria_expanded(self.retry_note),
+                )
             })
             .child(
                 button("cancel", "Cancel task", Act::Cancel(id), cx)
@@ -373,46 +392,97 @@ impl Panel {
 
     fn held(&self, t: &Task, cx: &Context<Self>) -> Div {
         let mut held = col().gap(px(10.));
+        let mut report = None;
         if let Some(b) = &t.blocker {
+            let provider = b.provider.label();
+            let (heading, glyph, instruction) = if t.needs_input() {
+                let (question, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
+                report = Some((provider, context.trim()));
+                (
+                    format!("{provider} needs your decision"),
+                    ANSWER,
+                    replies::markdown("agent-question", question),
+                )
+            } else if t.can_check_edits() {
+                report = Some((provider, b.message()));
+                (
+                    "Claude stopped before testing".into(),
+                    ALERT,
+                    label(
+                        "No reply needed. Claude edits files. Shiftkiln runs the checks, then sends passing changes to Codex for review.",
+                        15.,
+                        INK,
+                    ),
+                )
+            } else {
+                let (issue, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
+                report = Some((provider, context.trim()));
+                (
+                    format!("{provider} hit a technical problem"),
+                    ALERT,
+                    col()
+                        .gap(px(5.))
+                        .child(replies::markdown("technical-issue", issue))
+                        .child(small(
+                            "Retry this step once the issue is resolved. No reply is required.",
+                        )),
+                )
+            };
             held = held.child(
                 col()
                     .p(px(13.))
                     .bg(rgb(WARM))
                     .rounded(px(8.))
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(
                         row()
                             .gap(px(8.))
-                            .child(icon(ANSWER, 17., AMBER))
-                            .child(bold(
-                                format!("{} needs input", b.provider.label()),
-                                14.,
-                                AMBER,
-                            )),
+                            .child(icon(glyph, 17., AMBER))
+                            .child(bold(heading, 15., AMBER)),
                     )
-                    .child(label(b.reason.clone(), 15., INK)),
+                    .child(instruction),
             );
         } else {
-            held = held.child(label(
-                if t.note.is_empty() {
-                    "Inspect this step before retrying.".into()
-                } else {
-                    t.note.clone()
-                },
-                14.,
-                RED,
-            ));
+            held = held.child(if t.note.is_empty() {
+                label("Inspect this step before retrying.", 14., RED)
+            } else if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
+                col()
+                    .gap(px(6.))
+                    .child(bold("Repair limit reached", 15., RED))
+                    .child(replies::markdown("findings", &t.feedback))
+            } else {
+                label(t.note.clone(), 14., RED)
+            });
         }
-        let field_name = if t.blocker.is_some() {
-            "Your answer"
-        } else {
-            "Retry note (optional)"
-        };
-        let instructions =
-            "A reply restarts implementation and checks. Leave it blank to retry only this step.";
-        held.child(area(field_name, &self.form.retry, cx))
-            .child(small(instructions))
-            .child(self.task_actions(t, cx))
+        if t.phase == Phase::Integration {
+            held = held.child(small("Retry to check this combined commit again. To use a different commit, cancel and requeue the task."));
+        } else if t.needs_input() || t.blocker.is_none() || self.retry_note {
+            let (field, instructions) = if t.needs_input() {
+                (
+                    "Your answer",
+                    "Your answer goes to both agents and restarts implementation and checks.",
+                )
+            } else {
+                (
+                    "Retry note (optional)",
+                    "A note restarts implementation and checks. Leave it blank to retry only this step.",
+                )
+            };
+            held = held
+                .child(area(field, &self.form.retry, cx))
+                .child(small(instructions));
+        }
+        held.child(self.task_actions(t, cx))
+            .when_some(
+                report.filter(|(_, text)| !text.is_empty()),
+                |s, (provider, text)| {
+                    s.child(line()).child(replies::report(
+                        &format!("{provider} report"),
+                        text,
+                        1600,
+                    ))
+                },
+            )
             .when(!t.local_failure.is_empty(), |s| {
                 s.child(bold("Local check output", 14., INK))
                     .child(small(t.local_failure.clone()))
@@ -422,6 +492,7 @@ impl Panel {
     pub(super) fn detail(&self, id: u64, width: f32, cx: &Context<Self>) -> Div {
         let back = match self.history.last().map(|h| h.screen) {
             Some(Screen::Activity) => "Back to Activity",
+            Some(Screen::Factory) => "Back to factory",
             Some(Screen::Detail(_)) => "Back to task",
             _ => "Back to queue",
         };
@@ -459,17 +530,35 @@ impl Panel {
                 } else {
                     heading(t.title.clone())
                 })
-                .child(small(format!(
-                    "{} implements  ·  Codex reviews",
-                    t.implementer.label()
-                ))),
+                .child(small(if t.status == Status::Done {
+                    format!(
+                        "{} implemented  ·  Checks passed  ·  Codex approved",
+                        t.implementer.label()
+                    )
+                } else {
+                    format!("{} implements  ·  Codex reviews", t.implementer.label())
+                })),
         );
+        if t.factory.is_some()
+            || !t.also_after.is_empty()
+            || self
+                .state
+                .dependency_wait(t)
+                .is_some_and(|(_, reason)| reason == "approval")
+        {
+            body = body.child(self.workflow_detail(t, cx));
+        }
+        if let Ok(commit) = t.finished_commit() {
+            body = body
+                .child(self.human_panel(t, commit, width, cx))
+                .child(line());
+        }
         if t.status == Status::Held && !active {
             body = body.child(self.held(t, cx));
         }
         if active
             && self.online
-            && let Some(deadline) = self.state.active.as_ref().and_then(|a| a.deadline_at)
+            && let Some(deadline) = self.state.active_for(t.id).and_then(|a| a.deadline_at)
         {
             body = body.child(bold(
                 format!("Session deadline · {}", local_time(deadline)),
@@ -479,7 +568,11 @@ impl Panel {
         }
         body = body.child(phase_rail(t, active, width < 535.));
         if t.status != Status::Held && !t.note.is_empty() {
-            body = body.child(hint(t.note.clone()));
+            body = body.child(if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
+                replies::markdown("repair-note", &t.note)
+            } else {
+                hint(t.note.clone())
+            });
         }
         if let Some(parent) = t.after {
             body = body.child(
@@ -494,6 +587,21 @@ impl Panel {
                     .border_color(rgb(FIELD))
                     .child(format!("View prerequisite #{parent}"))
                     .child(icon(NEXT, 14., TEAL)),
+                ),
+            );
+        }
+        for (i, &parent) in t.also_after.iter().enumerate() {
+            let label = format!("View prerequisite #{parent}");
+            body = body.child(
+                row().child(
+                    button(
+                        ("extra-parent", i),
+                        label.clone(),
+                        Act::Go(Screen::Detail(parent)),
+                        cx,
+                    )
+                    .border_color(rgb(FIELD))
+                    .child(label),
                 ),
             );
         }
@@ -529,10 +637,7 @@ impl Panel {
                 (t.prompt != t.title).then_some(t.prompt.as_str()),
             ),
             ("Acceptance criteria", t.acceptance.as_deref()),
-            ("Previous question", t.previous_question.as_deref()),
             ("Your clarification", Some(t.guidance.as_str())),
-            ("Implementation", Some(t.implementation.as_str())),
-            ("Review", Some(t.review.as_str())),
         ] {
             if let Some(text) = text
                 && !text.is_empty()
@@ -542,6 +647,19 @@ impl Panel {
                     14.,
                     INK,
                 )));
+            }
+        }
+        for (title, text, limit) in [
+            (
+                "Previous question",
+                t.previous_question.as_deref().unwrap_or_default(),
+                1600,
+            ),
+            ("Implementation", t.implementation.as_str(), 2400),
+            ("Codex review", t.review.as_str(), 2400),
+        ] {
+            if !text.is_empty() {
+                body = body.child(replies::report(title, text, limit));
             }
         }
         let mut log = col()
@@ -557,7 +675,14 @@ impl Panel {
                     "The implementer can receive failure hints from this check.",
                 ))
             });
-        for e in self.state.events.iter().rev().filter(|e| e.id == id) {
+        for (i, e) in self
+            .state
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, e)| e.id == id)
+        {
             let (result, glyph, ink) = outcome(e);
             log = log
                 .child(line())
@@ -579,7 +704,11 @@ impl Panel {
                             duration(e.seconds)
                         ))),
                 )
-                .child(hint(e.message.clone()));
+                .child(if e.provider.is_some() {
+                    replies::markdown(("agent-event", i), &e.message)
+                } else {
+                    hint(e.message.clone())
+                });
         }
         body.child(log)
     }

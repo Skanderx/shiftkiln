@@ -724,7 +724,7 @@ fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
     let status = f.ok(&["implementer", "claude"]);
     assert_eq!(status["implementer"], "claude");
     assert_eq!(status["reviewer"], "codex");
-    assert_eq!(status["version"], 3);
+    assert_eq!(status["version"], 6);
     assert_eq!(status["limit"], 69);
     assert_eq!(status["providers"]["codex"]["limit"], 69);
     assert_eq!(status["providers"]["claude"]["limit"], 85);
@@ -1104,6 +1104,106 @@ fn retrying_one_usage_check_preserves_pause_and_other_provider_failures() {
 }
 
 #[test]
+fn host_check_hold_is_not_an_owner_question_and_keeps_the_report() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "host_check");
+    f.set("capture", "yes");
+    f.ready("ok");
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(f.ok(&["list"])[0]["needs_input"], false);
+    assert_eq!(f.ok(&["status"])["needs_input"], 0);
+    assert_eq!(f.ok(&["stats"])["needs_input"], 0);
+    assert_eq!(held["can_check_edits"], true);
+    let body = held["task"]["blocker"]["reason"].as_str().unwrap();
+    assert!(body.ends_with("  - **Check** the last item."));
+    assert!(
+        !held["task"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("needs input")
+    );
+    f.once();
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\nclaude-implement\n");
+    f.ok(&["pause"]);
+    f.bad(&["retry", "1", "--checks", "--note", "other changes"]);
+    let queued = f.ok(&["retry", "1", "--checks"]);
+    assert_eq!(queued["phase"], "quick_check");
+    f.bad(&["retry", "1", "--checks"]);
+    assert_eq!(f.once()["task"]["status"], "queued");
+    f.ok(&["resume"]);
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["attempts"], 1);
+    assert_eq!(
+        f.calls(),
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n"
+    );
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(
+        !review.contains("the last item."),
+        "Extra display text leaked into a prompt"
+    );
+    let prompt = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+    assert!(prompt.contains("QUESTION:") && prompt.contains("TECHNICAL:"));
+}
+
+#[test]
+fn host_check_requires_a_real_change_and_keeps_checks_mandatory() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "no_edits");
+    f.ready("ok");
+    let empty = f.once();
+    assert_eq!(empty["can_check_edits"], true);
+    f.bad(&["retry", "1", "--checks"]);
+    assert_eq!(f.ok(&["list"])[0]["status"], "held");
+
+    f.set("claude_mode", "host_request");
+    f.ok(&["retry", "1"]);
+    let stopped = f.once();
+    assert_eq!(stopped["can_check_edits"], true);
+    assert_eq!(stopped["needs_input"], false);
+    // A bad candidate is subject to the same checks as a normal completion.
+    let dir = Path::new(stopped["worktree"].as_str().unwrap());
+    fs::write(dir.join("example.txt"), "red").unwrap();
+    f.ok(&["retry", "1", "--checks"]);
+    f.set("claude_mode", "tool_error");
+    let after = f.once();
+    assert_eq!(after["task"]["status"], "held");
+    assert!(after["task"]["commit"].is_null());
+    assert!(f.calls().contains("quick\n"));
+    assert!(!f.calls().contains("review\n"));
+}
+
+#[test]
+fn host_check_rejects_unrelated_holds_and_drift() {
+    for (mode, input) in [("decision", true), ("tool_error", false)] {
+        let f = Fixture::new();
+        f.ok(&["implementer", "claude"]);
+        f.set("claude_mode", mode);
+        f.ready("ok");
+        let held = f.once();
+        assert_eq!(held["needs_input"], input);
+        assert_eq!(held["can_check_edits"], false);
+        f.bad(&["retry", "1", "--checks"]);
+        assert_eq!(f.ok(&["list"])[0]["status"], "held");
+    }
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "host_check");
+    f.ready("ok");
+    let held = f.once();
+    let file = Path::new(held["worktree"].as_str().unwrap()).join("example.txt");
+    f.ok(&["retry", "1", "--checks"]);
+    fs::write(file, "other green").unwrap();
+    let result = f.once();
+    assert_eq!(result["task"]["status"], "held");
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\nclaude-implement\n");
+}
+
+#[test]
 fn a_reported_blocker_keeps_partial_edits_and_waits_for_owner_input() {
     let f = Fixture::new();
     f.ok(&["implementer", "claude"]);
@@ -1256,17 +1356,17 @@ fn upgrading_v2_preserves_assignments_and_only_writes_after_an_edit() {
     let path = f.home.join("queue.json");
     let before = fs::read(&path).unwrap();
     let status = f.ok(&["status"]);
-    assert_eq!(status["version"], 3);
+    assert_eq!(status["version"], 6);
     assert_eq!(status["projects"][0]["share_check_hints"], false);
     assert_eq!(fs::read(&path).unwrap(), before);
     f.ok(&["pause"]);
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 3);
+    assert_eq!(saved["version"], 6);
     assert_eq!(saved["tasks"][0]["implementer"], "claude");
     assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], false);
     assert!(saved["tasks"][0]["acceptance"].is_null());
     assert_eq!(f.calls(), "");
-    f.edit_state(|s| s["version"] = 4.into());
+    f.edit_state(|s| s["version"] = 7.into());
     f.bad(&["resume"]);
 }
 
@@ -1513,3 +1613,670 @@ fn check_preflight_does_not_require_a_repository_script_before_implementation() 
     assert_eq!(s["failures"], 1);
     assert_eq!(s["revisions"], 0);
 }
+
+#[test]
+fn try_runs_only_the_reviewed_commit_with_a_trusted_command() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.bad(&["try", "1"]);
+    let done = f.once();
+    let sha = done["task"]["commit"].as_str().unwrap();
+    let before = f.calls();
+    f.bad(&["try", "1"]);
+    let launcher = f.bin.join("sample-try");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+test "$1" = 'a & b'
+test "$SHIFTKILN_TASK_ID" = 1
+test "$SHIFTKILN_COMMIT" = "$(git rev-parse HEAD)"
+if env | grep -E '^(OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN)='; then exit 2; fi
+test "$(cat README)" = fixture
+test "$(cat example.txt)" = green
+printf 'tried\n' >> "$(dirname "$0")/calls"
+echo 'private launch output'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    f.ok(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--try",
+        "sample-try 'a & b'",
+    ]);
+    f.ok(&["pause"]);
+    let result = f.ok(&["try", "1"]);
+    assert_eq!(result["commit"], sha);
+    assert_eq!(result["id"], 1);
+    assert!(!result.to_string().contains("private launch output"));
+    assert!(
+        fs::read_to_string(result["log"].as_str().unwrap())
+            .unwrap()
+            .contains("private launch output")
+    );
+    assert_eq!(f.calls(), format!("{before}tried\n"));
+    assert_eq!(f.ok(&["status"])["paused"], true);
+    assert_eq!(f.ok(&["show", "1"])["task"]["status"], "done");
+    let tree = Path::new(done["worktree"].as_str().unwrap());
+    git(tree, &["update-index", "--assume-unchanged", "example.txt"]);
+    fs::write(tree.join("example.txt"), "drift").unwrap();
+    f.bad(&["try", "1"]);
+    assert_eq!(f.calls(), format!("{before}tried\n"));
+}
+
+#[test]
+fn human_review_tracks_steps_independently_and_copies_a_saved_guide() {
+    let f = Fixture::new();
+    f.set("mode", "ok");
+    f.set("capture", "yes");
+    let one = "Open the list → all rows are visible";
+    let two = "Type 42 → row 42 appears";
+    let args = [
+        "add",
+        "fixture task",
+        "--key",
+        "one",
+        "--step",
+        one,
+        "--step",
+        two,
+    ];
+    f.ok(&args);
+    f.bad(&["add", "fixture task", "--key", "one", "--step", two]);
+    f.bad(&["review", "1", "pass", "1"]);
+    f.bad(&["add", "another", "--guide-from", "1"]);
+    f.ok(&["resume"]);
+    let original = f.once();
+    let before = f.calls();
+    f.ok(&["pause"]);
+    let info = f.ok(&["review", "1"]);
+    assert_eq!(info["status"], "pending");
+    assert_eq!(f.ok(&["status"])["to_review"], 1);
+    assert_eq!(info["commit"], original["task"]["commit"]);
+    assert_eq!(info["steps"], serde_json::json!([one, two]));
+    assert!(
+        fs::read_to_string(f.bin.join("codex-workspace-write.txt"))
+            .unwrap()
+            .contains(two)
+    );
+    f.bad(&["review", "1", "accept"]);
+    f.bad(&["review", "1", "pass", "0"]);
+    f.bad(&["review", "1", "pass", "3"]);
+    f.ok(&["review", "1", "pass", "1"]);
+    f.ok(&["review", "1", "pass", "2"]);
+    f.ok(&["review", "1", "uncheck", "2"]);
+    f.bad(&["review", "1", "accept"]);
+    f.ok(&["review", "1", "pass", "2"]);
+    let accepted = f.ok(&["review", "1", "accept"]);
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(f.ok(&["status"])["to_review"], 0);
+    assert!(accepted["accepted_at"].is_number());
+    assert_eq!(f.ok(&["list"])[0]["human_review"], "accepted");
+    assert_eq!(f.ok(&["status"])["done"], 1);
+    let current = f.ok(&["show", "1"]);
+    assert_eq!(current["task"]["review"], original["task"]["review"]);
+    assert_eq!(current["task"]["commit"], original["task"]["commit"]);
+    assert_eq!(current["task"]["human"]["status"], "accepted");
+    assert_eq!(f.ok(&["review", "1", "save-guide"])["saved"], true);
+    f.ok(&["add", "second fixture task", "--guide-from", "1"]);
+    f.bad(&["add", "third", "--guide-from", "1", "--step", "abc"]);
+    let replay = f.ok(&["show", "2"]);
+    assert_eq!(replay["task"]["steps"], info["steps"]);
+    assert!(replay["task"]["after"].is_null());
+    assert_eq!(
+        replay["task"]["source_commit"],
+        git(&f.repo, &["rev-parse", "HEAD"])
+    );
+    let cleared = f.ok(&["review", "1", "restart"]);
+    assert_eq!(cleared["status"], "pending");
+    assert_eq!(cleared["passed"], serde_json::json!([]));
+    assert_eq!(cleared["saved"], true);
+    assert_eq!(f.calls(), before);
+}
+
+#[test]
+fn human_review_uses_plain_text_suggestions_and_falls_back_to_criteria() {
+    let f = Fixture::new();
+    f.set("mode", "suggest");
+    f.ok(&["add", "fixture task", "--accept", "Verify colours"]);
+    f.ok(&["resume"]);
+    f.once();
+    let report = f.ok(&["review", "1"]);
+    assert_eq!(
+        report["steps"],
+        serde_json::json!([
+            "Select the green row → it stays highlighted",
+            "touch should-never-run"
+        ])
+    );
+    f.bad(&["try", "1"]);
+    assert!(!f.home.join("work/1/should-never-run").exists());
+    f.set("mode", "ok");
+    f.ok(&[
+        "add",
+        "new fixture task",
+        "--accept",
+        "First check\nSecond check",
+    ]);
+    f.once();
+    assert_eq!(
+        f.ok(&["review", "2"])["steps"],
+        serde_json::json!(["First check", "Second check"])
+    );
+}
+
+#[test]
+fn a_private_fix_draft_becomes_one_reviewed_follow_up_only_on_confirmation() {
+    let f = Fixture::new();
+    f.set("mode", "ok");
+    f.set("capture", "yes");
+    f.ok(&[
+        "add",
+        "fixture task",
+        "--accept",
+        "Matches the green example",
+        "--step",
+        "Open the list",
+        "--step",
+        "Tap the row → it turns green",
+    ]);
+    f.ok(&["resume"]);
+    let original = f.once();
+    let sha = original["task"]["commit"].as_str().unwrap();
+    f.ok(&["pause"]);
+    let before = f.calls();
+    f.ok(&["review", "1", "pass", "1"]);
+    let screenshot = f.bin.join("private name.png");
+    // A real one-pixel PNG. The launcher and both model fixtures must never receive it.
+    let bytes = include_bytes!("../assets/kiln-sky.svg");
+    fs::write(&screenshot, bytes).unwrap();
+    let draft = [
+        "review",
+        "1",
+        "draft",
+        "--step",
+        "2",
+        "--note",
+        "The row stayed grey.",
+        "--screenshot",
+        screenshot.to_str().unwrap(),
+    ];
+    f.bad(&draft);
+    fs::write(&screenshot, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDATx\xdac\xfc\xff\x1f\0\x03\x03\x02\0\xef\xa2\xa7[\0\0\0\0IEND\xaeB`\x82").unwrap();
+    let local = f.ok(&draft);
+    assert_eq!(local["status"], "draft");
+    assert_eq!(local["has_screenshot"], true);
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    let state = store.read().unwrap();
+    let copy = store.screenshot(state.task(1).unwrap()).unwrap();
+    assert!(copy.starts_with(f.home.join("reviews")));
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&screenshot).unwrap());
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(&screenshot).unwrap();
+    assert!(copy.exists());
+    for item in [
+        local,
+        f.ok(&["review", "1"]),
+        f.ok(&["show", "1"]),
+        f.ok(&["list"]),
+    ] {
+        assert!(!item.to_string().contains("stayed grey"));
+        assert!(!item.to_string().contains("private name"));
+        assert!(!item.to_string().contains("capture-"));
+    }
+    f.bad(&["review", "1", "accept"]);
+    f.bad(&["review", "1", "restart"]);
+    let preview = f.ok(&["review", "1", "preview"]);
+    assert_eq!(preview["after"], 1);
+    assert_eq!(preview["failed_step"], 2);
+    assert!(preview["prompt"].as_str().unwrap().contains(sha));
+    assert!(preview["prompt"].as_str().unwrap().contains("stayed grey"));
+    assert_eq!(preview["implementer"], "codex");
+    let old = preview["revision"].to_string();
+    f.ok(&[
+        "review",
+        "1",
+        "draft",
+        "--step",
+        "2",
+        "--note",
+        "Still grey after two taps.",
+    ]);
+    f.bad(&["review", "1", "queue-fix", &old]);
+    f.ok(&["implementer", "claude"]);
+    let changed = f.ok(&["review", "1", "preview"]);
+    let rev = changed["revision"].to_string();
+    assert!(changed["has_screenshot"].as_bool().unwrap());
+    f.bad(&["review", "1", "queue-fix", &rev]);
+    assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 1);
+    assert_eq!(f.calls(), before);
+    f.ok(&["implementer", "codex"]);
+    let confirm = ["review", "1", "queue-fix", &rev];
+    let a = f
+        .cmd(&confirm)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let b = f.cmd(&confirm).output().unwrap();
+    let a = a.wait_with_output().unwrap();
+    assert_ne!(a.status.success(), b.status.success());
+    let recorded = parse(if a.status.success() { a } else { b });
+    assert_eq!(recorded["status"], "changes_requested");
+    assert_eq!(recorded["fix_id"], 2);
+    f.bad(&confirm);
+    assert_eq!(f.ok(&["status"])["queued"], 1);
+    let child = f.ok(&["show", "2"]);
+    assert_eq!(child["task"]["after"], 1);
+    for field in ["title", "prompt", "steps", "acceptance", "implementer"] {
+        assert_eq!(child["task"][field], changed[field], "{field}");
+    }
+    assert_eq!(f.ok(&["show", "1"])["task"]["commit"], sha);
+    assert_eq!(f.calls(), before);
+    f.ok(&["resume"]);
+    f.once();
+    assert_eq!(git(&f.repo, &["rev-parse", "shiftkiln/task-2^"]), sha);
+    for role in ["workspace-write", "read-only"] {
+        let sent = fs::read_to_string(f.bin.join(format!("codex-{role}.txt"))).unwrap();
+        assert!(sent.contains("Still grey after two taps."));
+        assert!(sent.contains("Tap the row"));
+        assert!(!sent.contains("private name"));
+        assert!(!sent.contains("capture-"));
+        assert!(!sent.contains("stayed grey"));
+    }
+}
+
+#[test]
+fn upgrading_v3_preserves_consent_but_never_enables_a_launcher_or_acceptance() {
+    let f = Fixture::new();
+    f.ok(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--share-check-hints",
+    ]);
+    f.ready("ok");
+    f.once();
+    f.edit_state(|s| {
+        s["version"] = 3.into();
+        s["projects"][0]["try_command"] = "touch should-not-launch".into();
+        s["tasks"][0]["human"]["accepted_at"] = 5.into();
+        s["tasks"][0]["project"]["try_command"] = "touch also-bad".into();
+        s["tasks"][0].as_object_mut().unwrap().remove("steps");
+    });
+    let path = f.home.join("queue.json");
+    let before = fs::read(&path).unwrap();
+    let project = &f.ok(&["status"])["projects"][0];
+    assert_eq!(project["share_check_hints"], true);
+    assert!(project["try_command"].is_null());
+    assert_eq!(f.ok(&["review", "1"])["status"], "pending");
+    f.bad(&["try", "1"]);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    f.ok(&["review", "1", "pass", "1"]);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], true);
+    assert!(saved["tasks"][0]["project"]["try_command"].is_null());
+}
+
+#[test]
+fn a_short_status_probe_does_not_prevent_the_worker_from_starting() {
+    let f = Fixture::new();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    let observer = fs::File::create_new(f.home.join("worker.lock")).unwrap();
+    observer.try_lock_shared().unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(5));
+        drop(observer);
+    });
+    let worker = shiftkiln::Worker::acquire(store.clone());
+    release.join().unwrap();
+    let _lease = worker.unwrap();
+    assert!(store.online().unwrap());
+    assert!(shiftkiln::Worker::acquire(store).is_err());
+}
+
+#[test]
+fn try_can_stop_a_local_preview_and_does_not_lock_the_queue_or_run_stale_settings() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.once();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    let preview = f.bin.join("serve-preview");
+    fs::write(
+        &preview,
+        r#"#!/bin/sh
+set -eu
+printf 'started\n' > "$SHIFTKILN_TRY_DIR/started"
+exec sleep 40
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&preview, fs::Permissions::from_mode(0o700)).unwrap();
+    f.bad(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--try",
+        "true; touch should-not-run",
+    ]);
+    store
+        .set_launcher(&f.repo, None, Some("serve-preview"))
+        .unwrap();
+    let trial = store.trial(&store.read().unwrap(), 1).unwrap();
+    let child = f
+        .cmd(&["try", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| trial.output.join("started").is_file());
+    let other = f.cmd(&["try", "1"]).output().unwrap();
+    assert!(
+        !other.status.success() && String::from_utf8_lossy(&other.stderr).contains("Another Try")
+    );
+    assert_eq!(f.ok(&["pause"])["paused"], true);
+    f.ok(&["review", "1", "pass", "1"]);
+    assert!(store.set_launcher(&f.repo, None, Some("true")).is_err());
+    store
+        .set_launcher(&f.repo, Some("serve-preview"), Some("false"))
+        .unwrap();
+    // SAFETY: Signal only this fixture's live foreground CLI.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let stopped = child.wait_with_output().unwrap();
+    assert!(!stopped.status.success());
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("Try stopped"));
+    let stale = store
+        .launch(&trial, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap_err();
+    assert!(stale.to_string().contains("command changed"));
+    f.bad(&["try", "1"]);
+    store
+        .set_launcher(&f.repo, Some("false"), Some("true"))
+        .unwrap();
+    f.ok(&["try", "1"]);
+    store.set_launcher(&f.repo, Some("true"), None).unwrap();
+    f.bad(&["try", "1"]);
+    assert_eq!(f.ok(&["review", "1"])["passed"], serde_json::json!([1]));
+}
+
+#[test]
+fn private_review_changes_reject_stale_inputs_and_remove_only_the_copy() {
+    use shiftkiln::{ReviewEdit, Screenshot};
+    let f = Fixture::new();
+    f.ready("ok");
+    f.once();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    let initial = store.read().unwrap();
+    let task = initial.task(1).unwrap();
+    let img = f.bin.join("photo.jpg");
+    fs::write(&img, b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x02\0").unwrap();
+    let link = f.bin.join("unsafe.jpg");
+    std::os::unix::fs::symlink(&img, &link).unwrap();
+    let draft = |source: PathBuf| ReviewEdit::Draft {
+        step: 1,
+        note: "Private note".into(),
+        screenshot: Screenshot::Select(source),
+    };
+    assert!(store.record(task, draft(link)).is_err());
+    let saved = store.record(task, draft(img.clone())).unwrap();
+    let local = store.screenshot(&saved).unwrap();
+    assert!(local.exists());
+    assert!(store.record(task, draft(img.clone())).is_err());
+    assert_eq!(fs::read_dir(f.home.join("reviews")).unwrap().count(), 1);
+    assert!(store.record(task, ReviewEdit::Discard).is_err());
+    let reset = store.record(&saved, ReviewEdit::Discard).unwrap();
+    assert!(!reset.human.has_screenshot());
+    assert!(!local.exists());
+    assert!(img.exists());
+    assert!(
+        !fs::read_to_string(f.home.join("queue.json"))
+            .unwrap()
+            .contains("Private note")
+    );
+    f.bad(&["review", "1", "queue-fix", "1"]);
+}
+
+#[test]
+fn plan_distinguishes_independent_git_bases_from_required_predecessors() {
+    let f = Fixture::new();
+    let head = git(&f.repo, &["rev-parse", "HEAD"]);
+    f.ok(&["add", "first fixture task"]);
+    f.ok(&["add", "second fixture task", "--after", "1"]);
+    f.ok(&["add", "independent fixture task"]);
+    let before = fs::read(f.home.join("queue.json")).unwrap();
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["ready"], serde_json::json!([1, 3]));
+    assert!(plan["next_step"].is_null());
+    assert_eq!(plan["tasks"][0]["base"], head);
+    assert_eq!(plan["tasks"][1]["waiting_for"], 1);
+    assert!(plan["tasks"][1]["base"].is_null());
+    assert_eq!(plan["tasks"][2]["branch"], "shiftkiln/task-3");
+    assert_eq!(plan["tasks"][2]["base"], head);
+    assert_eq!(before, fs::read(f.home.join("queue.json")).unwrap());
+    assert_eq!(f.calls(), "");
+    f.ok(&["parallel", "on"]);
+    f.ok(&["resume"]);
+    let first = f.once();
+    assert_eq!(first["task"]["status"], "done");
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["tasks"][0]["base"], first["task"]["commit"]);
+    assert_eq!(plan["tasks"][1]["base"], head);
+    assert_eq!(plan["ready"], serde_json::json!([2, 3]));
+    assert!(
+        !f.home.join("work/3").exists(),
+        "--once is always single-task"
+    );
+}
+
+#[test]
+fn parallel_work_overlaps_an_independent_check_without_starting_two_suites() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ready("ok");
+    f.ok(&["add", "dependent fixture task", "--after", "1"]);
+    f.ok(&["add", "independent fixture task"]);
+    f.ok(&["add", "other fixture task"]);
+    f.ok(&["parallel", "on"]);
+    f.set("wait", "1");
+    f.set(
+        "fixture-check",
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+echo "check-$1-$(basename "$PWD")" >> "$root/calls"
+i=0
+while [ -e "$root/wait" ] && [ "$i" -lt 240 ]; do sleep .05; i=$((i+1)); done
+grep -q green example.txt
+"#,
+    );
+    let worker = f
+        .cmd(&["run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    f.until(|| {
+        f.calls().contains("check-quick-1")
+            && store.read().unwrap().task(3).unwrap().phase == shiftkiln::Phase::QuickCheck
+    });
+    assert_eq!(f.calls().matches("claude-implement").count(), 2);
+    assert_eq!(f.calls().matches("check-").count(), 1);
+    assert!(!f.home.join("work/2").exists());
+    assert!(!f.home.join("work/4").exists());
+    f.clear_wait();
+    f.until(|| {
+        store
+            .read()
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|t| t.status == shiftkiln::Status::Done)
+    });
+    terminate(worker);
+    let s = store.read().unwrap();
+    assert_eq!(
+        s.task(2).unwrap().base,
+        *s.task(1).unwrap().commit.as_ref().unwrap()
+    );
+    assert_eq!(s.task(1).unwrap().base, s.task(3).unwrap().base);
+    assert_ne!(s.task(1).unwrap().branch(), s.task(3).unwrap().branch());
+    assert_eq!(f.calls().matches("review").count(), 4);
+    assert_eq!(git(&f.repo, &["status", "--short"]), "M README");
+}
+
+#[test]
+fn parallel_provider_claims_are_visible_and_pause_drains_both() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["add", "same provider fixture task"]);
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["add", "different provider fixture task"]);
+    f.set("wait", "1");
+    f.set("pause_at", "implement");
+    f.set("claude_mode", "wait");
+    let worker = f
+        .cmd(&["run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.calls().contains("implement"));
+    assert_eq!(f.ok(&["status"])["parallel"], false);
+    f.ok(&["parallel", "on"]);
+    f.until(|| f.calls().contains("claude-implement"));
+    let status = f.ok(&["status"]);
+    assert_eq!(status["running"].as_array().unwrap().len(), 2);
+    assert_eq!(status["queued"], 1);
+    assert_eq!(status["active"]["id"], 1);
+    assert_eq!(f.ok(&["show", "3"])["active"]["id"], 3);
+    assert_eq!(f.ok(&["list"])[2]["status"], "running");
+    assert_eq!(f.ok(&["plan"])["running"], serde_json::json!([1, 3]));
+    assert!(!f.home.join("work/2").exists());
+    f.bad(&["cancel", "3"]);
+    f.bad(&["run", "--once"]);
+    assert_eq!(f.ok(&["pause"])["worker"]["mode"], "pausing");
+    f.clear_wait();
+    f.until(|| f.ok(&["status"])["worker"]["mode"] == "paused");
+    terminate(worker);
+    assert!(!f.calls().contains("quick"));
+    assert!(f.ok(&["status"])["running"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cutoff_during_probe_persists_pause_before_model_admission() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.set("wait", "1");
+    f.set("pause_at", "usage");
+    let worker = f
+        .cmd(&["run", "--until", &(now() + 4).to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.calls().contains("usage"));
+    f.until(|| f.ok(&["status"])["paused"] == true);
+    f.clear_wait();
+    let final_status = parse(worker.wait_with_output().unwrap());
+    assert_eq!(final_status["worker"]["mode"], "paused");
+    assert!(final_status["running"].as_array().unwrap().is_empty());
+    assert_eq!(f.calls(), "usage\n");
+    f.bad(&["run", "--once", "--until", "1"]);
+}
+
+#[test]
+fn both_interrupted_branches_recover_without_losing_the_probe() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["add", "other fixture task"]);
+    f.ok(&["pause"]);
+    f.edit_state(|s| {
+        s["tasks"][0]["phase"] = "check".into();
+        s["tasks"][1]["phase"] = "implement".into();
+        s["active"] = serde_json::json!({"id":1,"phase":"check","since":now(),"probing":false});
+        s["second"] = serde_json::json!({"id":2,"phase":"implement","since":now(),"probing":true});
+        s["parallel"] = true.into();
+    });
+    let status = f.ok(&["run", "--once"]);
+    assert!(status["running"].as_array().unwrap().is_empty());
+    assert_eq!(status["held"], 1);
+    assert_eq!(status["queued"], 1);
+    assert_eq!(f.ok(&["stats"])["interruptions"], 2);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn version_four_keeps_review_and_launch_consent_but_defaults_to_one_task() {
+    let f = Fixture::new();
+    f.ok(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--try",
+        "fixture-check trial",
+    ]);
+    f.ok(&["add", "fixture task", "--step", "Inspect the result"]);
+    f.edit_state(|s| {
+        s["version"] = 4.into();
+        s["parallel"] = true.into();
+        s["tasks"][0]["human"]["accepted_at"] = 5.into();
+    });
+    let state = f.ok(&["status"]);
+    assert_eq!(state["parallel"], false);
+    assert_eq!(state["projects"][0]["try_command"], "fixture-check trial");
+    f.ok(&["parallel", "on"]);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(f.home.join("queue.json")).unwrap()).unwrap();
+    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["tasks"][0]["steps"][0], "Inspect the result");
+    assert_eq!(saved["tasks"][0]["human"]["accepted_at"], 5);
+    assert_eq!(saved["parallel"], true);
+}
+
+#[test]
+fn parallel_limit_at_admission_preserves_the_other_branch_and_its_provider() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["add", "other fixture task"]);
+    f.ok(&["parallel", "on"]);
+    f.set("wait", "1");
+    f.set("pause_at", "implement");
+    f.set("claude_used", "85");
+    let worker = f
+        .cmd(&["run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    f.until(|| {
+        let s = store.read().unwrap();
+        s.is_active(1)
+            && s.waiting_on(s.task(2).unwrap(), now()) == Some(shiftkiln::Provider::Claude)
+    });
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["tasks"][1]["state"], "usage");
+    assert_eq!(plan["tasks"][1]["waiting_on"], "claude");
+    assert_eq!(plan["running"], serde_json::json!([1]));
+    assert!(!f.calls().contains("claude-implement"));
+    f.clear_wait();
+    f.until(|| store.read().unwrap().task(1).unwrap().status == shiftkiln::Status::Done);
+    terminate(worker);
+    let s = store.read().unwrap();
+    assert_eq!(s.task(2).unwrap().attempts, 0);
+    assert_eq!(s.task(2).unwrap().implementer, shiftkiln::Provider::Claude);
+    assert_eq!(f.calls().matches("claude-usage").count(), 1);
+    assert_eq!(f.calls().matches("review").count(), 1);
+}
+
+#[path = "queue/factory.rs"]
+mod factory_tests;

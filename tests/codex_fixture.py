@@ -86,6 +86,9 @@ if role == "workspace-write":
     if mode == "wait_review":
         (root / "used").write_text("85")
     answer = "BLOCKED\nChoose a platform." if mode == "blocked" else "Implemented the example"
+    if mode == "suggest":
+        assert "TRY:" in prompt
+        answer = "Implemented the example\nTRY: Select the green row → it stays highlighted\nTRY: touch should-never-run"
 elif role == "read-only":
     note("review")
     assert "--output-schema" in sys.argv

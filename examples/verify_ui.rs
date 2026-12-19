@@ -181,6 +181,30 @@ impl Screen {
         }
         Ok(())
     }
+    // Drive the scroll view like a user, including controls below the fold.
+    fn reach(&mut self, id: impl Into<ElementId>) -> Result<()> {
+        let id = id.into();
+        for _ in 0..32 {
+            self.draw()?;
+            let dy = self.app.update_window(self.window, |_, w, _| {
+                let item =
+                    test_support::find(w, &[], &id).unwrap_or_else(|| panic!("Missing {id:?}"));
+                let b = item.bounds();
+                if b.top() < px(56.) {
+                    104.
+                } else if b.bottom() > w.viewport_size().height - px(6.) || !item.visible() {
+                    -104.
+                } else {
+                    0.
+                }
+            })?;
+            if dy == 0. {
+                return Ok(());
+            }
+            self.scroll(dy)?;
+        }
+        anyhow::bail!("Failed to reach {id:?}")
+    }
     fn key(&mut self, k: &str) -> Result<()> {
         self.app.update_window(self.window, |_, w, cx| {
             // GPUI activates a focused button on key-up. Text input runs
@@ -191,6 +215,94 @@ impl Screen {
         })?;
         self.draw()
     }
+}
+
+fn verify_replies(root: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let store = Store::open(Some(root.join("reports")))?;
+    store.register(repo, "cargo test", None)?;
+    let title = "Keep the preview steady while dragging a handle";
+    let t = store.enqueue(None, title, title, None, None)?;
+    let dir = store.worktree(t.id);
+    ensure!(
+        Command::new("git")
+            .current_dir(repo)
+            .args(["worktree", "add", "-q", "-b", &t.branch()])
+            .arg(&dir)
+            .status()?
+            .success(),
+        "Could not prepare sample edits"
+    );
+    fs::write(dir.join("Preview.swift"), "// Offline fixture")?;
+    let file = store.home().join("queue.json");
+    let mut sample = serde_json::to_value(store.read()?)?;
+    let task = &mut sample["tasks"][0];
+    task["implementer"] = "claude".into();
+    task["status"] = "held".into();
+    task["phase"] = "implement".into();
+    task["attempts"] = 1.into();
+    task["base"] = task["source_commit"].clone();
+    task["note"] = "Claude needs input. I can't run commands.".into();
+    task["blocker"] = json!({"provider":"claude","reason":r#"I can't run commands here. The preview still needs a check at `PreviewTests.swift:42`.
+
+**What changed**
+
+- **Handle position** stays fixed when the pointer crosses the edge.
+- **Undo** restores the previous angle.
+  - Added `testDraggingAcrossTheEdgeKeepsTheOriginalHandleSelected`.
+  - Kept the existing checks for *both* handles.
+
+### What to verify
+
+1. Drag the left handle across the frame.
+2. Check that **Undo** returns it to `30°`.
+
+```swift
+XCTAssertEqual(preview.angle, 30)
+```
+
+| Case | Expected |
+| --- | --- |
+| Edge | Holds |
+| Undo | Restores |"#});
+    fs::write(&file, serde_json::to_vec(&sample)?)?;
+    for width in [320., 850.] {
+        let mut ui = Screen::new(&store, width, 850., out)?;
+        ui.absent("question")?;
+        ui.click("attention")?;
+        ui.require("check-edits")?;
+        ui.absent("retry")?;
+        ui.shot(&format!("agent-reply-{}", width as usize))?;
+        ui.scroll(-455.)?;
+        ui.shot(&format!("agent-reply-end-{}", width as usize))?;
+    }
+    let mut ui = Screen::new(&store, 1120., 800., out)?;
+    ui.click("attention")?;
+    ui.click("retry-note")?;
+    ui.absent("check-edits")?;
+    ui.require("retry")?;
+    ui.click("retry-note")?;
+    ui.absent("retry")?;
+    ui.click("copy-report")?;
+    let source = ui
+        .app
+        .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    ensure!(
+        source.as_deref() == sample["tasks"][0]["blocker"]["reason"].as_str(),
+        "Copy lost Markdown"
+    );
+    ui.click("check-edits")?;
+    for _ in 0..250 {
+        ui.draw()?;
+        if store.read()?.task(t.id)?.phase == shiftkiln::Phase::Check {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    ensure!(
+        store.read()?.task(t.id)?.phase == shiftkiln::Phase::Check && store.read()?.paused,
+        "Check action should queue the snapshot without resuming the worker"
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -225,6 +337,20 @@ fn main() -> Result<()> {
             "Could not create sample repository"
         );
     }
+    if std::env::args().any(|s| s == "--factory-only" || s == "--sweep") {
+        verify_factory(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--factory-only") {
+        return Ok(());
+    }
+    verify_replies(tmp.path(), &repository, &out)?;
+    if std::env::args().any(|s| s == "--replies-only") {
+        return Ok(());
+    }
+    verify_review(tmp.path(), &out)?;
+    if std::env::args().any(|s| s == "--review-only") {
+        return Ok(());
+    }
     if std::env::args().any(|s| s == "--sweep") {
         let idle = Store::open(Some(tmp.path().join("empty-for-close")))?;
         let mut ui = Screen::open(&idle, 640., 510., &out, true)?;
@@ -248,6 +374,11 @@ fn main() -> Result<()> {
         ui.key("cmd-1")?;
         ui.click("first-project")?;
         ui.shot("repository")?;
+        ensure!(
+            ui.require("share-hints")?.bounds().bottom() + px(12.)
+                <= ui.require("save")?.bounds().top(),
+            "The privacy control should clear the pinned footer"
+        );
         ui.key("cmd-enter")?;
         ui.require("dismiss")?;
         ui.shot("repository-error")?;
@@ -264,6 +395,12 @@ fn main() -> Result<()> {
         ui.click("implement-claude")?;
         ui.click("implement-codex")?;
         ui.click("implement-claude")?;
+        ui.click("parallel-tasks")?;
+        ensure!(
+            ui.require("parallel-tasks")?.checked() == Some(true)
+                && ui.require("serial-tasks")?.checked() == Some(false),
+            "Parallel work choice missing toggle state"
+        );
         ui.click("hours")?;
         ui.shot("settings")?;
         ensure!(
@@ -274,6 +411,10 @@ fn main() -> Result<()> {
         store.set_limit(72)?;
         ui.key("cmd-enter")?;
         ensure!(store.read()?.schedule.is_some(), "Schedule was not saved");
+        ensure!(
+            store.read()?.parallel,
+            "Parallel task setting was not saved"
+        );
         ensure!(
             store.read()?.codex.limit == 72,
             "Settings lost a concurrent CLI edit"
@@ -803,6 +944,15 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     sample["active"]["probing"] = false.into();
     sample["active"]["deadline_at"] = (now() + 170).into();
     render(&sample, Mode::Running, "deadline")?;
+    let mut pair = sample.clone();
+    pair["parallel"] = true.into();
+    pair["tasks"][1]["phase"] = "check".into();
+    pair["tasks"][1]["status"] = "queued".into();
+    pair["tasks"][1]["after"] = serde_json::Value::Null;
+    pair["second"] = json!({"id":2,"phase":"check","since":now()-16,"probing":false});
+    render(&pair, Mode::Running, "parallel")?;
+    pair["paused"] = true.into();
+    render(&pair, Mode::Pausing, "parallel-pausing")?;
     sample["active"] = serde_json::Value::Null;
     sample["claude"]["usage"]["windows"][0] = json!({"name":"5h","used":95,"resets_at":null});
     render(&sample, Mode::Blocked, "missing-reset")?.require("remeasure")?;
@@ -829,5 +979,334 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     sample["tasks"] = json!([]);
     sample["events"] = json!([]);
     render(&sample, Mode::Idle, "idle")?;
+    Ok(())
+}
+
+// This separate fixture has a genuine Git result. Try launches /bin/pwd
+// inside it so the native process path is exercised without user programs.
+fn verify_review(root: &Path, out: &Path) -> Result<()> {
+    use shiftkiln::{HumanStatus, Phase, Status, Submission};
+    let git = |dir: &Path, args: &[&str]| -> Result<String> {
+        let result = Command::new("git")
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(result.status.success(), "Git failed in review fixture");
+        Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+    };
+    let project = root.join("Paperfold");
+    let repo = project.as_path();
+    fs::create_dir_all(repo.join("Paperfold.xcodeproj"))?;
+    fs::write(
+        repo.join("Paperfold.xcodeproj/project.pbxproj"),
+        "Only a fixture",
+    )?;
+    git(repo, &["init", "-q", "-b", "main"])?;
+    git(repo, &["add", "."])?;
+    git(repo, &["commit", "-qm", "Initial fixture"])?;
+    let store = Store::open(Some(root.join("review-queue")))?;
+    store.register(repo, "./scripts/check", None)?;
+    store.set_implementer(Provider::Claude)?;
+    let title = "Keep the ruler on the crease";
+    store.submit(Submission {
+        title,
+        prompt: title,
+        steps: &[
+            "Drag the ruler onto the crease → it snaps into place.".into(),
+            "Rotate the paper → both ends stay on the crease.".into(),
+        ],
+        acceptance: Some("The ruler stays aligned while the paper rotates."),
+        ..Default::default()
+    })?;
+    let dir = store.worktree(1);
+    fs::create_dir_all(dir.parent().unwrap())?;
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "shiftkiln/task-1",
+            dir.to_str().unwrap(),
+        ],
+    )?;
+    let mut fixture = store.read()?;
+    let t = &mut fixture.tasks[0];
+    t.base = git(&dir, &["rev-parse", "HEAD"])?;
+    fs::write(dir.join("ruler.txt"), "Example result")?;
+    git(&dir, &["add", "ruler.txt"])?;
+    git(&dir, &["commit", "-qm", title])?;
+    t.tree = git(&dir, &["rev-parse", "HEAD^{tree}"])?;
+    t.commit = Some(git(&dir, &["rev-parse", "HEAD"])?);
+    t.status = Status::Done;
+    t.phase = Phase::Commit;
+    t.review = "The alignment checks passed.".into();
+    let path = store.home().join("queue.json");
+    fs::write(&path, serde_json::to_vec(&fixture)?)?;
+    let mut ui = Screen::new(&store, 1100., 808., out)?;
+    ui.click("finished")?;
+    ui.click(("task", 1_u64))?;
+    ui.click("setup-try")?;
+    ui.click("example-ios")?;
+    ui.shot("try-setup")?;
+    ui.key("cmd-enter")?;
+    let trial_state = store.read()?;
+    ensure!(
+        trial_state.projects[0].try_command.as_deref() == Some("try-ios Paperfold \"iPhone 17\"")
+    );
+    ui.shot("try")?;
+    ui.click("edit-try")?;
+    ui.key("cmd-a")?;
+    ui.insert("/bin/pwd")?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.projects[0].try_command.as_deref() == Some("/bin/pwd"));
+    ui.require("try")?;
+    ui.click("try")?;
+    let log = store.logs(1).join("try.log");
+    for _ in 0..250 {
+        ui.draw()?;
+        if log.is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    ensure!(fs::read_to_string(log)?.trim() == dir.to_string_lossy());
+    ui.draw()?;
+    ui.click("edit-try")?;
+    ui.click("example-ios")?;
+    ui.key("cmd-enter")?;
+    ensure!(ui.require("accept")?.disabled() == Some(true));
+    ui.click(("guide-step", 1_u64))?;
+    ensure!(ui.require(("guide-step", 1_u64))?.checked() == Some(true));
+    ui.click("save-guide")?;
+    ui.click("report")?;
+    ui.insert("The left end slips as soon as I rotate the paper.")?;
+    ui.shot("report")?;
+    // HeadlessAppContext uses an in-memory test clipboard, never the Mac's.
+    let png = fs::read(out.join("try.png"))?;
+    let screen = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone());
+    ui.app
+        .update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&screen)));
+    ui.click("paste-screenshot")?;
+    ui.require("clear-screenshot")?;
+    ui.click("clear-screenshot")?;
+    ui.absent("clear-screenshot")?;
+    ui.click("paste-screenshot")?;
+    ui.shot("report-attached")?;
+    ui.key("escape")?;
+    ui.require("stay")?;
+    ui.click("stay")?;
+    ui.key("cmd-enter")?;
+    let draft = store.read()?;
+    ensure!(draft.tasks.len() == 1 && draft.task(1)?.human.status() == HumanStatus::Draft);
+    ensure!(draft.task(1)?.fix_preview()?.failed_step == 2);
+    ensure!(fs::read(store.screenshot(draft.task(1)?).unwrap())? == png);
+    ui.shot("fix-preview")?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.tasks.len() == 1, "Shortcut queued a draft");
+    ui.reach("queue-fix")?;
+    ui.shot("confirm-fix")?;
+    // The person read a Claude draft. A concurrent CLI edit cannot silently
+    // send it to another implementer, even before the next desktop tick.
+    store.set_implementer(Provider::Codex)?;
+    ui.click("queue-fix")?;
+    ensure!(store.read()?.tasks.len() == 1);
+    ui.reach("queue-fix")?;
+    ensure!(ui.require("queue-fix")?.disabled() == Some(true));
+    ui.shot("fix-provider-changed")?;
+    ui.reach("edit-draft")?;
+    ui.click("edit-draft")?;
+    ui.click("save")?;
+    ui.reach("queue-fix")?;
+    ui.click("queue-fix")?;
+    let confirmed = store.read()?;
+    ensure!(confirmed.task(2)?.implementer == Provider::Codex);
+    ensure!(confirmed.tasks.len() == 2 && confirmed.paused && confirmed.task(2)?.after == Some(1));
+    ensure!(confirmed.task(1)?.human.fix_id == Some(2));
+    ensure!(!confirmed.task(2)?.human.has_screenshot());
+    ui.shot("fix-queued")?;
+    ui.key("cmd-n")?;
+    ui.insert("Keep measurements visible")?;
+    ui.reach("guide-options")?;
+    ui.click("guide-options")?;
+    ui.reach(("reuse-guide", 1_u64))?;
+    ui.click(("reuse-guide", 1_u64))?;
+    ui.shot("reuse-guide")?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.task(3)?.steps == trial_state.task(1)?.steps);
+    // A process failure must leave approval pending with a local log.
+    let mut failed = trial_state.clone();
+    failed.projects[0].try_command = Some("false".into());
+    fs::write(&path, serde_json::to_vec(&failed)?)?;
+    let mut failure = Screen::new(&store, 1072., 736., out)?;
+    failure.click("finished")?;
+    failure.click(("task", 1_u64))?;
+    failure.click("try")?;
+    for _ in 0..200 {
+        failure.draw()?;
+        let ready = failure.app.update_window(failure.window, |_, w, _| {
+            test_support::find(w, &[], &"dismiss".into()).is_some()
+        })?;
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    failure.require("dismiss")?;
+    failure.require("show-try-log")?;
+    failure.shot("try-failure")?;
+    ensure!(store.read()?.task(1)?.human.status() == HumanStatus::Pending);
+    // Stop a foreground process from another screen.
+    failed.projects[0].try_command = Some("sleep 20".into());
+    fs::write(&path, serde_json::to_vec(&failed)?)?;
+    let mut serving = Screen::new(&store, 920., 666., out)?;
+    serving.click("finished")?;
+    serving.click(("task", 1_u64))?;
+    serving.click("try")?;
+    serving.key("cmd-2")?;
+    serving.require("stop-try")?;
+    serving.click("stop-try")?;
+    for _ in 0..200 {
+        serving.draw()?;
+        let ready = serving.app.update_window(serving.window, |_, w, _| {
+            test_support::find(w, &[], &"stop-try".into()).is_none()
+        })?;
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    serving.absent("stop-try")?;
+    for width in [320, 396, 920, 1280] {
+        fs::write(&path, serde_json::to_vec(&trial_state)?)?;
+        let mut small = Screen::new(
+            &store,
+            width as f32,
+            if width < 600 { 454. } else { 798. },
+            out,
+        )?;
+        small.reach("finished")?;
+        small.click("finished")?;
+        small.reach(("task", 1_u64))?;
+        small.click(("task", 1_u64))?;
+        small.shot(&format!("try-{width}"))?;
+        small.require("try")?;
+        for n in 1..=2_u64 {
+            small.reach(("guide-step", n))?;
+            small.click(("guide-step", n))?;
+        }
+        small.reach("accept")?;
+        small.click("accept")?;
+        ensure!(store.read()?.task(1)?.human.status() == HumanStatus::Accepted);
+        small.shot(&format!("accepted-{width}"))?;
+        small.reach("restart")?;
+        small.click("restart")?;
+        small.reach("report")?;
+        small.click("report")?;
+        small.insert("The ruler slips.")?;
+        small.shot(&format!("report-{width}"))?;
+        small.click("save")?;
+        small.shot(&format!("fix-preview-{width}"))?;
+        small.reach("edit-draft")?;
+        small.click("edit-draft")?;
+        small.key("escape")?;
+        small.reach("discard-fix")?;
+        small.click("discard-fix")?;
+        small.reach("confirm-discard-fix")?;
+        small.click("confirm-discard-fix")?;
+        ensure!(store.read()?.task(1)?.human.status() == HumanStatus::Pending);
+    }
+    Ok(())
+}
+
+fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let store = Store::open(Some(root.join("factory-queue")))?;
+    store.register(repo, "./scripts/check", None)?;
+    store.set_implementer(Provider::Claude)?;
+    let dir = repo.join(".shiftkiln");
+    shiftkiln::Factory::init("demo/orchard", &dir)?;
+    let yaml = dir.join("factory.yaml");
+    let flow=fs::read_to_string(&yaml)?.replace("    to: implement","    to:\n      - {stage: edit, when: route is design}\n      - {stage: implement, when: otherwise}");
+    fs::write(
+        yaml,
+        format!(
+            "{flow}{}",
+            r#"    edit:
+      worker: builder
+      prompt: Check the composition at compact widths.
+      to: examine
+    examine:
+      worker: reviewer
+      prompt: Check the keyboard path and hit targets.
+      gates:
+        accept:
+          prompt: Try this layout before other tasks use it.
+          outputs: accepted
+      to: end
+"#
+        ),
+    )?;
+    let sha = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    ensure!(sha.status.success());
+    let suite = dir.join("benchmarks/layout");
+    fs::create_dir_all(suite.join("tasks"))?;
+    fs::write(
+        suite.join("suite.yaml"),
+        "name: Layout regressions\nscopeMode: task\ntasks: [filter]\n",
+    )?;
+    fs::write(
+        suite.join("tasks/filter.yaml"),
+        format!(
+            "title: Keep filters reachable\nprompt: Test orchard filters.\nsuccessCriteria: Reopening keeps the selection.\nstartingRepoRefs:\n  - github.com:demo/orchard@{}\n",
+            String::from_utf8(sha.stdout)?.trim()
+        ),
+    )?;
+    let mut ui = Screen::new(&store, 1040., 950., out)?;
+    ui.click("settings")?;
+    ui.scroll(-1500.)?;
+    ui.click(("factory", 0usize))?;
+    ui.shot("factory-preview")?;
+    ensure!(store.read()?.factories.is_empty());
+    ui.click("import-factory")?;
+    ensure!(store.read()?.factories.len() == 1 && store.read()?.paused);
+    ui.shot("factory")?;
+    ui.click(("plan-replay", 0usize))?;
+    ensure!(store.read()?.tasks.is_empty());
+    ui.shot("factory-replay")?;
+    ui.click("queue-replay")?;
+    ensure!(store.read()?.task(1)?.benchmark.is_some() && store.read()?.paused);
+    ui.key("cmd-n")?;
+    ui.click(("route", 1usize))?;
+    ui.shot("factory-new-task")?;
+    ui.key("cmd-enter")?;
+    ui.key("escape")?;
+    ui.key("cmd-n")?;
+    ui.insert("Check the filter controls")?;
+    ui.click(("route", 1usize))?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.task(2)?.acceptance_gate().is_some());
+    let mut narrow = Screen::new(&store, 320., 640., out)?;
+    narrow.click("settings")?;
+    narrow.scroll(-4000.)?;
+    narrow.click(("factory", 0usize))?;
+    narrow.shot("factory-320")?;
+    narrow.scroll(-4000.)?;
+    narrow.click(("open-replay", 0usize))?;
+    narrow.shot("factory-trial-320")?;
+    narrow.key("cmd-n")?;
+    narrow.shot("factory-new-task-320")?;
     Ok(())
 }

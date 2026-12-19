@@ -101,7 +101,9 @@ if mode == 'malformed':
 target = Path('example.txt')
 if mode == 'review_repair' and target.exists():
     assert 'Review findings' in prompt
-if mode == 'fail_once' and not target.exists():
+if mode == 'no_edits':
+    pass
+elif mode == 'fail_once' and not target.exists():
     target.write_text('red')
 else:
     if mode == 'fail_once':
@@ -117,8 +119,17 @@ if setting("tokens") == "yes":
     }
 if setting("tokens") == "bad":
     usage = {"private-model-1":{"inputTokens":-42, "outputTokens":10}}
+replies = {
+    'blocked': 'BLOCKED\nNeed the target platform.',
+    'host_check': "BLOCKED\nI couldn't verify the change because I can't run commands.\n\n"
+                  "**Changes**\n- Adjusted " + 'the \x60widget\x60. ' * 220 + "\n  - **Check** the last item.",
+    'decision': 'BLOCKED\nQUESTION: **Which theme** should ship?\n\n- Light\n- Dark',
+    'tool_error': 'BLOCKED\nTECHNICAL: The input folder is read-only.',
+    'host_request': 'BLOCKED\nCHECKS: Check that the preview has the correct angle.',
+    'no_edits': 'BLOCKED\nCHECKS: Check the new preview.',
+}
 send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
       'modelUsage':usage,
       'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
       'permission_denials':['private-denial'] if mode == 'denied' else [],
-      'result':'BLOCKED\nNeed the target platform.' if mode == 'blocked' else 'Implemented with the Claude Code CLI'})
+      'result':replies.get(mode, 'Implemented with the Claude Code CLI')})

@@ -189,6 +189,14 @@ impl Panel {
         let provider = view.provider.map_or("Provider", Provider::label);
         match view.mode {
             Mode::Running | Mode::Pausing if self.state.active.is_some() => {
+                if self.state.second.is_some() {
+                    let title = if view.mode == Mode::Pausing {
+                        "Finishing both steps"
+                    } else {
+                        "Two tasks running"
+                    };
+                    return (title.into(), view.reason.clone());
+                }
                 let a = self.state.active.as_ref().unwrap();
                 let title = if view.mode == Mode::Pausing {
                     "Pausing after this step".into()
@@ -199,6 +207,7 @@ impl Panel {
                         crate::Phase::Implement => format!("{provider} is implementing"),
                         crate::Phase::Review => format!("{provider} is reviewing"),
                         crate::Phase::Prepare => "Preparing the worktree".into(),
+                        crate::Phase::Integration => "Checking the combined commit".into(),
                         crate::Phase::QuickCheck => "Running a quick check".into(),
                         crate::Phase::Check => "Running checks".into(),
                         crate::Phase::Commit => "Committing changes".into(),
@@ -240,7 +249,7 @@ impl Panel {
             ),
             Mode::Attention => (
                 "Needs attention".into(),
-                if self.state.tasks.iter().any(|t| t.blocker.is_some()) {
+                if self.state.tasks.iter().any(|t| t.needs_input()) {
                     "Answer a question to restart held work.".into()
                 } else {
                     view.reason.clone()
@@ -292,7 +301,7 @@ impl Panel {
             }
             description.push_str(&format!(" {}.", view.reason));
         } else if self.online
-            && let Some(t) = self.state.active.as_ref().and_then(|a| a.deadline_at)
+            && let Some(t) = self.state.running().filter_map(|a| a.deadline_at).min()
         {
             if position(at, t).is_some() {
                 checkpoint = Some(format!("Due {}", clock(t)));
@@ -385,10 +394,9 @@ impl Panel {
         let stalled = !self.online && self.live && self.worker.is_none() && !self.state.paused;
         let time_critical = self
             .state
-            .active
-            .as_ref()
-            .and_then(|a| a.deadline_at)
-            .is_some_and(|t| t.saturating_sub(at) <= 300);
+            .running()
+            .filter_map(|a| a.deadline_at)
+            .any(|t| t.saturating_sub(at) <= 300);
         let recovery = if stalled {
             Some(secondary("start", "Start worker", Act::Start, cx))
         } else if view.mode == Mode::Blocked

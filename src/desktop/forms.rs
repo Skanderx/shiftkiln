@@ -45,10 +45,64 @@ fn repo_summary(p: &Project) -> Div {
         })
 }
 
+fn connected_project(
+    p: &Project,
+    index: usize,
+    active: Option<&crate::Factory>,
+    cx: &Context<Panel>,
+) -> Div {
+    repo_summary(p)
+        .when_some(p.try_command.as_ref(), |s, cmd| {
+            s.child(small(format!("Try · {cmd}")))
+        })
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(14.))
+                .child(
+                    button(
+                        ("configure-try", index),
+                        format!("Set Try command for {}", p.name()),
+                        Act::Review(ReviewAct::Configure(index)),
+                        cx,
+                    )
+                    .text_color(rgb(TEAL))
+                    .px(px(0.))
+                    .child(icon(PLAY, 14., TEAL))
+                    .child(if p.try_command.is_some() {
+                        "Edit Try command"
+                    } else {
+                        "Set up Try"
+                    }),
+                )
+                .child(
+                    button(
+                        ("factory", index),
+                        format!("Open factory for {}", p.name()),
+                        Act::Factory(FactoryAct::Open(index)),
+                        cx,
+                    )
+                    .text_color(rgb(TEAL))
+                    .px(px(0.))
+                    .child(icon(BRANCH, 14., TEAL))
+                    .child(if active.is_some() {
+                        "View factory"
+                    } else {
+                        "Review factory"
+                    }),
+                ),
+        )
+        .when_some(active, |s, f| {
+            s.child(small(format!("{} · {} workflows", f.name, f.routes.len())))
+        })
+}
+
 impl Panel {
     pub(super) fn form_footer(&self, width: f32, cx: &Context<Self>) -> Div {
         let title = match self.screen {
             Screen::Add => "Add to queue",
+            Screen::Feedback => "Preview fix",
+            Screen::Launcher => "Save command",
             Screen::Repository => "Connect repository",
             _ => "Save settings",
         };
@@ -63,11 +117,16 @@ impl Panel {
         };
         let mut content = col()
             .w_full()
-            .max_w(px(if self.screen == Screen::Repository {
-                838.
-            } else {
-                1100.
-            }))
+            .max_w(px(
+                if matches!(
+                    self.screen,
+                    Screen::Repository | Screen::Feedback | Screen::Launcher
+                ) {
+                    838.
+                } else {
+                    1100.
+                },
+            ))
             .gap(px(9.))
             .px(px(pad))
             .py(px(if compact { 10. } else { 14. }));
@@ -211,6 +270,11 @@ impl Panel {
             .child(hint(
                 "Codex reviews every change. Queued tasks keep their implementer.",
             ))
+            .child(bold("Independent tasks", 14., INK))
+            .child(row().flex_wrap().gap(px(8.))
+                .child(choice("serial-tasks", "One at a time", !self.parallel, Act::Parallel(false), cx))
+                .child(choice("parallel-tasks", "Up to two", self.parallel, Act::Parallel(true), cx)))
+            .child(hint("Each task has its own Git branch. An agent can work while another branch runs checks. Each provider handles one call at a time."))
             .child(line())
             .child(section_title("02", "Usage limits"))
             .child(
@@ -323,11 +387,11 @@ impl Panel {
                     "Connect a local Git project to queue your first task.",
                 ))
             })
-            .children(self.state.projects.iter().map(repo_summary))
+            .children(self.state.projects.iter().enumerate().map(|(i,p)| connected_project(p,i,self.state.factories.get(&p.root),cx)))
     }
 
     pub(super) fn connect(&self, width: f32, cx: &Context<Self>) -> Div {
-        let trust = "Checks run on your Mac with your permissions. They can execute code changed by the agent.";
+        let trust = "Checks and Try run on your Mac with your permissions. They can execute code changed by the agent.";
         let hints = "A failed check can share up to 1 KiB from SHIFTKILN_HINT_FILE with the implementer. Keep secrets out of this file.";
         let warning = row()
             .items_start()
@@ -355,10 +419,19 @@ impl Panel {
         let folder = col().gap(px(6.)).child(path).child(small(
             "Choose a Git checkout with at least one commit. Tasks start from committed files.",
         ));
-        let quick = col()
-            .gap(px(6.))
-            .child(field("Quick check (optional)", &self.form.quick, cx))
-            .child(small("The quick check runs first. Use one command per field or a script for several steps."));
+        let check = field("Check command", &self.form.check, cx);
+        let quick = field("Quick check (optional)", &self.form.quick, cx);
+        let checks = if width >= 620. {
+            row().gap(px(16.)).child(check).child(quick)
+        } else {
+            col().gap(px(15.)).child(check).child(quick)
+        };
+        let checks = col().gap(px(6.)).child(checks).child(small(
+            "The quick check runs first. Use one command per field or a script for several steps.",
+        ));
+        let launcher = col().gap(px(6.))
+            .child(field("Try command (optional)", &self.form.launcher, cx))
+            .child(small("Runs in the finished task’s folder only when you choose Try. You can add it later."));
         let share = button(
             "share-hints",
             "Share failure hints with the implementer",
@@ -381,8 +454,8 @@ impl Panel {
             .child(heading("Connect repository"))
             .child(warning)
             .child(folder)
-            .child(field("Check command", &self.form.check, cx))
-            .child(quick)
+            .child(checks)
+            .child(launcher)
             .child(line())
             .child(
                 row()
@@ -481,7 +554,11 @@ impl Panel {
                 &self.form.acceptance,
                 cx,
             ));
-        let repository = self.selected_repository(cx);
+        let has_workflow =
+            self.selected_factory().is_some() || !self.factory_ui.expected.is_empty();
+        let repository = self
+            .selected_repository(cx)
+            .when(has_workflow, |s| s.child(self.route_picker(cx)));
         let value = self.form.after.read(cx).value();
         let title = if self.dependency || value.trim().is_empty() {
             "Build on an earlier task".to_string()
@@ -501,8 +578,17 @@ impl Panel {
                     .child(icon(if self.dependency { UP } else { DOWN }, 14., TEAL)),
             )
             .when(self.dependency, |s| {
-                s.child(field("Task number (optional)", &self.form.after, cx))
-                    .child(small("Start from its approved commit in this repository."))
+                s.child(field("Task numbers (optional)", &self.form.after, cx))
+                    .child(small(
+                        "Separate task numbers with commas. Multiple branches need a combined commit before work starts.",
+                    ))
+            })
+            .when(!self.dependency && value.trim().is_empty(), |s| {
+                s.child(small(if self.state.parallel {
+                    "Starts on its own branch and can run alongside independent work."
+                } else {
+                    "Starts on its own branch. Choose a task only if you need its changes."
+                }))
             })
         });
         let mut content = col().gap(px(19.)).child(heading("New task"));
@@ -513,10 +599,15 @@ impl Panel {
                 .child(repository)
                 .when(!self.state.tasks.is_empty(), |s| {
                     s.child(line()).child(after)
-                });
+                })
+                .child(self.guide_options(cx));
             content = content.child(columns(width, fields, aside));
         } else {
-            content = content.child(repository).child(fields).child(after);
+            content = content
+                .child(repository)
+                .child(fields)
+                .child(after)
+                .child(self.guide_options(cx));
         }
         content
     }

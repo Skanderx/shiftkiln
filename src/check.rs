@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const LOG_LIMIT: usize = 128 * 1024;
@@ -20,7 +21,7 @@ pub struct Outcome {
 }
 
 fn arguments(command: &str) -> Result<Vec<String>> {
-    ensure!(!command.contains('\0'), "check contains a NUL byte");
+    ensure!(!command.contains('\0'), "command contains a NUL byte");
     // Check the original input so a quoted literal such as 'a&b' stays valid.
     let mut quote = None;
     let mut chars = command.chars();
@@ -33,16 +34,16 @@ fn arguments(command: &str) -> Result<Vec<String>> {
             match ch {
                 '\'' | '"' => quote = Some(ch),
                 ';' | '&' | '|' | '<' | '>' | '`' | '(' | ')' | '\n' | '\r' => {
-                    bail!("use a single check command, or put shell steps in a trusted script")
+                    bail!("use a single command, or put shell steps in a trusted script")
                 }
                 _ => {}
             }
         }
     }
-    let args = shlex::split(command).context("unclosed quote or trailing backslash in check")?;
+    let args = shlex::split(command).context("unclosed quote or trailing backslash in command")?;
     ensure!(
         args.first().is_some_and(|arg| !arg.trim().is_empty()),
-        "check needs an executable"
+        "command needs an executable"
     );
     Ok(args)
 }
@@ -61,7 +62,7 @@ pub fn checked_args(command: &str, worktree: Option<&Path>) -> Result<Vec<String
     if path.is_absolute() {
         ensure!(
             executable(path),
-            "Check program {name} is missing or not executable. Check its path and permissions."
+            "Program {name} is missing or not executable. Check its path and permissions."
         );
     } else if !name.contains('/')
         && let Some(dir) = worktree
@@ -94,15 +95,33 @@ fn read_hint(file: &tempfile::NamedTempFile) -> Option<String> {
     (!hint.is_empty()).then(|| hint.to_string())
 }
 
-pub fn run(
+#[cfg(test)]
+fn run(
     worktree: &Path,
     command: &str,
     log: &Path,
     timeout: Duration,
     share_hints: bool,
 ) -> Result<Outcome> {
+    run_local(worktree, command, log, timeout, share_hints, None, None)
+}
+
+pub(crate) fn run_local(
+    worktree: &Path,
+    command: &str,
+    log: &Path,
+    timeout: Duration,
+    share_hints: bool,
+    trial: Option<(&crate::Trial, &AtomicBool)>,
+    benchmark: Option<&crate::Benchmark>,
+) -> Result<Outcome> {
+    let kind = if trial.is_some() {
+        "Try command"
+    } else {
+        "check"
+    };
     let args = arguments(command)?;
-    ensure!(!timeout.is_zero(), "check timeout must be positive");
+    ensure!(!timeout.is_zero(), "{kind} timeout must be positive");
     let folder = log.parent().context("missing log folder")?;
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
     let hint = share_hints
@@ -129,7 +148,11 @@ pub fn run(
         "MACOSX_DEPLOYMENT_TARGET",
     ];
     let start = Instant::now();
-    let mut cmd = Command::new(&args[0]);
+    let mut cmd = if trial.is_some() {
+        crate::launch::program(&args[0])
+    } else {
+        Command::new(&args[0])
+    };
     cmd.args(&args[1..])
         .current_dir(worktree)
         .env_clear()
@@ -144,12 +167,23 @@ pub fn run(
         .stdout(output.try_clone()?)
         .stderr(output)
         .process_group(0);
+    if let Some(b) = benchmark {
+        cmd.env("SHIFTKILN_BENCHMARK_SUITE", &b.suite)
+            .env("SHIFTKILN_BENCHMARK_CASE", &b.case)
+            .env("SHIFTKILN_BENCHMARK_VARIANT", &b.variant);
+    }
     if let Some(file) = &hint {
         cmd.env("SHIFTKILN_HINT_FILE", file.path());
     }
+    if let Some((trial, stop)) = trial {
+        ensure!(!stop.load(Ordering::Relaxed), "Try stopped");
+        cmd.env("SHIFTKILN_COMMIT", &trial.commit)
+            .env("SHIFTKILN_TASK_ID", trial.id.to_string())
+            .env("SHIFTKILN_TRY_DIR", &trial.output);
+    }
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("could not start check {}", args[0]))?;
+        .with_context(|| format!("could not start {kind} {}", args[0]))?;
 
     drop(cmd);
     let mut bytes = VecDeque::with_capacity(LOG_LIMIT);
@@ -177,12 +211,15 @@ pub fn run(
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
+            if let Some((_, stop)) = trial {
+                ensure!(!stop.load(Ordering::Relaxed), "Try stopped");
+            }
             ensure!(
                 start.elapsed() < timeout,
-                "check timed out after {timeout:?}"
+                "{kind} timed out after {timeout:?}"
             );
             if !pump()? {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(if trial.is_some() { 40 } else { 10 }));
             }
         }
     })();
@@ -201,9 +238,9 @@ pub fn run(
     file.write_all(data)?;
     file.persist(log)?;
     let status = result?;
-    let exit = status.code().with_context(|| {
-        format!("Check stopped by {status}. Inspect the log and retry the check.")
-    })?;
+    let exit = status
+        .code()
+        .with_context(|| format!("{kind} stopped by {status}. Inspect the log and retry."))?;
     let summary = String::from_utf8_lossy(&data[data.len().saturating_sub(TAIL_LIMIT)..]);
     let tail: String = summary
         .trim()
