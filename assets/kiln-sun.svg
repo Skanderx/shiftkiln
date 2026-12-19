@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="168" viewBox="0 0 300 168">
+  <clipPath id="disc"><circle cx="144" cy="82" r="55"/></clipPath>
+  <path fill="currentColor" clip-path="url(#disc)" d="M85 23H204V56H85Z M85 57H204V64H85Z M85 65H204V71H85Z M85 73H204V78H85Z M85 80H204V85H85Z M85 88H204V92H85Z M85 95H204V99H85Z M85 102H204V105H85Z M85 109H204V112H85Z"/>
+  <path stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" d="M38 72h21m-8-4h22m144-18h32m-19 4h12m-51-20 5-6m7 10 4-3"/>
+</svg>

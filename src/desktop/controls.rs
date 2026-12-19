@@ -8,24 +8,25 @@ use gpui_base::{
     input::{IndentInline, InputState, OutdentInline, TextareaState},
 };
 
-pub const RAIL: u32 = 0x192b30;
-pub const NAV: u32 = 0x2b4145;
-pub const NAV_TEXT: u32 = 0xd4e1df;
-pub const NAV_DIM: u32 = 0xa9bfbe;
-pub const PAPER: u32 = 0xf8f9f6;
-pub const WHITE: u32 = 0xffffff;
-pub const INK: u32 = 0x192e30;
-pub const MUTED: u32 = 0x526665;
-pub const LINE: u32 = 0xdbe1dd;
-pub const FIELD: u32 = 0x81918d;
-pub const TINT: u32 = 0xe5efeb;
-pub const TEAL: u32 = 0x076653;
-pub const ACCENT: u32 = 0xffaa70;
-pub const AMBER: u32 = 0x864209;
-pub const WARM: u32 = 0xffefdf;
-pub const RED: u32 = 0x9f3129;
-pub const WARN: u32 = 0xfbe9e5;
-const FOCUS: u32 = 0x2071c3;
+// Warm paper, dark printer's ink and a single high-contrast action glaze.
+pub const PAPER: u32 = 0xf8f5ee;
+pub const WHITE: u32 = 0xfffefa;
+pub const INK: u32 = 0x1a2928;
+pub const MUTED: u32 = 0x56605c;
+pub const LINE: u32 = 0xdedbd0;
+pub const FIELD: u32 = 0x7c847c;
+pub const TINT: u32 = 0xdeeee7;
+pub const TEAL: u32 = 0x006153;
+pub const ACCENT: u32 = 0xffaa63;
+pub const AMBER: u32 = 0x893b0e;
+pub const WARM: u32 = 0xffe9ce;
+pub const RED: u32 = 0x982e24;
+pub const WARN: u32 = 0xffe7e0;
+pub const NIGHT: u32 = 0x163839;
+pub const MIST: u32 = 0xc8ded5;
+pub const MINT: u32 = 0x8ee0c1;
+pub const RUST: u32 = 0xae410e;
+pub const FOCUS: u32 = 0x1563ab;
 
 pub fn col() -> Div {
     div().flex().flex_col().min_w_0()
@@ -35,6 +36,9 @@ pub fn row() -> Div {
 }
 pub fn label(t: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
+        // Labels in a row must wrap before they push a sibling action out
+        // of the viewport. Fixed-width value columns opt out on their frame.
+        .min_w_0()
         .text_size(px(size))
         .line_height(px((size * 1.4).ceil()))
         .text_color(rgb(color))
@@ -44,7 +48,9 @@ pub fn bold(t: impl Into<SharedString>, size: f32, color: u32) -> Div {
     label(t, size, color).font_weight(FontWeight::SEMIBOLD)
 }
 pub fn heading(t: impl Into<SharedString>) -> Div {
-    bold(t, 27., INK)
+    bold(t, 29., INK)
+        .font_family("Georgia")
+        .line_height(px(36.))
 }
 pub fn hint(t: impl Into<SharedString>) -> Div {
     label(t, 14., MUTED)
@@ -58,22 +64,18 @@ pub fn section(t: impl Into<SharedString>) -> Div {
 pub fn line() -> Div {
     div().w_full().flex_none().h(px(1.)).bg(rgb(LINE))
 }
-pub fn block() -> Div {
-    col()
-        .w_full()
-        .bg(rgb(WHITE))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded(px(13.))
+pub fn mono(t: impl Into<SharedString>, color: u32) -> Div {
+    label(t, 12., color).font_family("Menlo")
 }
-pub fn tag(t: impl Into<SharedString>, ink: u32, bg: u32) -> Div {
-    bold(t, 12., ink)
-        .whitespace_nowrap()
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(6.))
-        .bg(rgb(bg))
+
+pub fn eyebrow(t: impl Into<SharedString>, color: u32) -> Div {
+    mono(t, color).font_weight(FontWeight::SEMIBOLD)
 }
+
+pub fn hairline() -> Div {
+    div().w(px(1.)).h(px(20.)).bg(rgb(LINE)).flex_none()
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
@@ -91,7 +93,7 @@ pub fn button(
         .px(px(12.))
         .py(px(6.))
         .gap(px(7.))
-        .rounded(px(8.))
+        .rounded(px(7.))
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(INK))
@@ -110,7 +112,7 @@ pub fn button(
 }
 pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Panel>) -> Button {
     button(id, name, act, cx)
-        .min_h(px(39.))
+        .min_h(px(40.))
         .px(px(15.))
         .bg(rgb(TEAL))
         .text_color(rgb(WHITE))
@@ -119,7 +121,7 @@ pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pane
         .active(|s| s.bg(rgb(0x104639)))
         .focus_visible(|s| {
             s.bg(rgb(0x154d8d))
-                .border_color(rgb(0x83beff))
+                .border_color(rgb(0x154d8d))
                 .text_color(rgb(WHITE))
         })
         .child(name)
@@ -130,30 +132,50 @@ pub fn secondary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pa
         .border_color(rgb(FIELD))
         .child(name)
 }
+// Selected controls also need explicit AccessKit state. Button::selected
+// only affects styles. Use toggle state for choices and expanded for detail.
 pub fn nav(
     id: &'static str,
     name: &'static str,
     path: &'static str,
+    active: bool,
+    compact: bool,
+    act: Act,
+    cx: &Context<Panel>,
+) -> Button {
+    let ink = if active { TEAL } else { MUTED };
+    button(id, name, act, cx)
+        .selected(active)
+        .aria_toggled(active.into())
+        .min_h(px(36.))
+        .px(px(if compact { 6. } else { 12. }))
+        .gap(px(7.))
+        .text_size(px(if compact { 13. } else { 14. }))
+        .text_color(rgb(ink))
+        .when(active, |s| {
+            s.bg(rgb(TINT)).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!compact, |s| s.child(icon(path, 17., ink)))
+        .child(name)
+}
+
+pub fn choice(
+    id: &'static str,
+    name: &'static str,
     active: bool,
     act: Act,
     cx: &Context<Panel>,
 ) -> Button {
     button(id, name, act, cx)
         .selected(active)
-        .min_h(px(40.))
-        .gap(px(11.))
-        .justify_start()
-        .w_full()
-        .when(active, |s| s.bg(rgb(NAV)).font_weight(FontWeight::SEMIBOLD))
-        .text_color(rgb(if active { WHITE } else { NAV_TEXT }))
-        .hover(|s| s.bg(rgb(0x354e51)))
-        .active(|s| s.bg(rgb(0x466163)))
-        .focus_visible(|s| {
-            s.bg(rgb(NAV))
-                .border_color(rgb(ACCENT))
-                .text_color(rgb(WHITE))
+        .aria_toggled(active.into())
+        .border_color(rgb(if active { TEAL } else { FIELD }))
+        .bg(rgb(if active { TINT } else { WHITE }))
+        .when(active, |s| {
+            s.text_color(rgb(TEAL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(icon(CHECK, 15., TEAL))
         })
-        .child(icon(path, 18., if active { ACCENT } else { NAV_TEXT }))
         .child(name)
 }
 
@@ -170,14 +192,14 @@ impl RenderOnce for FieldFrame {
         let handle = self.handle;
         col()
             .w_full()
-            .py(px(10.))
+            .py(px(9.))
             .px(px(12.))
             .bg(rgb(WHITE))
             .text_color(rgb(INK))
             .text_size(px(15.))
             .line_height(px(22.))
             .border_1()
-            .rounded(px(8.))
+            .rounded(px(7.))
             .border_color(rgb(FIELD))
             .when(handle.is_focused(window), |s| {
                 s.border_color(rgb(FOCUS)).bg(rgb(0xf3f9ff))
@@ -216,7 +238,13 @@ pub fn area(name: &'static str, f: &Entity<TextareaState>, cx: &Context<Panel>) 
 }
 
 // Small line icons share a 24-unit grid and inherit the control's contrast.
-pub const QUEUE: &str = "M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z";
+pub const QUEUE: &str = "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12";
+pub const PLAY: &str = "M6 4l13 8L6 20z";
+pub const DOWN: &str = "M5 9l7 7 7-7";
+pub const UP: &str = "M5 15l7-7 7 7";
+pub const ANSWER: &str = "M4 4h16v12H10l-6 5z M9 8a3 3 0 0 1 6 0c0 2-3 2-3 3m0 2v.01";
+pub const ARROW: &str = "M3 12h17m-7-7 7 7-7 7";
+pub const STOP: &str = "M5 5l14 14M19 5 5 19";
 pub const ACTIVITY: &str = "M3 12h4l3-8 4 16 3-8h4";
 pub const SETTINGS: &str =
     "M4 7h8m4 0h4M4 17h4m4 0h8M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M12 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0";
@@ -242,10 +270,10 @@ pub fn icon(path: &'static str, d: f32, color: u32) -> Svg {
         .flex_none()
         .text_color(rgb(color))
 }
-pub fn mark(d: f32) -> Svg {
+pub fn mark(d: f32, ink: u32) -> Svg {
     svg()
         .data(include_bytes!("../../assets/mark.svg"))
         .size(px(d))
         .flex_none()
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(ink))
 }

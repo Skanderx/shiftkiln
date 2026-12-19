@@ -2,7 +2,9 @@
 
 A local coding task queue with a native [GPUI](https://github.com/zed-industries/gpui) app for macOS and a small Rust CLI for macOS and Linux. Choose Claude Code or Codex to implement tasks. Set work hours and a separate usage limit for each provider. Submit work yourself or let an agent queue it through the CLI.
 
-![Shiftkiln showing a paused queue, the next three tasks, a held task and separate session and weekly meters for Claude and Codex. The example uses fictional data.](docs/queue.png)
+<!-- Queue screenshot from the synthetic fixture in examples/verify_ui.rs -->
+
+![Shiftkiln showing a paused queue, work hours, Claude and Codex usage, and a question ready to answer above three fictional tasks.](docs/queue.png)
 
 <!-- Task flow, safety invariants and default policy from src/worker.rs, src/model.rs and src/worktree.rs -->
 
@@ -45,7 +47,7 @@ The CLI builds without the desktop dependencies. Both front ends share a queue. 
 
 <!-- Defaults and actions from src/model.rs, src/main.rs and src/desktop/mod.rs -->
 
-The queue starts **paused**. In **Settings**, select **Claude Code** or **Codex** for new tasks, choose your usage limits and work hours, then save. Check usage in the sidebar, connect a repository and enter the command that verifies it. Choose **New task** and click **Resume** when ready. Keep the app open or use `shiftkiln run` in a terminal. Only one worker can own a queue.
+The queue starts **paused**. In **Settings**, select **Claude Code** or **Codex** for new tasks, choose your usage limits and work hours, then save. On **Queue**, select a provider to see its usage windows, reset times and last reading. Choose **Connect repository** and enter the command that verifies it. Shiftkiln opens **New task** for that project. Choose **Add to queue**, then **Resume** when ready. Keep the app open or use `shiftkiln run` in a terminal. Only one worker can own a queue.
 
 These terminal commands use Claude for implementation and Codex for review in a Rust repository. For Codex alone, skip the three lines that mention Claude.
 
@@ -72,6 +74,7 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 <!-- Admission, waits, recovery and checks implemented by src/worker.rs, src/check.rs, src/model.rs, src/codex.rs and src/claude.rs -->
 
 - **Pause** finishes the current step and persists across restarts. No new model call starts if you pause during a usage check.
+- **Work hours** shows the next 24 hours in local time. The filled band marks when new steps may start. Short white ticks show provider resets and a tall amber mark shows the next check, opening or session deadline. Select the timeline to edit hours.
 - **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. It needs a fresh reading before every implementation, revision and review.
 - **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a checked change waits for review. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
 - **A running call can cross the threshold.** This setting cannot enforce a hard spending cap. Other sessions share capacity and your provider's credit settings still apply. Missing or inconsistent readings stop new calls. See [provider behavior](docs/provider.md).
@@ -80,11 +83,11 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 
 ## When the agent needs input
 
-<!-- Task criteria and reporting from src/harness.rs, src/provider.rs, src/worker.rs, src/store.rs and src/desktop/panels.rs -->
+<!-- Task criteria and reporting from src/harness.rs, src/provider.rs, src/worker.rs, src/store.rs, src/desktop/panels.rs and src/desktop/ledger.rs -->
 
 Give the agent a goal and, optionally, a reason and **acceptance criteria**. The implementer, any repair session and the reviewer all see the same criteria.
 
-An agent can ask for a missing decision or report an unavailable tool. **Held → Needs input** keeps the worktree intact and stops automatic attempts on that task. Open the task and type your answer, or use `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. A note starts fresh implementation and verification. If you fixed the environment yourself, retry without a note to continue at the held step. A blocked review can then reuse the checked tree.
+An agent can ask for a missing decision or report an unavailable tool. The task stays in **Held** with its worktree intact until you retry it. Choose **Answer** directly from **Queue** or open the task in **Held**. Type your answer and choose **Send and restart**, or use `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. A note starts fresh implementation and verification. If you fixed the environment yourself, retry without a note to continue at the held step. A blocked review can then reuse the checked tree.
 
 Failure output stays local. A failed check gives the implementer its command and exit code. Trusted check scripts can also send an [optional short hint](docs/provider.md#check-hints). Sharing starts off.
 
@@ -110,15 +113,24 @@ Failure output stays local. A failed check gives the implementer its command and
 
 An agent can use `--json`, a stable `--key` and a prompt on stdin. See the [agent CLI contract](docs/agent-cli.md) for a complete example. There is no HTTP or MCP server to run.
 
-<!-- Keyboard bindings from src/desktop/mod.rs::init -->
+<!-- Keyboard bindings from src/desktop/mod.rs::init and src/desktop/panels.rs::list_keys -->
 
-On macOS use **⌘N** for a task, **Tab** and **Shift-Tab** to move between fields, **⌘↩** to save or submit a typed answer, **⌘,** for settings, **⌘R** to refresh visible providers, **⌘1** for the queue, **⌘2** for activity and **Esc** to go back.
+In the Mac app, **↑** and **↓** move between rows in Queue or Activity. Press **Return** to inspect a task and **Esc** to step back. Wide windows keep the list beside the task. Leaving an edited form or reply asks before discarding changes. If the CLI changes the default implementer during a draft, Shiftkiln asks you to confirm the new recipient before you can submit.
+
+| Shortcut | Action |
+| --- | --- |
+| **⌘1** · **⌘2** · **⌘,** | Open Queue, Activity or Settings |
+| **⌘N** | Start a task |
+| **Tab** · **Shift-Tab** | Move between controls |
+| **⌘↩** | Save or submit a typed reply |
+| **⇧⌘P** | Pause or resume the queue |
+| **⌘R** | Refresh usage |
 
 ## Where time and tokens went
 
-<!-- Recent history, metrics and retention from src/activity.rs, src/worker.rs and src/desktop/panels.rs -->
+<!-- Recent history, metrics and retention from src/activity.rs, src/worker.rs and src/desktop/ledger.rs -->
 
-Open **Activity** or run `shiftkiln stats`. Both summarize the most recent 256 recorded steps. See which tasks needed repairs or a decision, how long checks took, and how many sessions reported token counts. Older steps may have timing only. Token totals can be partial. Use `shiftkiln usage` for subscription limits.
+Open **Activity** or run `shiftkiln stats`. Both summarize up to 256 recent steps. Activity groups consecutive steps by task and shows how much recorded time went to each provider, checks and other work. See which tasks needed repairs or a decision, how long checks took, and how many sessions reported token counts. Older steps may have timing only. Token totals can be partial. Use `shiftkiln usage` for subscription limits.
 
 ![Activity with fictional data showing a repair, an input request, check time and token counts for Claude and Codex.](docs/activity.png)
 
@@ -140,8 +152,10 @@ scripts/check
 # On macOS with Metal
 cargo run --locked --features desktop --bin shiftkiln-app
 cargo run --locked --features ui-tests --example verify-ui -- target/screens
+# Include minimum-size windows, long lists and additional worker states
+cargo run --locked --features ui-tests --example verify-ui -- target/screens --sweep
 ```
 
-Tests require Python 3 and Git. They use temporary repositories and offline substitutes for both CLIs. CI needs no provider accounts or model calls. The optional native check exercises mouse and keyboard input and renders fictional tasks offscreen.
+Tests require Python 3 and Git. They use temporary repositories and offline substitutes for both CLIs. CI needs no provider accounts or model calls. The optional native check exercises mouse and keyboard input and renders fictional tasks offscreen. Add `--sweep` to check compact and split layouts, recovery actions, deadline and reset displays, and a return to the end of a long list.
 
-Read the [implementation plan and design decisions](docs/plan.md). Contributions are welcome under the [MIT license](LICENSE).
+Read the [implementation plan](docs/plan.md) and [interface review](docs/interface-review.md). Contributions are welcome under the [MIT license](LICENSE).

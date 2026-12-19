@@ -1,0 +1,586 @@
+//! Read the local event log. No provider calls or timing inference here.
+use super::*;
+use crate::{Event, Phase, StepOutcome, Task};
+use gpui::{Div, relative};
+
+fn outcome(e: &Event) -> (&'static str, &'static str, u32) {
+    match e.outcome {
+        StepOutcome::Passed => ("Passed", CHECK, TEAL),
+        StepOutcome::Committed => ("Committed", BRANCH, TEAL),
+        StepOutcome::Revision => ("Repair", REFRESH, AMBER),
+        StepOutcome::RevisionLimit => ("Repair limit", ALERT, RED),
+        StepOutcome::NeedsInput => ("Needs input", ANSWER, AMBER),
+        StepOutcome::Limited => ("Usage limit", CLOCK, AMBER),
+        StepOutcome::Failed => ("Failed", STOP, RED),
+        StepOutcome::Interrupted => ("Interrupted", ALERT, RED),
+        StepOutcome::Legacy => ("Recorded", CLOCK, MUTED),
+    }
+}
+
+fn count(n: usize, singular: &str) -> String {
+    format!("{n} {singular}{}", if n == 1 { "" } else { "s" })
+}
+
+fn session_tokens(s: &crate::SessionStats) -> String {
+    if let Some(t) = &s.tokens {
+        format!(
+            "{} in · {} out · {}/{} reported",
+            grouped(t.input),
+            grouped(t.output),
+            s.reports,
+            s.attempts
+        )
+    } else {
+        "Tokens not reported".to_owned()
+    }
+}
+
+fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
+    let phases = [
+        Phase::Prepare,
+        Phase::Implement,
+        Phase::QuickCheck,
+        Phase::Check,
+        Phase::Review,
+        Phase::Commit,
+    ];
+    let mut rail = row().gap(px(5.));
+    let mut index = 0;
+    let total = if t.project.quick.is_some() { 6 } else { 5 };
+    for phase in phases {
+        if phase == Phase::QuickCheck && t.project.quick.is_none() {
+            continue;
+        }
+        let current = phase == t.phase && !matches!(t.status, Status::Done | Status::Cancelled);
+        if current {
+            index = rail_index(phase, t.project.quick.is_some());
+        }
+        let ink = if current {
+            if t.status == Status::Held {
+                AMBER
+            } else if active {
+                RUST
+            } else {
+                TEAL
+            }
+        } else if t.status == Status::Done {
+            TEAL
+        } else {
+            MUTED
+        };
+        let fill = if current || t.status == Status::Done {
+            ink
+        } else {
+            LINE
+        };
+        rail = rail.child(
+            col()
+                .flex_1()
+                .gap(px(5.))
+                .child(div().h(px(5.)).w_full().bg(rgb(fill)).rounded(px(1.5)))
+                .when(!compact, |s| s.child(label(phase.label(), 12., ink))),
+        );
+    }
+    let status = if t.status == Status::Done {
+        "Committed".into()
+    } else if t.status == Status::Cancelled {
+        format!("Cancelled during {}", t.phase.label())
+    } else {
+        format!("{}  ·  Step {index} of {total}", t.phase.label())
+    };
+    col().gap(px(8.)).child(bold(status, 14., INK)).child(rail)
+}
+
+fn rail_index(phase: Phase, quick: bool) -> usize {
+    match phase {
+        Phase::Prepare => 1,
+        Phase::Implement => 2,
+        Phase::QuickCheck => 3,
+        Phase::Check => 3 + usize::from(quick),
+        Phase::Review => 4 + usize::from(quick),
+        Phase::Commit => 5 + usize::from(quick),
+    }
+}
+
+impl Panel {
+    fn activity_summary(&self, width: f32) -> Div {
+        let stats = self.state.stats(None);
+        let compact = width < 530.;
+        let elapsed = duration(stats.elapsed_ms / 1000);
+        let total = if width < 350. {
+            format!("{} · {elapsed}", count(stats.steps, "step"))
+        } else {
+            format!("{}  /  {elapsed} active", count(stats.steps, "step"))
+        };
+        let sentence = format!(
+            "{}  ·  {}  ·  {}  ·  {}",
+            count(stats.commits, "commit"),
+            count(stats.revisions, "repair"),
+            count(stats.needs_input, "question"),
+            count(stats.failed_checks, "failed check")
+        );
+        let mut report = col()
+            .gap(px(7.))
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(5.))
+                    .child(heading("Activity"))
+                    .child(eyebrow(total, TEAL)),
+            )
+            .child(hint(sentence));
+        if stats.legacy_steps > 0 {
+            report = report.child(small(format!(
+                "{} older steps have timing only.",
+                stats.legacy_steps
+            )));
+        }
+        let mut stack = row().h(px(10.)).w_full().bg(rgb(LINE));
+        let mut labels = if width < 750. {
+            col()
+        } else {
+            row().items_start()
+        }
+        .gap(px(if compact {
+            6.
+        } else if width < 750. {
+            9.
+        } else {
+            22.
+        }));
+        let measures = [
+            (
+                "Claude",
+                stats.providers.claude.elapsed_ms,
+                stats.providers.claude.attempts,
+                session_tokens(&stats.providers.claude),
+                TEAL,
+            ),
+            (
+                "Codex",
+                stats.providers.codex.elapsed_ms,
+                stats.providers.codex.attempts,
+                session_tokens(&stats.providers.codex),
+                RUST,
+            ),
+            (
+                "Checks",
+                stats.check_ms,
+                stats.checks,
+                format!("{} run · {} failed", stats.checks, stats.failed_checks),
+                0x615775,
+            ),
+        ];
+        for (name, time, note, detail, ink) in measures {
+            if note == 0 {
+                continue;
+            }
+            if stats.elapsed_ms > 0 && time > 0 {
+                stack = stack.child(
+                    div()
+                        .h_full()
+                        .w(relative(time as f32 / stats.elapsed_ms as f32))
+                        .bg(rgb(ink)),
+                );
+            }
+            let time_row = row()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(bold(name, 14., ink))
+                .child(bold(duration(time / 1000), 14., INK))
+                .when(name != "Checks", |s| s.child(small(count(note, "attempt"))));
+            labels = if compact && name == "Checks" {
+                labels.child(time_row.child(small(detail)))
+            } else {
+                labels.child(
+                    col()
+                        .when(width >= 750., |s| s.flex_1())
+                        .gap(px(2.))
+                        .child(time_row)
+                        .child(small(detail)),
+                )
+            };
+        }
+        let other = stats
+            .elapsed_ms
+            .saturating_sub(stats.providers.claude.elapsed_ms)
+            .saturating_sub(stats.providers.codex.elapsed_ms)
+            .saturating_sub(stats.check_ms);
+        report
+            .child(stack.mt(px(if compact { 3. } else { 7. })))
+            .child(labels)
+            .when(other > 0, |s| {
+                s.child(small(format!(
+                    "Other recorded work · {}",
+                    duration(other / 1000)
+                )))
+            })
+    }
+
+    pub(super) fn activity_panel(&self, width: f32, split: bool, cx: &Context<Self>) -> Div {
+        let events = &self.state.events;
+        if events.is_empty() {
+            let (id, label, next) = if self.state.projects.is_empty() {
+                ("activity-connect", "Connect repository", Screen::Repository)
+            } else if self.state.tasks.is_empty() {
+                ("activity-add", "New task", Screen::Add)
+            } else {
+                ("open-queue", "Open queue", Screen::Queue)
+            };
+            let ledger = gpui::svg()
+                .data(include_bytes!("../../assets/kiln-logbook.svg").as_slice())
+                .text_color(rgb(TEAL))
+                .w(px(187.))
+                .h(px(96.));
+            let empty = col()
+                .items_center()
+                .pt(px(if width < 530. { 12. } else { 75. }))
+                .gap(px(10.))
+                .child(ledger)
+                .child(section("No steps recorded yet"))
+                .child(
+                    hint("Timing, checks and reviews will appear here after the first step.")
+                        .text_center(),
+                )
+                .child(primary(id, label, Act::Go(next), cx).mt(px(5.)));
+            return col()
+                .gap(px(13.))
+                .child(heading("Activity"))
+                .child(line())
+                .child(empty);
+        }
+        let mut body = col()
+            .gap(px(if width < 530. { 10. } else { 16. }))
+            .when(!split, |s| s.child(self.activity_summary(width)))
+            .child(if split {
+                section("Activity")
+            } else if width < 530. {
+                line()
+            } else {
+                section("Recent steps")
+            });
+        let mut list = col();
+        let narrow = width < 640.;
+        let mut prior = None;
+        for (i, e) in events.iter().rev().take(self.per_page).enumerate() {
+            let title = self
+                .state
+                .task(e.id)
+                .map(|t| t.title.as_str())
+                .unwrap_or("Task");
+            let (status, glyph, ink) = outcome(e);
+            let task = format!("#{}  {title}", e.id);
+            let name = format!("{}. {task}. {status}. {}", e.phase.label(), e.message);
+            let start = prior != Some(e.id);
+            prior = Some(e.id);
+            if start {
+                list = list.child(
+                    row()
+                        .py(px(7.))
+                        .gap(px(9.))
+                        .child(eyebrow(format!("#{}", e.id), RUST))
+                        .child(bold(title.to_owned(), 15., INK).truncate()),
+                );
+            }
+            let selected = self.screen == Screen::Detail(e.id) && self.selected_row == Some(i);
+            list = list.child(line()).child(
+                button(("event", i), name, Act::Inspect(e.id, i), cx)
+                    .track_focus(&self.list_focus[i])
+                    .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(10.))
+                    .gap(px(11.))
+                    .justify_start()
+                    .selected(selected)
+                    .aria_expanded(selected)
+                    .when(selected, |s| s.bg(rgb(TINT)))
+                    .child(icon(glyph, 17., ink))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(bold(e.phase.label(), 14., INK))
+                                    .child(label(status, 13., ink)),
+                            )
+                            .child(small(e.message.clone()).truncate())
+                            .when(narrow, |s| s.child(small(local_time(e.at)))),
+                    )
+                    .when(!narrow, |s| s.child(small(local_time(e.at)).flex_none()))
+                    .child(
+                        mono(duration(e.seconds), TEAL)
+                            .min_w(px(if narrow { 34. } else { 72. }))
+                            .text_right(),
+                    ),
+            );
+        }
+        body = body.child(list.child(line()));
+        body.when(events.len() > self.per_page, |s| {
+            s.child(row().child(secondary("more", "Show more", Act::More, cx)))
+        })
+    }
+
+    fn task_actions(&self, t: &Task, cx: &Context<Self>) -> Div {
+        let id = t.id;
+        if self.confirming == Some(id) {
+            return col()
+                .gap(px(10.))
+                .child(bold(
+                    format!("Cancel task #{id}? Its files stay on disk."),
+                    15.,
+                    RED,
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            secondary("keep", "Keep task", Act::Keep, cx)
+                                .track_focus(&self.keep_focus),
+                        )
+                        .child(
+                            button("confirm", "Confirm cancellation", Act::Confirm(id), cx)
+                                .text_color(rgb(RED))
+                                .bg(rgb(WARN))
+                                .child("Confirm cancellation"),
+                        ),
+                );
+        }
+        let copy = if self.form.retry.read(cx).value().trim().is_empty() {
+            "Retry this step"
+        } else if t.blocker.is_some() {
+            "Send and restart"
+        } else {
+            "Restart with note"
+        };
+        row()
+            .flex_wrap()
+            .gap(px(8.))
+            .justify_between()
+            .when(t.status == Status::Held, |s| {
+                s.child(primary("retry", copy, Act::Retry(id), cx))
+            })
+            .child(
+                button("cancel", "Cancel task", Act::Cancel(id), cx)
+                    .text_color(rgb(RED))
+                    .child("Cancel task"),
+            )
+    }
+
+    fn held(&self, t: &Task, cx: &Context<Self>) -> Div {
+        let mut held = col().gap(px(10.));
+        if let Some(b) = &t.blocker {
+            held = held.child(
+                col()
+                    .p(px(13.))
+                    .bg(rgb(WARM))
+                    .rounded(px(8.))
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(ANSWER, 17., AMBER))
+                            .child(bold(
+                                format!("{} needs input", b.provider.label()),
+                                14.,
+                                AMBER,
+                            )),
+                    )
+                    .child(label(b.reason.clone(), 15., INK)),
+            );
+        } else {
+            held = held.child(label(
+                if t.note.is_empty() {
+                    "Inspect this step before retrying.".into()
+                } else {
+                    t.note.clone()
+                },
+                14.,
+                RED,
+            ));
+        }
+        let field_name = if t.blocker.is_some() {
+            "Your answer"
+        } else {
+            "Retry note (optional)"
+        };
+        let instructions =
+            "A reply restarts implementation and checks. Leave it blank to retry only this step.";
+        held.child(area(field_name, &self.form.retry, cx))
+            .child(small(instructions))
+            .child(self.task_actions(t, cx))
+            .when(!t.local_failure.is_empty(), |s| {
+                s.child(bold("Local check output", 14., INK))
+                    .child(small(t.local_failure.clone()))
+            })
+    }
+
+    pub(super) fn detail(&self, id: u64, width: f32, cx: &Context<Self>) -> Div {
+        let back = match self.history.last().map(|h| h.screen) {
+            Some(Screen::Activity) => "Back to Activity",
+            Some(Screen::Detail(_)) => "Back to task",
+            _ => "Back to queue",
+        };
+        let mut body = col().gap(px(15.)).child(
+            row().child(
+                button("back", back, Act::Home, cx)
+                    .px(px(3.))
+                    .text_color(rgb(TEAL))
+                    .child(icon(BACK, 15., TEAL))
+                    .child(back),
+            ),
+        );
+        let Ok(t) = self.state.task(id) else {
+            return body.child(hint("This task is unavailable. Return to the list."));
+        };
+        let active = self.state.is_active(id);
+        let state = if active && !self.online {
+            "Stopped"
+        } else {
+            t.status_label(active)
+        };
+        body = body.child(
+            col()
+                .gap(px(6.))
+                .child(eyebrow(
+                    format!("#{id}  ·  {state}  ·  {}", t.project.name()),
+                    if t.status == Status::Held {
+                        AMBER
+                    } else {
+                        TEAL
+                    },
+                ))
+                .child(if width < 480. {
+                    bold(t.title.clone(), 22., INK).font_family("Georgia")
+                } else {
+                    heading(t.title.clone())
+                })
+                .child(small(format!(
+                    "{} implements  ·  Codex reviews",
+                    t.implementer.label()
+                ))),
+        );
+        if t.status == Status::Held && !active {
+            body = body.child(self.held(t, cx));
+        }
+        if active
+            && self.online
+            && let Some(deadline) = self.state.active.as_ref().and_then(|a| a.deadline_at)
+        {
+            body = body.child(bold(
+                format!("Session deadline · {}", local_time(deadline)),
+                14.,
+                RUST,
+            ));
+        }
+        body = body.child(phase_rail(t, active, width < 535.));
+        if t.status != Status::Held && !t.note.is_empty() {
+            body = body.child(hint(t.note.clone()));
+        }
+        if let Some(parent) = t.after {
+            body = body.child(
+                row().child(
+                    button(
+                        "parent",
+                        format!("View prerequisite #{parent}"),
+                        Act::Go(Screen::Detail(parent)),
+                        cx,
+                    )
+                    .track_focus(&self.parent_focus)
+                    .border_color(rgb(FIELD))
+                    .child(format!("View prerequisite #{parent}"))
+                    .child(icon(NEXT, 14., TEAL)),
+                ),
+            );
+        }
+        if !t.base.is_empty() {
+            body = body
+                .child(line())
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon(BRANCH, 17., MUTED))
+                        .child(bold(t.branch(), 14., INK).flex_1()),
+                )
+                .when_some(t.commit.as_ref(), |s, sha| {
+                    s.child(mono(sha.clone(), MUTED))
+                })
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(secondary("copy", "Copy branch", Act::Copy(id), cx))
+                        .child(secondary("files", "Show files", Act::Reveal(id, false), cx))
+                        .when(self.store.logs(id).exists(), |s| {
+                            s.child(secondary("logs", "Check logs", Act::Reveal(id, true), cx))
+                        }),
+                );
+        }
+        if t.status == Status::Queued && !active {
+            body = body.child(self.task_actions(t, cx));
+        }
+        for (title, text) in [
+            (
+                "Task context",
+                (t.prompt != t.title).then_some(t.prompt.as_str()),
+            ),
+            ("Acceptance criteria", t.acceptance.as_deref()),
+            ("Previous question", t.previous_question.as_deref()),
+            ("Your clarification", Some(t.guidance.as_str())),
+            ("Implementation", Some(t.implementation.as_str())),
+            ("Review", Some(t.review.as_str())),
+        ] {
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                body = body.child(col().gap(px(5.)).child(bold(title, 14., INK)).child(label(
+                    text.to_owned(),
+                    14.,
+                    INK,
+                )));
+            }
+        }
+        let mut log = col()
+            .gap(px(9.))
+            .child(line())
+            .child(section("Run history"))
+            .when_some(t.project.quick.as_ref(), |s, q| {
+                s.child(small(format!("Quick check · {q}")))
+            })
+            .child(small(format!("Full check · {}", t.project.check)))
+            .when(t.project.share_check_hints, |s| {
+                s.child(small(
+                    "The implementer can receive failure hints from this check.",
+                ))
+            });
+        for e in self.state.events.iter().rev().filter(|e| e.id == id) {
+            let (result, glyph, ink) = outcome(e);
+            log = log
+                .child(line())
+                .child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            row()
+                                .gap(px(7.))
+                                .child(icon(glyph, 15., ink))
+                                .child(bold(e.phase.label(), 14., INK))
+                                .child(label(result, 13., ink)),
+                        )
+                        .child(small(format!(
+                            "{}  ·  {}",
+                            local_time(e.at),
+                            duration(e.seconds)
+                        ))),
+                )
+                .child(hint(e.message.clone()));
+        }
+        body.child(log)
+    }
+}

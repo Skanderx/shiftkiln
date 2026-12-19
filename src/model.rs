@@ -64,18 +64,45 @@ impl Schedule {
         format!("{}–{}", self.start, self.end)
     }
 
-    // Evaluate wall time on the local clock. Searching real minutes also handles
-    // a missing hour in spring and two occurrences of an hour in autumn.
-    fn next_in(&self, instant: Zoned) -> Option<i64> {
+    fn open_test(&self) -> Option<impl Fn(&Zoned) -> bool> {
         let (a, b) = (minute(&self.start).ok()?, minute(&self.end).ok()?);
-        let open = |t: &Zoned| {
+        Some(move |t: &Zoned| {
             let m = i16::from(t.hour()) * 60 + i16::from(t.minute());
             if a < b {
                 (a..b).contains(&m)
             } else {
                 m >= a || m < b
             }
+        })
+    }
+
+    // The preview uses the same local-time predicate as dispatch. Sampling
+    // actual minutes keeps gaps and repeats on daylight-saving days honest.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn open_minutes(&self, instant: &Zoned) -> Vec<std::ops::Range<u16>> {
+        let Some(open) = self.open_test() else {
+            return Vec::new();
         };
+        let mut spans = Vec::new();
+        let mut start = None;
+        let base = instant.timestamp().as_second().div_euclid(60) * 60;
+        for i in 0..=1440_u16 {
+            let allowed = i < 1440
+                && Timestamp::from_second(base + i64::from(i) * 60)
+                    .is_ok_and(|t| open(&t.to_zoned(instant.time_zone().clone())));
+            if allowed {
+                start.get_or_insert(i);
+            } else if let Some(from) = start.take() {
+                spans.push(from..i);
+            }
+        }
+        spans
+    }
+
+    // Evaluate wall time on the local clock. Searching real minutes also handles
+    // a missing hour in spring and two occurrences of an hour in autumn.
+    fn next_in(&self, instant: Zoned) -> Option<i64> {
+        let open = self.open_test()?;
         if open(&instant) {
             return None;
         }

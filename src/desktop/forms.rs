@@ -1,0 +1,523 @@
+//! Forms keep the release action, recipient and cancellation in view.
+use super::*;
+use crate::Project;
+use gpui::{Div, Role};
+
+fn columns(width: f32, left: Div, right: Div) -> Div {
+    if width >= 820. {
+        row()
+            .items_start()
+            .gap(px(35.))
+            .child(left.flex_1())
+            .child(right.w(px((width * 0.38).min(375.))).flex_none())
+    } else {
+        col().gap(px(22.)).child(left).child(right)
+    }
+}
+
+fn section_title(number: &'static str, title: &'static str) -> Div {
+    row()
+        .gap(px(10.))
+        .child(eyebrow(number, RUST))
+        .child(section(title))
+}
+
+fn repo_summary(p: &Project) -> Div {
+    col()
+        .gap(px(4.))
+        .child(
+            row()
+                .gap(px(7.))
+                .child(icon(FOLDER, 16., TEAL))
+                .child(bold(p.name(), 15., INK).flex_1()),
+        )
+        .child(small(p.root.display().to_string()))
+        .when_some(p.quick.as_ref(), |s, q| {
+            s.child(small(format!("Quick check · {q}")))
+        })
+        .child(small(format!("Full check · {}", p.check)))
+        .when(p.share_check_hints, |s| {
+            s.child(label(
+                "The implementer can receive failure hints.",
+                13.,
+                AMBER,
+            ))
+        })
+}
+
+impl Panel {
+    pub(super) fn form_footer(&self, width: f32, cx: &Context<Self>) -> Div {
+        let title = match self.screen {
+            Screen::Add => "Add to queue",
+            Screen::Repository => "Connect repository",
+            _ => "Save settings",
+        };
+        let compact = width < 745.;
+        let changed = self.screen == Screen::Add && self.implementer != self.state.implementer;
+        let pad = if width < 530. {
+            14.
+        } else if width < 920. {
+            22.
+        } else {
+            32.
+        };
+        let mut content = col()
+            .w_full()
+            .max_w(px(if self.screen == Screen::Repository {
+                838.
+            } else {
+                1100.
+            }))
+            .gap(px(9.))
+            .px(px(pad))
+            .py(px(if compact { 10. } else { 14. }));
+        let cancel = button("back", "Cancel", Act::CancelForm, cx)
+            .px(px(9.))
+            .child("Cancel");
+        let buttons = row().gap(px(8.)).flex_none().child(cancel).child(
+            primary("save", title, Act::Save, cx)
+                .disabled(changed)
+                .aria_keyshortcuts("Meta+Enter")
+                .when(!compact, |s| s.child(label("⌘↩", 13., WHITE))),
+        );
+        if changed {
+            let provider = self.state.implementer.label();
+            let text = format!(
+                "This draft uses {}. The default changed to {provider}.",
+                self.implementer.label()
+            );
+            let adopt = format!("Use {provider} for this draft");
+            content = content.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(
+                        label(text.clone(), 14., AMBER)
+                            .id("recipient-change")
+                            .role(Role::Alert)
+                            .aria_label(text),
+                    )
+                    .child(
+                        button(
+                            "adopt-implementer",
+                            adopt.clone(),
+                            Act::Implementer(self.state.implementer),
+                            cx,
+                        )
+                        .bg(rgb(WHITE))
+                        .border_color(rgb(AMBER))
+                        .child(adopt),
+                    ),
+            );
+        }
+        if self.screen == Screen::Add {
+            let disclosure = match self.implementer {
+                Provider::Claude => {
+                    "Claude implements. Codex reviews. Task and project context may go to Anthropic and OpenAI."
+                }
+                Provider::Codex => {
+                    "Codex implements and reviews separately. Task and project context may go to OpenAI."
+                }
+            };
+            content = content.child(if compact {
+                col()
+                    .gap(px(7.))
+                    .child(small(disclosure))
+                    .child(row().justify_end().child(buttons))
+            } else {
+                row()
+                    .gap(px(18.))
+                    .justify_between()
+                    .child(col().flex_1().child(hint(disclosure)))
+                    .child(buttons)
+            });
+        } else {
+            content = content.child(row().justify_end().child(buttons));
+        }
+        col()
+            .flex_none()
+            .bg(rgb(if changed { WARM } else { WHITE }))
+            .items_center()
+            .child(line())
+            .child(content)
+    }
+
+    fn limit_field(&self, provider: Provider, cx: &Context<Self>) -> Div {
+        let (name, input) = if provider == Provider::Claude {
+            ("Claude (%)", &self.form.claude_limit)
+        } else {
+            ("Codex (%)", &self.form.codex_limit)
+        };
+        let limit = input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=100).contains(n));
+        let peak = self.state.quota(provider).usage.as_ref().and_then(|u| {
+            u.windows
+                .iter()
+                .filter(|m| m.resets_at.is_none_or(|t| t > now()))
+                .map(|m| m.used)
+                .max()
+        });
+        let body = col().flex_1().gap(px(6.)).child(field(name, input, cx));
+        match (limit, peak) {
+            (Some(limit), Some(used)) => {
+                let ink = if used >= limit { AMBER } else { TEAL };
+                let text = if used >= limit {
+                    format!("{used}% · limit hit")
+                } else {
+                    format!("{used}% peak")
+                };
+                body.child(
+                    row()
+                        .gap(px(6.))
+                        .child(print::cone(used, limit, ink))
+                        .child(label(text, 13., ink)),
+                )
+            }
+            (None, _) => body.child(label("Enter 1 to 100", 13., RED)),
+            _ => body,
+        }
+    }
+
+    pub(super) fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
+        let policy = "A provider waits when any window reaches its limit. Calls already running can go over. The worker checks again after reset.";
+        let left = col()
+            .gap(px(if width < 430. { 8. } else { 12. }))
+            .child(section_title("01", "Who implements new tasks?"))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(choice(
+                        "implement-claude",
+                        "Claude Code",
+                        self.implementer == Provider::Claude,
+                        Act::Implementer(Provider::Claude),
+                        cx,
+                    ))
+                    .child(choice(
+                        "implement-codex",
+                        "Codex",
+                        self.implementer == Provider::Codex,
+                        Act::Implementer(Provider::Codex),
+                        cx,
+                    )),
+            )
+            .child(hint(
+                "Codex reviews every change. Queued tasks keep their implementer.",
+            ))
+            .child(line())
+            .child(section_title("02", "Usage limits"))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(14.))
+                    .max_w(px(465.))
+                    .child(self.limit_field(Provider::Claude, cx))
+                    .child(self.limit_field(Provider::Codex, cx)),
+            )
+            .child(hint(policy));
+        let range = if self.custom {
+            format!(
+                "{}-{}",
+                self.form.start.read(cx).value().trim(),
+                self.form.end.read(cx).value().trim()
+            )
+            .parse::<Schedule>()
+            .ok()
+        } else {
+            None
+        };
+        let guidance = if self.custom {
+            "Use local 24-hour time. Overnight shifts are supported. Keep the app or worker running and your Mac awake."
+        } else {
+            "Keep the app or worker running and your Mac awake. Steps in progress can finish after hours."
+        };
+        let right = col()
+            .gap(px(12.))
+            .child(section_title("03", "Work hours"))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(choice(
+                        "always",
+                        "All hours",
+                        !self.custom,
+                        Act::Hours(false),
+                        cx,
+                    ))
+                    .child(choice(
+                        "hours",
+                        "Set hours",
+                        self.custom,
+                        Act::Hours(true),
+                        cx,
+                    )),
+            )
+            .when(self.custom, |s| {
+                s.child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .max_w(px(420.))
+                        .child(field("Start time", &self.form.start, cx))
+                        .child(field("End time", &self.form.end, cx)),
+                )
+            })
+            .child(if self.custom && range.is_none() {
+                label(
+                    "Use different start and end times, like 22:00 and 07:00.",
+                    14.,
+                    RED,
+                )
+            } else {
+                shift::preview(&self.hours, range.as_ref())
+            })
+            .child(hint(guidance));
+        let changed = self.settings_start != self.state.preferences() && self.error.is_none();
+        col()
+            .gap(px(if width < 430. { 14. } else { 22. }))
+            .child(heading("Settings"))
+            .when(changed, |s| {
+                let why = "Settings changed elsewhere. Saving keeps outside changes to fields you didn’t edit.";
+                let note = label(why, 14., AMBER)
+                    .id("changed-settings")
+                    .role(Role::Status)
+                    .aria_label(why);
+                let banner = row()
+                    .flex_wrap()
+                    .gap(px(9.))
+                    .p(px(12.))
+                    .bg(rgb(WARM))
+                    .rounded(px(7.))
+                    .child(note)
+                    .child(secondary("reload", "Reload settings", Act::ReloadSettings, cx));
+                s.child(banner)
+            })
+            .child(columns(width, left, right))
+            .child(line())
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(section("Repositories"))
+                    .child(
+                        secondary(
+                            "settings-repo",
+                            "Connect repository",
+                            Act::Go(Screen::Repository),
+                            cx,
+                        )
+                        .child(icon(ADD, 15., TEAL)),
+                    ),
+            )
+            .when(self.state.projects.is_empty(), |s| {
+                s.child(hint(
+                    "Connect a local Git project to queue your first task.",
+                ))
+            })
+            .children(self.state.projects.iter().map(repo_summary))
+    }
+
+    pub(super) fn connect(&self, width: f32, cx: &Context<Self>) -> Div {
+        let trust = "Checks run on your Mac with your permissions. They can execute code changed by the agent.";
+        let hints = "A failed check can share up to 1 KiB from SHIFTKILN_HINT_FILE with the implementer. Keep secrets out of this file.";
+        let warning = row()
+            .items_start()
+            .gap(px(10.))
+            .p(px(13.))
+            .rounded(px(8.))
+            .bg(rgb(WARM))
+            .child(icon(ALERT, 19., AMBER))
+            .child(
+                col()
+                    .flex_1()
+                    .gap(px(3.))
+                    .child(bold("Connect only projects you trust", 14., AMBER))
+                    .child(label(trust, 14., AMBER)),
+            );
+        let path = row()
+            .items_end()
+            .gap(px(9.))
+            .child(field("Repository folder", &self.form.path, cx))
+            .child(
+                secondary("browse", "Browse…", Act::Browse, cx)
+                    .min_h(px(42.))
+                    .when(width >= 500., |s| s.child(icon(FOLDER, 15., TEAL))),
+            );
+        let folder = col().gap(px(6.)).child(path).child(small(
+            "Choose a Git checkout with at least one commit. Tasks start from committed files.",
+        ));
+        let quick = col()
+            .gap(px(6.))
+            .child(field("Quick check (optional)", &self.form.quick, cx))
+            .child(small("The quick check runs first. Use one command per field or a script for several steps."));
+        let share = button(
+            "share-hints",
+            "Share failure hints with the implementer",
+            Act::ShareHints(!self.share_hints),
+            cx,
+        )
+        .selected(self.share_hints)
+        .aria_toggled(self.share_hints.into())
+        .border_color(rgb(FIELD))
+        .when(self.share_hints, |s| {
+            s.bg(rgb(TINT)).child(icon(CHECK, 15., TEAL))
+        })
+        .child(if self.share_hints {
+            "Failure hints on"
+        } else {
+            "Failure hints off"
+        });
+        col()
+            .gap(px(15.))
+            .child(heading("Connect repository"))
+            .child(warning)
+            .child(folder)
+            .child(field("Check command", &self.form.check, cx))
+            .child(quick)
+            .child(line())
+            .child(
+                row()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(share)
+                    .child(hint("Check logs stay local.")),
+            )
+            .when(self.share_hints, |s| s.child(label(hints, 14., AMBER)))
+    }
+
+    fn selected_repository(&self, cx: &Context<Self>) -> Div {
+        let project = self
+            .state
+            .projects
+            .iter()
+            .find(|p| Some(&p.root) == self.project.as_ref());
+        let name = project.map_or_else(|| "Choose a repository".to_owned(), Project::name);
+        let choices = self.state.projects.iter().enumerate().map(|(i, p)| {
+            let selected = Some(&p.root) == self.project.as_ref();
+            button(
+                ("select", i),
+                format!("Select {}", p.root.display()),
+                Act::Project(i),
+                cx,
+            )
+            .selected(selected)
+            .aria_toggled(selected.into())
+            .w_full()
+            .justify_start()
+            .when(selected, |s| s.bg(rgb(TINT)))
+            .child(
+                col()
+                    .flex_1()
+                    .gap(px(3.))
+                    .child(bold(p.name(), 14., INK))
+                    .child(small(p.root.display().to_string())),
+            )
+            .when(selected, |s| s.child(icon(CHECK, 16., TEAL)))
+        });
+        let multiple = self.state.projects.len() > 1;
+        let ambiguous = self
+            .state
+            .projects
+            .iter()
+            .filter(|p| p.name() == name)
+            .count()
+            > 1;
+        let path = project
+            .map(|p| p.root.display().to_string())
+            .unwrap_or_default();
+        col()
+            .gap(px(8.))
+            .child(
+                button(
+                    "repositories",
+                    format!("Repository {name}. {path}. Show repository details"),
+                    Act::Repositories,
+                    cx,
+                )
+                .w_full()
+                .gap(px(7.))
+                .justify_start()
+                .px(px(8.))
+                .selected(self.repositories)
+                .aria_expanded(self.repositories)
+                .border_color(rgb(FIELD))
+                .child(icon(FOLDER, 17., TEAL))
+                .child(bold(name, 15., INK).truncate().flex_1())
+                .child(
+                    small(if self.repositories {
+                        "Close"
+                    } else if multiple {
+                        "Change"
+                    } else {
+                        "Details"
+                    })
+                    .flex_none(),
+                )
+                .child(icon(if self.repositories { UP } else { DOWN }, 14., TEAL)),
+            )
+            .when(self.repositories && multiple, |s| s.children(choices))
+            .when(self.repositories && !multiple, |s| {
+                s.when_some(project, |s, p| s.child(repo_summary(p)))
+            })
+            .when(ambiguous && !self.repositories, |s| s.child(small(path)))
+    }
+
+    pub(super) fn add(&self, width: f32, cx: &Context<Self>) -> Div {
+        let fields = col()
+            .gap(px(15.))
+            .child(field("Task title", &self.form.title, cx))
+            .child(area("Task context (optional)", &self.form.instructions, cx))
+            .child(area(
+                "Acceptance criteria (optional)",
+                &self.form.acceptance,
+                cx,
+            ));
+        let repository = self.selected_repository(cx);
+        let value = self.form.after.read(cx).value();
+        let title = if self.dependency || value.trim().is_empty() {
+            "Build on an earlier task".to_string()
+        } else {
+            format!("Build on #{}", value.trim().trim_start_matches('#'))
+        };
+        let after = col().gap(px(7.)).when(!self.state.tasks.is_empty(), |s| {
+            s.child(
+                button("dependency", title.clone(), Act::Dependency, cx)
+                    .w_full()
+                    .justify_start()
+                    .gap(px(7.))
+                    .px(px(6.))
+                    .aria_expanded(self.dependency)
+                    .child(icon(BRANCH, 16., TEAL))
+                    .child(bold(title, 14., TEAL).flex_1().truncate())
+                    .child(icon(if self.dependency { UP } else { DOWN }, 14., TEAL)),
+            )
+            .when(self.dependency, |s| {
+                s.child(field("Task number (optional)", &self.form.after, cx))
+                    .child(small("Start from its approved commit in this repository."))
+            })
+        });
+        let mut content = col().gap(px(19.)).child(heading("New task"));
+        if width >= 820. {
+            let aside = col()
+                .gap(px(10.))
+                .child(bold("Repository", 14., INK))
+                .child(repository)
+                .when(!self.state.tasks.is_empty(), |s| {
+                    s.child(line()).child(after)
+                });
+            content = content.child(columns(width, fields, aside));
+        } else {
+            content = content.child(repository).child(fields).child(after);
+        }
+        content
+    }
+}

@@ -1,7 +1,11 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
 mod controls;
+mod forms;
+mod ledger;
 mod panels;
+mod print;
+mod shift;
 
 use crate::{
     Mode, Preferences, Provider, Schedule, State, Status, Store, Submission, Worker, local_time,
@@ -17,6 +21,7 @@ use gpui_base::{
     Root,
     input::{self, InputAccessibility, InputState, TextareaState},
 };
+use panels::{duration, grouped};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -31,7 +36,17 @@ use std::{
 actions!(
     shiftkiln,
     [
-        Close, Quit, Hide, NewTask, Settings, Submit, Back, Refresh, Queue, Activity
+        Close,
+        Quit,
+        Hide,
+        NewTask,
+        Settings,
+        Submit,
+        Back,
+        Refresh,
+        Queue,
+        Activity,
+        TogglePause
     ]
 );
 
@@ -48,6 +63,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("cmd-1", Queue, None),
         KeyBinding::new("cmd-2", Activity, None),
+        KeyBinding::new("cmd-shift-p", TogglePause, None),
     ]);
 }
 
@@ -77,6 +93,7 @@ pub fn menus(cx: &mut App) {
             MenuItem::action("Task Queue", Queue),
             MenuItem::action("Activity", Activity),
             MenuItem::action("Check Usage", Refresh),
+            MenuItem::action("Pause or Resume", TogglePause),
         ]),
     ]);
 }
@@ -84,8 +101,9 @@ pub fn menus(cx: &mut App) {
 pub fn mount(store: Store, live: bool, window: &mut Window, cx: &mut App) -> Entity<Root> {
     let panel = cx.new(|cx| Panel::new(store, live, window, cx));
     let weak = panel.downgrade();
-    window.on_window_should_close(cx, move |_, cx| {
-        weak.update(cx, |p, cx| p.close(cx)).unwrap_or(true)
+    window.on_window_should_close(cx, move |w, cx| {
+        weak.update(cx, |p, cx| p.request_close(w, cx))
+            .unwrap_or(true)
     });
     cx.new(|cx| Root::new(panel, window, cx))
 }
@@ -108,6 +126,7 @@ enum Filter {
 #[derive(Clone, Copy)]
 enum Act {
     Go(Screen),
+    Inspect(u64, usize),
     SetPaused(bool),
     RetryUsage(Provider),
     Implementer(Provider),
@@ -128,6 +147,14 @@ enum Act {
     Start,
     More,
     Home,
+    Usage(Provider),
+    Repositories,
+    Dependency,
+    ReloadSettings,
+    CancelForm,
+    Close,
+    Discard,
+    Stay,
 }
 
 struct Form {
@@ -138,13 +165,36 @@ struct Form {
     instructions: Entity<TextareaState>,
     acceptance: Entity<TextareaState>,
     after: Entity<InputState>,
-    retry: Entity<InputState>,
+    retry: Entity<TextareaState>,
     start: Entity<InputState>,
     end: Entity<InputState>,
     codex_limit: Entity<InputState>,
     claude_limit: Entity<InputState>,
 }
 impl Form {
+    fn focused(&self, w: &Window, cx: &App) -> Option<FocusHandle> {
+        use gpui::Focusable;
+        [
+            &self.title,
+            &self.after,
+            &self.check,
+            &self.quick,
+            &self.path,
+            &self.start,
+            &self.end,
+            &self.codex_limit,
+            &self.claude_limit,
+        ]
+        .into_iter()
+        .map(|f| f.focus_handle(cx))
+        .chain(
+            [&self.instructions, &self.acceptance, &self.retry]
+                .into_iter()
+                .map(|f| f.focus_handle(cx)),
+        )
+        .find(|h| h.is_focused(w))
+    }
+
     fn new(w: &mut Window, cx: &mut Context<Panel>) -> Self {
         let mut text = |name: &'static str, hint: &'static str, rows| {
             cx.new(|cx| {
@@ -159,6 +209,11 @@ impl Form {
             "Acceptance criteria",
             "How will you know the change works?",
             2,
+        );
+        let retry = text(
+            "Your answer or retry note",
+            "Add context for both agents",
+            3,
         );
         let mut single = |name: &'static str, hint: &'static str| {
             cx.new(|cx| {
@@ -176,7 +231,7 @@ impl Form {
             after: single("Build on task", "Task number"),
             instructions,
             acceptance,
-            retry: single("Retry note", "Add context for the implementer and reviewer"),
+            retry,
             start: single("Start time", "22:00"),
             end: single("End time", "07:00"),
             codex_limit: single("Codex usage limit (%)", "85"),
@@ -190,12 +245,32 @@ enum Measurement {
     Failed(String),
 }
 
+// These entries live only in this window. A subordinate page must not
+// change the scroll position or pagination of the list that opened it.
+struct Location {
+    screen: Screen,
+    scroll: ScrollHandle,
+    focus: Option<FocusHandle>,
+}
+
 struct Panel {
     store: Store,
     state: State,
     online: bool,
     screen: Screen,
     filter: Filter,
+    history: Vec<Location>,
+    pending: Option<Act>,
+    return_focus: Option<FocusHandle>,
+    keep_focus: FocusHandle,
+    list_focus: Vec<FocusHandle>,
+    left_scroll: ScrollHandle,
+    reveal: Option<gpui::ScrollAnchor>,
+    selected_row: Option<usize>,
+    usage: Option<Provider>,
+    repositories: bool,
+    dependency: bool,
+    parent_focus: FocusHandle,
     project: Option<PathBuf>,
     focus: FocusHandle,
     form: Form,
@@ -214,6 +289,8 @@ struct Panel {
     closing: bool,
     live: bool,
     stamp: Option<SystemTime>,
+    displayed_minute: i64,
+    hours: shift::Hours,
 }
 
 impl Drop for Panel {
@@ -232,6 +309,18 @@ impl Panel {
             online: false,
             screen: Screen::Queue,
             filter: Filter::Current,
+            history: Vec::new(),
+            pending: None,
+            return_focus: None,
+            keep_focus: cx.focus_handle(),
+            list_focus: Vec::new(),
+            left_scroll: ScrollHandle::new(),
+            reveal: None,
+            selected_row: None,
+            usage: None,
+            repositories: false,
+            dependency: false,
+            parent_focus: cx.focus_handle(),
             project: None,
             focus,
             form: Form::new(w, cx),
@@ -250,7 +339,29 @@ impl Panel {
             closing: false,
             live,
             stamp: None,
+            displayed_minute: now().div_euclid(60),
+            hours: Default::default(),
         };
+        // The hours preview and retry label depend on the current edit.
+        for field in [
+            &app.form.start,
+            &app.form.end,
+            &app.form.claude_limit,
+            &app.form.codex_limit,
+        ] {
+            cx.subscribe(field, |_, _, event: &input::InputEvent, cx| {
+                if matches!(event, input::InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&app.form.retry, |_, _, event: &input::InputEvent, cx| {
+            if matches!(event, input::InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         app.read();
         if live {
             app.start();
@@ -332,8 +443,77 @@ impl Panel {
         if changed {
             self.read()
         }
-        if changed || self.state.active.is_some() || now() % 60 == 0 {
+        let minute = now().div_euclid(60);
+        if changed || self.state.active.is_some() || minute != self.displayed_minute {
+            self.displayed_minute = minute;
             cx.notify()
+        }
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        let value = |f: &Entity<InputState>| f.read(cx).value();
+        match self.screen {
+            Screen::Add => {
+                !value(&self.form.title).is_empty()
+                    || !value(&self.form.after).is_empty()
+                    || !self.form.instructions.read(cx).value().is_empty()
+                    || !self.form.acceptance.read(cx).value().is_empty()
+            }
+            Screen::Settings => {
+                let old = &self.settings_start;
+                old.implementer != self.implementer
+                    || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
+                    || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
+                    || old.schedule.is_some() != self.custom
+                    || old.schedule.as_ref().is_some_and(|s| {
+                        value(&self.form.start).as_str() != s.start
+                            || value(&self.form.end).as_str() != s.end
+                    })
+            }
+            Screen::Repository => {
+                self.share_hints
+                    || [&self.form.path, &self.form.check, &self.form.quick]
+                        .iter()
+                        .any(|f| !value(f).is_empty())
+            }
+            Screen::Detail(_) => !self.form.retry.read(cx).value().is_empty(),
+            _ => false,
+        }
+    }
+
+    fn ask_discard(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) {
+        self.pending = Some(cmd);
+        // An input or a list row has a persistent handle. A navigation
+        // button is rebuilt after the guard, so it cannot own restored focus.
+        self.return_focus = self.form.focused(w, cx);
+        w.focus(&self.keep_focus, cx);
+        cx.notify();
+    }
+
+    fn request_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing || self.pending.is_some() {
+            return false;
+        }
+        if self.dirty(cx) {
+            self.ask_discard(Act::Close, w, cx);
+            return false;
+        }
+        self.close(cx)
+    }
+
+    fn origin(&self) -> Screen {
+        self.history.first().map_or(self.screen, |h| h.screen)
+    }
+
+    fn pop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.history.pop() {
+            self.enter(previous.screen, w, cx);
+            self.scroll = previous.scroll;
+            if let Some(focus) = previous.focus {
+                w.focus(&focus, cx);
+            }
+        } else if self.screen != Screen::Queue {
+            self.go(Screen::Queue, w, cx);
         }
     }
 
@@ -343,26 +523,60 @@ impl Panel {
         } else {
             screen
         };
+        if self.screen == screen {
+            return;
+        }
+        if screen == Screen::Settings && self.history.last().is_some_and(|h| h.screen == screen) {
+            // The toolbar and Cancel should both return to the repository
+            // section that opened the form, without stacking Settings twice.
+            self.pop(w, cx);
+            return;
+        }
+        if matches!(screen, Screen::Queue | Screen::Activity) {
+            self.history.clear();
+            self.per_page = 30;
+        } else if matches!(
+            self.screen,
+            Screen::Queue | Screen::Activity | Screen::Detail(_) | Screen::Settings
+        ) {
+            if matches!(self.screen, Screen::Queue | Screen::Activity) {
+                self.left_scroll = ScrollHandle::new();
+            }
+            self.history.push(Location {
+                screen: self.screen,
+                scroll: self.scroll.clone(),
+                focus: self
+                    .list_focus
+                    .iter()
+                    .chain([&self.parent_focus])
+                    .find(|h| h.is_focused(w))
+                    .cloned(),
+            });
+        }
+        self.enter(screen, w, cx);
+    }
+
+    fn enter(&mut self, screen: Screen, w: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         self.notice = None;
         self.confirming = None;
-        if self.screen != screen {
-            if screen == Screen::Add {
-                self.implementer = self.state.implementer;
-            }
-            if self.screen == Screen::Add {
-                self.clear_task_form(w, cx);
-            }
-            if self.screen == Screen::Repository {
-                self.share_hints = false;
-                for f in [&self.form.path, &self.form.check, &self.form.quick] {
-                    f.update(cx, |s, cx| s.set_value("", w, cx));
-                }
+        if self.screen == Screen::Add {
+            self.clear_task_form(w, cx);
+        }
+        if self.screen == Screen::Repository {
+            self.share_hints = false;
+            for f in [&self.form.path, &self.form.check, &self.form.quick] {
+                f.update(cx, |s, cx| s.set_value("", w, cx));
             }
         }
         self.screen = screen;
-        self.per_page = 30;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        if matches!(screen, Screen::Queue | Screen::Activity) {
+            self.selected_row = None;
+            self.reveal = None;
+        }
+        self.repositories = false;
+        self.dependency = false;
+        self.scroll = ScrollHandle::new();
         w.focus(&self.focus, cx);
         let mut set =
             |f: &Entity<InputState>, value: String| f.update(cx, |s, cx| s.set_value(value, w, cx));
@@ -382,13 +596,14 @@ impl Panel {
             }
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
             Screen::Add => {
+                self.implementer = self.state.implementer;
                 if self.project.is_none() {
                     self.project = self.state.projects.first().map(|p| p.root.clone());
                 }
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
             Screen::Detail(id) => {
-                set(&self.form.retry, String::new());
+                self.form.retry.update(cx, |s, cx| s.set_value("", w, cx));
                 if self.state.task(id).is_ok_and(|t| t.blocker.is_some()) {
                     self.form.retry.update(cx, |s, cx| s.focus(w, cx));
                 }
@@ -452,13 +667,18 @@ impl Panel {
         let value = |f: &Entity<InputState>| f.read(cx).value().trim().to_string();
         match self.screen {
             Screen::Settings => {
-                let percent = |field| {
+                let percent = |field, name: &str| {
                     value(field)
                         .parse::<u8>()
-                        .context("Use a whole percentage from 1 to 100.")
+                        .ok()
+                        .filter(|v| (1..=100).contains(v))
+                        .with_context(|| format!("Enter a whole number from 1 to 100 for {name}."))
                 };
                 let times = if self.custom {
-                    Some(format!("{}-{}", value(&self.form.start), value(&self.form.end)).parse()?)
+                    let daily = format!("{}-{}", value(&self.form.start), value(&self.form.end));
+                    Some(daily.parse().map_err(|_|anyhow::anyhow!(
+                        "Use different start and end times in 24-hour format, or choose All hours."
+                    ))?)
                 } else {
                     None
                 };
@@ -466,17 +686,21 @@ impl Panel {
                     &self.settings_start,
                     Preferences {
                         implementer: self.implementer,
-                        codex_limit: percent(&self.form.codex_limit)?,
-                        claude_limit: percent(&self.form.claude_limit)?,
+                        codex_limit: percent(&self.form.codex_limit, "Codex")?,
+                        claude_limit: percent(&self.form.claude_limit, "Claude")?,
                         schedule: times,
                     },
                 )?;
-                self.go(Screen::Queue, w, cx);
+                self.pop(w, cx);
                 self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
                 ensure!(!path.is_empty(), "Choose a local Git repository.");
+                ensure!(
+                    !value(&self.form.check).is_empty(),
+                    "Enter the command that checks this repository."
+                );
                 let quick = value(&self.form.quick);
                 let project = self.store.register_with_hints(
                     Path::new(&path),
@@ -495,6 +719,10 @@ impl Panel {
             }
             Screen::Add => {
                 let title = value(&self.form.title);
+                ensure!(
+                    !title.is_empty(),
+                    "Enter a task title before adding it to the queue."
+                );
                 let prompt = self.form.instructions.read(cx).value().to_string();
                 let parent = value(&self.form.after);
                 let after = if parent.is_empty() {
@@ -540,6 +768,42 @@ impl Panel {
     }
 
     fn act(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let cmd = if let Some(target) = self.pending {
+            match cmd {
+                Act::Stay | Act::Home => {
+                    self.pending = None;
+                    let handle = self
+                        .return_focus
+                        .take()
+                        .unwrap_or_else(|| self.focus.clone());
+                    w.focus(&handle, cx);
+                    cx.notify();
+                    return;
+                }
+                Act::Discard => {
+                    self.pending = None;
+                    self.return_focus = None;
+                    target
+                }
+                _ => return,
+            }
+        } else {
+            let leaves = match cmd {
+                Act::Home => self.confirming.is_none() && !self.repositories && !self.dependency,
+                Act::Go(target) => target != self.screen,
+                Act::Inspect(id, _) => self.screen != Screen::Detail(id),
+                Act::Pick(_) | Act::CancelForm | Act::ReloadSettings | Act::Close => true,
+                _ => false,
+            };
+            if leaves && self.dirty(cx) {
+                self.ask_discard(cmd, w, cx);
+                return;
+            }
+            cmd
+        };
         self.error = None;
         self.notice = None;
         if let Err(e) = self.handle(cmd, w, cx) {
@@ -592,16 +856,61 @@ impl Panel {
     }
 
     fn handle(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        if self.closing {
-            return Ok(());
-        }
         match cmd {
             Act::Go(screen) => self.go(screen, w, cx),
-            Act::Home => {
-                if self.confirming.is_some() {
-                    self.confirming = None
-                } else {
-                    self.go(Screen::Queue, w, cx)
+            Act::ReloadSettings => {
+                self.read();
+                if self.error.is_none() {
+                    self.enter(Screen::Settings, w, cx);
+                }
+            }
+            Act::Inspect(id, index) => {
+                let screen = Screen::Detail(id);
+                let opening = !matches!(self.screen, Screen::Detail(_));
+                let scrolled = self.scroll.offset().y < px(0.);
+                self.selected_row = Some(index);
+                if opening {
+                    self.go(screen, w, cx);
+                    if scrolled || index > 3 {
+                        // The wide list has taller rows than the original one.
+                        // Let GPUI resolve the position after it has laid out.
+                        self.reveal =
+                            Some(gpui::ScrollAnchor::for_handle(self.left_scroll.clone()));
+                    }
+                } else if self.screen != screen {
+                    // Selecting a sibling in the list is a new inspection.
+                    // Only following a prerequisite pushes a detail page.
+                    self.history.truncate(1);
+                    self.enter(screen, w, cx);
+                }
+                if let Some(root) = self.history.first_mut() {
+                    root.focus = self.list_focus.get(index).cloned();
+                }
+            }
+            Act::Home if self.confirming.is_some() => {
+                self.confirming = None;
+                w.focus(&self.focus, cx);
+            }
+            Act::Home if self.repositories => self.repositories = false,
+            Act::Home if self.dependency => {
+                self.dependency = false;
+                self.form.title.update(cx, |s, cx| s.focus(w, cx));
+            }
+            Act::Home if self.screen == Screen::Queue && self.usage.is_some() => self.usage = None,
+            Act::Home | Act::CancelForm => self.pop(w, cx),
+            Act::Usage(provider) => {
+                self.usage = (self.usage != Some(provider)).then_some(provider);
+            }
+            Act::Repositories => self.repositories = !self.repositories,
+            Act::Dependency => {
+                self.dependency = !self.dependency;
+                if self.dependency {
+                    self.form.after.update(cx, |s, cx| s.focus(w, cx));
+                }
+            }
+            Act::Close => {
+                if self.close(cx) {
+                    w.remove_window();
                 }
             }
             Act::SetPaused(paused) => {
@@ -631,6 +940,12 @@ impl Panel {
                     self.refresh(Provider::Claude, cx);
                 }
             }
+            Act::Save
+                if self.screen == Screen::Add && self.implementer != self.state.implementer =>
+            {
+                // The visible confirmation is also mandatory for Command-Return.
+                // A change between this check and submission is caught by Store.
+            }
             Act::Save => {
                 if let Screen::Detail(id) = self.screen
                     && self.confirming.is_none()
@@ -656,22 +971,30 @@ impl Panel {
                             && self.form.instructions.read(cx).value().is_empty()
                             && self.form.acceptance.read(cx).value().is_empty()
                             && self.form.after.read(cx).value().is_empty(),
-                        "To switch repositories, cancel this draft first or clear its fields."
+                        "Clear the draft or cancel it before switching repositories."
                     );
                 }
                 self.project = Some(selected.clone());
-                if self.screen != Screen::Add {
-                    self.go(Screen::Add, w, cx)
-                }
+                self.repositories = false;
+                self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
             Act::Hours(custom) => self.custom = custom,
             Act::ShareHints(value) => self.share_hints = value,
             Act::Pick(filter) => {
+                if self.screen != Screen::Queue {
+                    self.go(Screen::Queue, w, cx);
+                }
                 self.filter = filter;
                 self.per_page = 30;
             }
-            Act::Cancel(id) => self.confirming = Some(id),
-            Act::Keep => self.confirming = None,
+            Act::Cancel(id) => {
+                self.confirming = Some(id);
+                w.focus(&self.keep_focus, cx);
+            }
+            Act::Keep => {
+                self.confirming = None;
+                w.focus(&self.focus, cx);
+            }
             Act::Confirm(id) if self.confirming == Some(id) => {
                 self.store.cancel(id)?;
                 self.go(Screen::Queue, w, cx);
