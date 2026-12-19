@@ -531,7 +531,11 @@ fn main() -> Result<()> {
     ui.key("cmd-shift-p")?;
     ensure!(store.read()?.paused, "Keyboard pause failed");
     ui.click("question")?;
-    ui.require("retry")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Retry without answer"),
+        "Empty answer implies a reply"
+    );
+    ui.absent("check-edits")?;
     ui.insert("Show recent searches first.")?;
     ui.key("enter")?;
     ui.insert("Keep a clear button beside each one.")?;
@@ -558,10 +562,29 @@ fn main() -> Result<()> {
     ui.click("held")?;
     ui.shot("held")?;
     ui.click(("task", 4_u64))?;
+    ui.key("escape")?;
+    ui.require(("task", 4_u64))?;
+    ui.click(("task", 4_u64))?;
     ui.shot("detail")?;
     for k in ["h", "o", "m", "e"] {
         ui.key(k)?;
     }
+    ui.click("cancel")?;
+    ui.require("keep")?;
+    ui.absent("retry")?;
+    ui.key("escape")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Send and restart")
+            && store.read()?.task(4)?.needs_input(),
+        "Aborting cancellation lost the reply or changed the hold"
+    );
+    ui.click("cancel")?;
+    ui.click("keep")?;
+    ui.absent("confirm")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Send and restart"),
+        "Keep task lost the draft answer"
+    );
     ui.click("retry")?;
     ensure!(
         store.read()?.task(4)?.status == shiftkiln::Status::Queued
@@ -958,6 +981,24 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     render(&sample, Mode::Blocked, "missing-reset")?.require("remeasure")?;
     sample["tasks"] = json!([fixture["tasks"][3]]);
     render(&sample, Mode::Attention, "needs-input")?.require("question")?;
+    sample["tasks"][0]["blocker"] =
+        json!({"provider":"claude","reason":"QUESTION: Which view should appear first?"});
+    fs::write(
+        store.home().join("queue.json"),
+        serde_json::to_vec(&sample)?,
+    )?;
+    let mut question = Screen::new(store, 1072., 736., out)?;
+    question.click("question")?;
+    question.click("retry")?;
+    let queued = store.read()?;
+    let unanswered = queued.task(4)?;
+    ensure!(
+        unanswered.status == shiftkiln::Status::Queued
+            && unanswered.phase == shiftkiln::Phase::Implement
+            && unanswered.guidance.is_empty()
+            && unanswered.previous_question.is_none(),
+        "Retry without an answer sent guidance"
+    );
     sample["tasks"][0]["blocker"] = serde_json::Value::Null;
     sample["tasks"][0]["phase"] = "check".into();
     sample["tasks"][0]["base"] = "deadbeef".into();
@@ -976,6 +1017,101 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     held.require("retry")?;
     held.require("files")?;
     held.require("copy")?;
+    ensure!(
+        held.require("retry")?.label() == Some("Retry full check"),
+        "Wrong failed check recovery"
+    );
+    held.absent("check-edits")?;
+    for width in [320., 396.] {
+        let mut narrow = Screen::new(store, width, 454., out)?;
+        narrow.click("attention")?;
+        narrow.shot(&format!("check-recovery-{width}"))?;
+        ensure!(
+            narrow.require("retry")?.bounds().bottom() <= px(454.),
+            "Check retry clipped at {width}"
+        );
+    }
+    held.click("retry")?;
+    let queued = store.read()?;
+    let task = queued.task(4)?;
+    ensure!(
+        task.status == shiftkiln::Status::Queued
+            && task.phase == shiftkiln::Phase::Check
+            && task.base == "deadbeef"
+            && !task.local_failure.is_empty(),
+        "Retry lost the failed check or its output"
+    );
+
+    sample["tasks"][0]["phase"] = "implement".into();
+    sample["tasks"][0]["blocker"] =
+        json!({"provider":"claude","reason":"TECHNICAL: Cannot run tests.\nShould I skip checks?"});
+    let mut technical = render(&sample, Mode::Attention, "technical-held")?;
+    technical.absent("question")?;
+    technical.click("attention")?;
+    technical.absent("check-edits")?;
+    technical.click("retry-note")?;
+    technical.insert("Use the project tools.")?;
+    ensure!(
+        technical.require("retry")?.label() == Some("Restart with note"),
+        "Technical note must restart implementation"
+    );
+
+    let task = &mut sample["tasks"][0];
+    task["blocker"] = serde_json::Value::Null;
+    task["revised"] = true.into();
+    task["feedback"] = "Keep the empty collection.".into();
+    task["note"] = "Revision limit reached. Keep the empty collection.".into();
+    sample["events"] = json!([{"id":4,"at":now(),"phase":"check","seconds":2,
+        "outcome":"revision_limit","message":"Revision limit reached. Keep the empty collection."}]);
+    let mut limit = render(&sample, Mode::Attention, "revision-held")?;
+    limit.click("attention")?;
+    limit.shot("revision-recovery")?;
+    limit.absent("check-edits")?;
+    ensure!(
+        limit.require("retry")?.label() == Some("Retry implementation"),
+        "Revision retry mislabels its next step"
+    );
+    limit.click("retry")?;
+    let queued = store.read()?;
+    let task = queued.task(4)?;
+    ensure!(
+        task.status == shiftkiln::Status::Queued
+            && task.phase == shiftkiln::Phase::Implement
+            && task.feedback == "Keep the empty collection."
+            && task.guidance.is_empty(),
+        "Blank revision retry lost findings"
+    );
+
+    // The prompt counts characters, not bytes. Keep the full stored review.
+    for length in [2400, 2401] {
+        let feedback: String = "é x ".chars().cycle().take(length).collect();
+        sample["tasks"][0]["feedback"] = feedback.clone().into();
+        sample["tasks"][0]["note"] = format!("Revision limit reached. {feedback}").into();
+        sample["events"][0]["phase"] = "review".into();
+        sample["events"][0]["message"] = sample["tasks"][0]["note"].clone();
+        fs::write(
+            store.home().join("queue.json"),
+            serde_json::to_vec(&sample)?,
+        )?;
+        let mut review = Screen::new(store, 1072., 736., out)?;
+        review.click("attention")?;
+        for note_open in [false, true] {
+            if note_open {
+                review.click("retry-note")?;
+            }
+            let guidance = review.require("revision-guidance")?;
+            ensure!(
+                guidance.label().is_some_and(|text| !text.is_empty()
+                    && text.contains("only the first 2,400 characters") == (length > 2400)),
+                "Incorrect retry scope at {length} characters"
+            );
+        }
+        review.click("retry")?;
+        ensure!(
+            store.read()?.task(4)?.feedback == feedback,
+            "Retry truncated the stored review"
+        );
+    }
     sample["tasks"] = json!([]);
     sample["events"] = json!([]);
     render(&sample, Mode::Idle, "idle")?;
