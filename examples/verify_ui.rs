@@ -212,10 +212,15 @@ fn main() -> Result<()> {
         store.read()?.tasks.len() == 5,
         "Cancelled draft leaked into a new task"
     );
-    for k in ["t", "e", "s", "t", "cmd-enter"] {
+    for k in ["t", "e", "s", "t", "tab", "p", "a", "s", "s", "cmd-enter"] {
         ui.key(k)?;
     }
     ensure!(store.read()?.tasks.len() == 6, "Keyboard submission failed");
+    let saved = store.read()?;
+    ensure!(
+        saved.task(6)?.title == "test" && saved.task(6)?.prompt == "pass",
+        "Tab should focus the instruction field"
+    );
     ui.click(("task", 1_u64))?;
     ui.click("cancel")?;
     ui.click("keep")?;
@@ -226,6 +231,15 @@ fn main() -> Result<()> {
     small.shot("compact")?;
     small.click("settings")?;
     small.shot("compact-settings")?;
+    let mut limited = serde_json::to_value(store.read()?)?;
+    limited["paused"] = false.into();
+    limited["tasks"][1]["phase"] = "review".into();
+    limited["usage"]["windows"][0]["used"] = 86.into();
+    fs::write(&state, serde_json::to_vec(&limited)?)?;
+    let mut waiting = Screen::new(&store, 1072., 736., &out)?;
+    waiting.shot("limited")?;
+    waiting.click("pause")?;
+    ensure!(store.read()?.paused, "Cannot pause a waiting queue");
     println!("Native task controls verified");
     Ok(())
 }

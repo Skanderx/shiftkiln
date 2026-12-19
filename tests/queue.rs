@@ -643,6 +643,11 @@ fn manual_pause_and_daily_hours_both_outlive_a_quota_reset() {
     let before_reset = policy.overview(true, local(3));
     assert_eq!(before_reset.mode, Mode::Limited);
     assert_eq!(before_reset.next_at, Some(after));
+    assert!(before_reset.reason.contains("5h at 85%"));
+    assert!(before_reset.reason.contains("7d at 92%"));
+    let partial = policy.overview(true, local(6));
+    assert!(!partial.reason.contains("5h"));
+    assert!(partial.reason.contains("7d at 92%"));
     let waiting = policy.overview(true, local(8));
     assert_eq!(waiting.mode, Mode::Scheduled);
     assert_eq!(waiting.next_at, Some(after));
@@ -663,4 +668,24 @@ fn manual_pause_and_daily_hours_both_outlive_a_quota_reset() {
     f.set("used", "10");
     f.ok(&["resume"]);
     assert_eq!(f.once()["task"]["status"], "done");
+}
+
+#[test]
+fn observing_an_existing_queue_needs_no_write_access_or_active_worker() {
+    let f = Fixture::new();
+    let lock = f.home.join("worker.lock");
+    f.ok(&["add", "fixture task"]);
+    let before = fs::read(f.home.join("queue.json")).unwrap();
+    assert_eq!(f.ok(&["status"])["worker"]["worker_online"], false);
+    assert!(!lock.exists(), "Observation created a worker lock");
+    fs::write(&lock, "").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+    let observer = fs::File::open(&lock).unwrap();
+    observer.try_lock_shared().unwrap();
+    assert_eq!(f.ok(&["status"])["worker"]["worker_online"], false);
+    assert_eq!(f.ok(&["list"])[0]["status"], "queued");
+    assert_eq!(f.ok(&["show", "1"])["task"]["title"], "fixture task");
+    drop(observer);
+    assert_eq!(before, fs::read(f.home.join("queue.json")).unwrap());
+    assert_eq!(f.calls(), "");
 }

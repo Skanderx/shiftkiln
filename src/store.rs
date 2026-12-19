@@ -36,12 +36,15 @@ impl Store {
             !home.as_os_str().is_empty(),
             "Use a dedicated directory for Shiftkiln"
         );
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&home)?;
+        if !home.try_exists()? {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&home)?;
+        }
         let home = home.canonicalize()?;
         let meta = home.metadata()?;
+        ensure!(meta.is_dir(), "Shiftkiln needs a directory for queue data");
         ensure!(
             meta.permissions().mode() & 0o022 == 0,
             "Choose a private Shiftkiln directory that others cannot write to"
@@ -75,8 +78,23 @@ impl Store {
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
     }
+    /// Inspection must work for callers with read-only access to the queue.
+    /// Shared probes don't make other observers look like an active worker.
     pub fn online(&self) -> Result<bool> {
-        Ok(self.lease()?.is_none())
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.home.join("worker.lock"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
     }
     pub fn read(&self) -> Result<State> {
         let path = self.home.join("queue.json");

@@ -2,7 +2,7 @@
 
 Use the installed `shiftkiln` executable. It reads and writes the same queue as the desktop app. There is no daemon, port, MCP setup or agent session needed to submit or inspect a task.
 
-The owner registers each trusted repository and its checks, chooses limits and starts the worker. An agent that only needs to plan work should use `status`, `list`, `show` and `add`. A simple allowlist in the calling tool can enforce this. A full shell under the same user account has the user's permissions.
+The owner registers each trusted repository and its checks, chooses limits and starts the worker. An agent that only needs to plan work should use `status`, `list`, `show` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
 
 ## Submit once
 

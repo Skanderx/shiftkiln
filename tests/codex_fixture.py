@@ -58,7 +58,7 @@ assert "--ephemeral" in sys.argv and "--json" in sys.argv
 assert "--dangerously-bypass-approvals-and-sandbox" not in sys.argv
 role = sys.argv[sys.argv.index("--sandbox")+1]
 prompt = sys.stdin.read()
-assert "fixture task" in prompt
+assert prompt.count("fixture task") == 1
 assert "private-check-marker" not in prompt
 send({"type":"thread.started","thread_id":"local"})
 send({"type":"turn.started"})

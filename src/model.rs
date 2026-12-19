@@ -440,13 +440,16 @@ impl State {
                         open = s.next_open(end);
                     }
                     let wake = open.unwrap_or(end);
+                    let reached = u
+                        .windows
+                        .iter()
+                        .filter(|m| m.used >= self.limit && m.resets_at.is_some_and(|t| t > at))
+                        .map(|m| format!("{} at {}%", m.name, m.used))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                     return report(
                         Mode::Limited,
-                        format!(
-                            "Usage reached {}%. Recheck {}.",
-                            self.limit,
-                            local_time(wake)
-                        ),
+                        format!("{reached} · Next check {}", local_time(wake)),
                         Some(wake),
                     );
                 }
