@@ -1,67 +1,23 @@
 //! The installed Codex CLI owns its login. Only metering data and the final
 //! response cross this boundary. Never include raw events in an error.
 
-use std::{
-    env,
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
-    path::Path,
-    process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
+use crate::{
+    Meter, Provider,
+    provider::{ExpiredMeter, Reply, exchange},
 };
-
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Meter {
-    pub name: String,
-    pub used: u8,
-    pub resets_at: Option<i64>,
-}
-
-#[derive(Debug)]
-pub enum Reply {
-    Complete(String),
-    Approved(String),
-    Revise(String),
-    Limited,
-}
-
-/// A valid but expired meter can briefly persist after the reported reset.
-#[derive(Debug)]
-pub(crate) struct ExpiredMeter;
-impl std::fmt::Display for ExpiredMeter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The Codex usage report has expired. Check usage again")
-    }
-}
-impl std::error::Error for ExpiredMeter {}
-
-// Both subprocesses must select the same local login and first-party provider.
-// Never forward API keys, remote endpoints, repo-relative PATH entries or
-// parent agent controls. Managed Codex policy and command rules still apply.
 fn command(kind: &str) -> Result<Command> {
-    let path = env::var_os("PATH").context("Add the Codex CLI to PATH")?;
-    let path = env::join_paths(env::split_paths(&path).filter(|p| p.is_absolute()))?;
-    ensure!(
-        !path.is_empty(),
-        "PATH needs an absolute directory for Codex"
-    );
-    let mut cmd = Command::new("codex");
-    cmd.env_clear().env("PATH", path);
-    for key in ["HOME", "CODEX_HOME", "USER", "TMPDIR", "LANG", "LC_ALL"] {
-        if let Some(value) = env::var_os(key) {
-            if matches!(key, "HOME" | "CODEX_HOME") {
-                ensure!(Path::new(&value).is_absolute(), "{key} must be absolute");
-            }
-            cmd.env(key, value);
-        }
-    }
+    let mut cmd = Provider::Codex.command()?;
     // exec ignores user configuration. app-server cannot, so explicitly use
     // Codex's default file backend on both invocations. This does not migrate
     // credentials or change settings. Keyring-only logins are unsupported.
@@ -84,9 +40,12 @@ pub fn probe() -> Result<Vec<Meter>> {
     let dir = tempfile::tempdir()?;
     let mut cmd = command("app-server")?;
     cmd.current_dir(dir.path()).args(["--listen", "stdio://"]);
-    let (meters, status) = exchange(cmd, Duration::from_secs(30), |input, output| {
-        account(input, messages(output, 1024 * 1024))
-    })?;
+    let (meters, status) = exchange(
+        Provider::Codex,
+        cmd,
+        Duration::from_secs(30),
+        |input, output| account(input, messages(output, 1024 * 1024)),
+    )?;
     ensure!(
         status.success(),
         "Codex could not confirm usage. Check the CLI login"
@@ -317,11 +276,16 @@ pub fn run(dir: &Path, prompt: &str, review: bool) -> Result<Reply> {
     }
     cmd.arg("-");
     let prompt = prompt.to_owned();
-    let (reply, status) = exchange(cmd, Duration::from_secs(1800), move |mut input, output| {
-        input.write_all(prompt.as_bytes())?;
-        drop(input);
-        result(messages(output, 16 * 1024 * 1024), review)
-    })?;
+    let (reply, status) = exchange(
+        Provider::Codex,
+        cmd,
+        Duration::from_secs(1800),
+        move |mut input, output| {
+            input.write_all(prompt.as_bytes())?;
+            drop(input);
+            result(messages(output, 16 * 1024 * 1024), review)
+        },
+    )?;
     ensure!(
         status.success() || matches!(reply, Reply::Limited),
         "Codex exited unsuccessfully. Inspect the worktree before retrying"
@@ -419,50 +383,6 @@ fn messages(reader: impl Read, max: u64) -> impl Iterator<Item = Result<Value>> 
             Ok(_) => Some(serde_json::from_slice(&buf).map_err(|_| anyhow!("Invalid Codex JSON"))),
         }
     })
-}
-
-// Keep blocking pipe IO off the deadline owner, including the initial write.
-// A stalled process must not hold the queue open via an inherited pipe.
-fn exchange<T: Send + 'static>(
-    mut cmd: Command,
-    timeout: Duration,
-    io: impl FnOnce(ChildStdin, ChildStdout) -> Result<T> + Send + 'static,
-) -> Result<(T, ExitStatus)> {
-    let deadline = Instant::now() + timeout;
-    let mut child = cmd
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Cannot start Codex. Install the official CLI and check PATH")?;
-    let outcome = (|| {
-        let input = child.stdin.take().context("Missing Codex input")?;
-        let output = child.stdout.take().context("Missing Codex output")?;
-        let (send, receive) = mpsc::channel();
-        thread::Builder::new().spawn(move || {
-            let _ = send.send(io(input, output));
-        })?;
-        let data = receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("Codex timed out or disconnected")??;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok((data, status));
-            }
-            ensure!(Instant::now() < deadline, "Codex timed out while exiting");
-            thread::sleep(Duration::from_millis(25));
-        }
-    })();
-    if outcome.is_err() {
-        // SAFETY: process_group(0) created a private group with the child's
-        // PID. The leader has not been reaped, so its ID cannot be recycled.
-        unsafe {
-            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-        }
-        let _ = child.wait();
-    }
-    outcome
 }
 
 #[cfg(test)]

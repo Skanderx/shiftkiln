@@ -2,9 +2,11 @@
 
 Use the installed `shiftkiln` executable. It reads and writes the same queue as the desktop app. There is no daemon, port, MCP setup or agent session needed to submit or inspect a task.
 
-The owner registers each trusted repository and its checks, chooses limits and starts the worker. An agent that only needs to plan work should use `status`, `list`, `show` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
+The owner registers each trusted repository and its checks, chooses the implementer and usage limits, and starts the worker. An agent that only needs to plan work should use `status`, `list`, `show` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
 
 ## Submit once
+
+Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives the independent review.
 
 ```sh
 shiftkiln --json status
@@ -33,11 +35,15 @@ A successful `--json` operation emits a single JSON value on stdout. Errors emit
 
 | Command | Result |
 | --- | --- |
-| `status` | `worker` has `mode`, `reason`, `next_at`, `task_id` and `worker_online`. Top-level fields include `paused`, `limit`, `schedule`, `usage`, `queued`, `held`, `done`, `active` and `projects`. |
-| `add`, `retry`, `cancel` | One summary with `id`, `title`, `project`, `key`, `after`, `status`, `phase`, `attempts`, `commit` and `updated_at`. |
+| `status` | `worker` has `mode`, `reason`, `next_at`, `task_id`, `provider` and `worker_online`. Top-level fields include `version`, `paused`, `implementer`, `reviewer`, `providers`, `schedule`, `queued`, `held`, `done`, `active` and `projects`. |
+| `add`, `retry`, `cancel` | One summary with `id`, `title`, `project`, `key`, `after`, `status`, `phase`, `implementer`, `reviewer`, `provider`, `waiting_on`, `attempts`, `commit` and `updated_at`. |
 | `list` | Array of summaries in submission order. The active item has status `running`. |
-| `show ID` | Detailed `task`, optional `active`, `events`, `branch`, `worktree` and `logs` paths. Use `active` to distinguish running from queued here. The log directory may not exist until checks begin. |
-| `usage` | A fresh reading with `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
+| `show ID` | Detailed `task` with pinned `implementer`, plus `reviewer`, `provider`, `waiting_on`, optional `active`, `events`, `branch`, `worktree` and `logs` paths. Use `active` to distinguish running from queued here. The log directory may not exist until checks begin. |
+| `usage --provider claude` · `usage --provider codex` | A fresh reading with `provider`, `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
+
+In version 2, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
+
+On task summaries, `provider` names the model provider for the current phase and is null for local steps. `waiting_on` identifies a provider whose usage prevents progress. This can occur even before the worker creates a worktree. `worker.provider` identifies the active or next model step, or the provider blocking it. Other independent tasks may still run.
 
 Read `status` without contacting a model. Honor `paused`, `pausing`, `scheduled`, `limited`, `offline`, `blocked` and `attention`. For a known wait, use `next_at` as a hint. The worker handles waking and rechecking. Do not loop on `usage` or resubmit held work under a different key.
 

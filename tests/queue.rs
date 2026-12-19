@@ -62,6 +62,9 @@ impl Fixture {
         let file = bin.join("codex");
         fs::write(&file, include_bytes!("codex_fixture.py")).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        let claude = bin.join("claude");
+        fs::write(&claude, include_bytes!("claude_fixture.py")).unwrap();
+        fs::set_permissions(claude, fs::Permissions::from_mode(0o700)).unwrap();
         let check = bin.join("fixture-check");
         fs::write(
             &check,
@@ -103,6 +106,12 @@ grep -q green example.txt
             .env("HOME", &self.home)
             .env("CODEX_HOME", self.home.join("profile"))
             .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("ANTHROPIC_API_KEY", "should-never-reach-cli")
+            .env("ANTHROPIC_AUTH_TOKEN", "should-never-reach-cli")
+            .env("ANTHROPIC_BASE_URL", "should-never-reach-cli")
+            .env("CLAUDE_CODE_USE_BEDROCK", "1")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "should-never-reach-cli")
+            .env("CLAUDE_AGENT_SDK_VERSION", "fixture")
             .env("OPENAI_API_KEY", "should-never-reach-cli")
             .env("CODEX_API_KEY", "should-never-reach-cli")
             .env("GITHUB_TOKEN", "should-never-reach-cli")
@@ -507,20 +516,30 @@ fn interrupted_turns_are_held_until_owner_retries() {
 fn merge_separate_settings_edits_and_reject_overwriting_a_changed_field() {
     let f = Fixture::new();
     let store = Store::open(Some(f.home.clone())).unwrap();
-    let schedule = Some("09:00-16:00".parse().unwrap());
+    let initial = store.read().unwrap().preferences();
+    let mut edited = initial.clone();
+    edited.schedule = Some("09:00-16:00".parse().unwrap());
+    edited.implementer = shiftkiln::Provider::Claude;
     f.ok(&["limit", "70"]);
-    store.configure(&(85, None), 85, schedule.clone()).unwrap();
-    let state = store.read().unwrap();
-    assert_eq!(state.limit, 70);
-    assert_eq!(state.schedule, schedule);
-    assert!(store.configure(&(85, None), 95, None).is_err());
-    assert!(
-        store
-            .configure(&(70, None), 80, Some("10:00-12:00".parse().unwrap()))
-            .is_err()
-    );
-    assert_eq!(store.read().unwrap().limit, 70);
-    assert_eq!(store.read().unwrap().schedule, schedule);
+    f.ok(&["limit", "62", "--provider", "claude"]);
+    store.configure(&initial, edited.clone()).unwrap();
+    let current = store.read().unwrap().preferences();
+    assert_eq!(current.codex_limit, 70);
+    assert_eq!(current.claude_limit, 62);
+    assert_eq!(current.implementer, edited.implementer);
+    assert_eq!(current.schedule, edited.schedule);
+    edited.codex_limit = 95;
+    assert!(store.configure(&initial, edited.clone()).is_err());
+    edited.codex_limit = 85;
+    edited.claude_limit = 50;
+    assert!(store.configure(&initial, edited).is_err());
+    let mut change = current.clone();
+    change.schedule = Some("10:00-12:00".parse().unwrap());
+    change.claude_limit = 32;
+    let mut stale = current.clone();
+    stale.schedule = None;
+    assert!(store.configure(&stale, change).is_err());
+    assert_eq!(store.read().unwrap().preferences(), current);
 }
 
 #[test]
@@ -687,5 +706,399 @@ fn observing_an_existing_queue_needs_no_write_access_or_active_worker() {
     assert_eq!(f.ok(&["show", "1"])["task"]["title"], "fixture task");
     drop(observer);
     assert_eq!(before, fs::read(f.home.join("queue.json")).unwrap());
+    assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
+    let f = Fixture::new();
+    f.ok(&["limit", "69"]);
+    f.ok(&["add", "old fixture task", "--key", "old"]);
+    f.edit_state(|s| {
+        // v0.1.0 had only Codex, with its state at the top level.
+        s["version"] = 1.into();
+        s.as_object_mut().unwrap().remove("implementer");
+        s.as_object_mut().unwrap().remove("claude");
+        s["tasks"][0].as_object_mut().unwrap().remove("implementer");
+    });
+    let status = f.ok(&["implementer", "claude"]);
+    assert_eq!(status["implementer"], "claude");
+    assert_eq!(status["reviewer"], "codex");
+    assert_eq!(status["version"], 2);
+    assert_eq!(status["limit"], 69);
+    assert_eq!(status["providers"]["codex"]["limit"], 69);
+    assert_eq!(status["providers"]["claude"]["limit"], 85);
+    assert_eq!(status["paused"], true);
+    let t = f.ok(&["add", "old fixture task", "--key", "old"]);
+    assert_eq!(t["implementer"], "codex");
+    let t = f.ok(&["add", "new fixture task", "--after", "1"]);
+    assert_eq!(t["implementer"], "claude");
+    f.ok(&["limit", "72", "--provider", "claude"]);
+    f.ok(&["implementer", "codex"]);
+    let state = f.ok(&["status"]);
+    assert_eq!(state["providers"]["claude"]["limit"], 72);
+    assert_eq!(state["limit"], 69);
+    assert_eq!(f.ok(&["show", "2"])["task"]["implementer"], "claude");
+    assert_eq!(f.calls(), "");
+    f.bad(&["implementer", "unknown"]);
+    f.bad(&["limit", "0", "--provider", "claude"]);
+}
+
+#[test]
+fn claude_usage_reads_only_the_subscription_and_preserves_codex_meters() {
+    let f = Fixture::new();
+    f.ok(&["usage"]);
+    let codex = f.ok(&["status"])["usage"].clone();
+    f.set("claude_used", "0");
+    f.set("claude_reset", "none");
+    let week_reset = (now() + 86400 * 3) / 60 * 60;
+    f.set("claude_week_reset", &week_reset.to_string());
+    let report = f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(report["provider"], "claude");
+    assert_eq!(
+        report["windows"][0],
+        serde_json::json!({"name":"5h","used":0,"resets_at":null})
+    );
+    assert_eq!(
+        report["windows"][1],
+        serde_json::json!({"name":"7d","used":27,"resets_at":week_reset})
+    );
+    let status = f.ok(&["status"]);
+    assert_eq!(status["usage"], codex);
+    assert_eq!(
+        status["providers"]["claude"]["usage"]["windows"],
+        report["windows"]
+    );
+    let raw = fs::read_to_string(f.home.join("queue.json")).unwrap();
+    assert!(!raw.contains("private-account"));
+    assert!(!raw.contains("private-org"));
+    assert_eq!(f.calls(), "usage\nclaude-auth\nclaude-usage\n");
+}
+
+#[test]
+fn claude_implements_and_repairs_the_change_codex_only_reviews() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "review_repair");
+    f.ready("revise_once");
+    // A change of preference must never reroute a repair or the original task.
+    f.ok(&["implementer", "codex"]);
+    let t = f.once();
+    assert_eq!(t["task"]["status"], "done", "{t}");
+    assert_eq!(t["task"]["attempts"], 2);
+    assert_eq!(t["task"]["implementer"], "claude");
+    assert_eq!(
+        f.calls(),
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n".repeat(2)
+    );
+    assert_eq!(
+        git(&f.repo, &["show", "shiftkiln/task-1:example.txt"]),
+        "green\ngreen"
+    );
+    assert_eq!(git(&f.repo, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn claude_limit_waits_for_every_window_then_codex_has_its_own_gate() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["limit", "65", "--provider", "claude"]);
+    f.ok(&["limit", "73", "--provider", "codex"]);
+    f.set("claude_used", "65");
+    f.set("claude_week", "91");
+    f.set("used", "73");
+    f.ready("ok");
+    let v = f.ok(&["run", "--once"]);
+    assert_eq!(v["worker"]["mode"], "limited");
+    assert_eq!(v["worker"]["provider"], "claude");
+    assert_eq!(f.ok(&["list"])[0]["waiting_on"], "claude");
+    assert_eq!(
+        v["worker"]["next_at"],
+        v["providers"]["claude"]["usage"]["windows"][1]["resets_at"]
+    );
+    let reason = v["worker"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Claude") && reason.contains("5h at 65%") && reason.contains("7d at 91%"),
+        "{reason}"
+    );
+    f.once();
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\n");
+    f.set("claude_used", "12");
+    f.set("claude_week", "10");
+    f.edit_state(|s| {
+        for m in s["claude"]["usage"]["windows"].as_array_mut().unwrap() {
+            m["resets_at"] = (now() - 1).into();
+        }
+    });
+    let r = f.ok(&["run", "--once"]);
+    assert_eq!(r["worker"]["mode"], "limited");
+    assert_eq!(r["worker"]["provider"], "codex");
+    assert_eq!(f.ok(&["list"])[0]["waiting_on"], "codex");
+    assert_eq!(f.once()["task"]["phase"], "review");
+    let calls = f.calls();
+    assert_eq!(
+        calls,
+        "claude-auth\nclaude-usage\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\n"
+    );
+    f.set("used", "5");
+    f.edit_state(|s| s["usage"]["windows"][0]["resets_at"] = (now() - 1).into());
+    assert_eq!(f.once()["task"]["status"], "done");
+    assert_eq!(f.calls(), format!("{calls}usage\nreview\n"));
+}
+
+#[test]
+fn a_blocked_provider_does_not_stop_independent_work_or_redirect_it() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_auth", "api_key");
+    f.ready("ok");
+    f.ok(&["implementer", "codex"]);
+    f.ok(&["add", "dependent fixture task", "--after", "1"]);
+    f.ok(&["add", "independent fixture task"]);
+    let first = f.ok(&["run", "--once"]);
+    assert_eq!(first["worker"]["task_id"], 3);
+    assert_eq!(f.calls(), "claude-auth\n");
+    assert_eq!(f.once()["task"]["phase"], "implement");
+    assert_eq!(f.ok(&["show", "3"])["task"]["status"], "done");
+    assert_eq!(f.ok(&["show", "2"])["task"]["phase"], "prepare");
+    let waiting = f.ok(&["run", "--once"]);
+    assert_eq!(waiting["worker"]["mode"], "blocked");
+    assert_eq!(waiting["worker"]["provider"], "claude");
+    assert_eq!(
+        f.calls(),
+        "claude-auth\nusage\nimplement\nquick\nfull\nusage\nreview\n"
+    );
+}
+
+#[test]
+fn claude_requires_a_local_report_and_a_supported_login_before_dispatch() {
+    for (key, value) in [
+        ("claude_mode", "model"),
+        ("claude_mode", "charged"),
+        ("claude_mode", "credits"),
+        ("claude_mode", "missing_week"),
+        ("claude_plan", "free"),
+        ("claude_auth", "api_key"),
+    ] {
+        let f = Fixture::new();
+        f.set(key, value);
+        f.bad(&["usage", "--provider", "claude"]);
+        assert!(f.ok(&["status"])["providers"]["claude"]["usage"].is_null());
+        assert!(!f.calls().contains("implement"));
+    }
+}
+
+#[test]
+fn claude_only_resumes_interrupted_work_after_a_confirmed_new_reading() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "hard");
+    f.ready("ok");
+    let result = f.ok(&["run", "--once"]);
+    assert_eq!(result["worker"]["mode"], "limited");
+    assert_eq!(result["worker"]["provider"], "claude");
+    assert!(result["providers"]["codex"]["usage"].is_null());
+    assert_eq!(f.once()["task"]["attempts"], 1);
+    let calls = f.calls();
+    assert_eq!(
+        calls,
+        "claude-auth\nclaude-usage\nclaude-implement\nclaude-auth\nclaude-usage\n"
+    );
+    f.set("claude_mode", "ok");
+    f.set("claude_used", "5");
+    f.edit_state(|s| s["claude"]["usage"]["windows"][0]["resets_at"] = (now() - 1).into());
+    assert_eq!(f.once()["task"]["status"], "done");
+    assert_eq!(
+        f.calls(),
+        format!("{calls}claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n")
+    );
+}
+
+#[test]
+fn unknown_claude_resets_require_intervention_and_never_fall_back() {
+    for mode in ["unconfirmed", "no_reset"] {
+        let f = Fixture::new();
+        f.ok(&["implementer", "claude"]);
+        f.set("claude_mode", mode);
+        if mode == "no_reset" {
+            f.set("claude_used", "100");
+            f.set("claude_reset", "none");
+        }
+        f.ready("ok");
+        let result = f.ok(&["run", "--once"]);
+        assert_eq!(result["worker"]["mode"], "blocked");
+        let calls = f.calls();
+        f.once();
+        assert_eq!(f.calls(), calls);
+        assert_eq!(
+            calls.matches("claude-implement").count(),
+            usize::from(mode == "unconfirmed")
+        );
+        assert!(!calls.contains("quick"));
+        assert!(!calls.contains("review"));
+    }
+}
+
+#[test]
+fn claude_does_not_pass_incomplete_denied_or_corrupt_work_to_review() {
+    for mode in ["malformed", "incomplete", "denied"] {
+        let f = Fixture::new();
+        f.ok(&["implementer", "claude"]);
+        f.set("claude_mode", mode);
+        f.ready("ok");
+        assert_eq!(f.once()["task"]["status"], "held");
+        assert_eq!(f.calls(), "claude-auth\nclaude-usage\nclaude-implement\n");
+        let raw = fs::read_to_string(f.home.join("queue.json")).unwrap();
+        assert!(!raw.contains("private-"));
+    }
+}
+
+#[test]
+fn pausing_during_claude_preflight_does_not_start_implementation() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "slow_usage");
+    f.set("wait", "true");
+    f.ready("ok");
+    let worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.calls().contains("claude-usage"));
+    assert_eq!(f.ok(&["status"])["worker"]["provider"], "claude");
+    f.ok(&["pause"]);
+    f.clear_wait();
+    let result = parse(worker.wait_with_output().unwrap());
+    assert_eq!(result["worker"]["mode"], "paused");
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\n");
+}
+
+#[test]
+fn a_slow_preflight_excludes_same_provider_refreshes_but_never_blocks_pause_or_codex() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "slow_usage");
+    f.set("wait", "true");
+    f.ready("ok");
+    let worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.calls().contains("claude-usage"));
+    f.set("claude_mode", "ok");
+    f.set("claude_used", "97");
+    f.ok(&["usage", "--provider", "codex"]);
+    f.bad(&["usage", "--provider", "claude"]);
+    f.ok(&["pause"]);
+    f.clear_wait();
+    parse(worker.wait_with_output().unwrap());
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\nusage\n");
+    let report = f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(report["windows"][0]["used"], 97);
+    f.ok(&["resume"]);
+    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "limited");
+    assert!(!f.calls().contains("implement"));
+}
+
+#[test]
+fn a_manual_high_reading_finishes_before_a_new_preflight_can_start() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "slow_usage");
+    f.set("claude_used", "93");
+    f.set("wait", "true");
+    f.ready("ok");
+    let manual = f
+        .cmd(&["usage", "--provider", "claude"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.bin.join("sampled").exists());
+    f.set("claude_mode", "ok");
+    f.set("claude_used", "8");
+    let worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.ok(&["status"])["active"]["probing"] == true || f.calls().contains("implement"));
+    f.clear_wait();
+    parse(manual.wait_with_output().unwrap());
+    let status = parse(worker.wait_with_output().unwrap());
+    assert_eq!(status["worker"]["mode"], "limited");
+    assert_eq!(
+        status["providers"]["claude"]["usage"]["windows"][0]["used"],
+        93
+    );
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\n");
+}
+
+#[test]
+fn claude_revises_a_failed_check_without_being_asked_to_run_shell_commands() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "fail_once");
+    f.ready("ok");
+    let task = f.once();
+    assert_eq!(task["task"]["status"], "done");
+    assert_eq!(
+        f.calls(),
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n"
+    );
+}
+
+#[test]
+fn submitting_for_a_specific_implementer_never_silently_changes_recipients() {
+    let f = Fixture::new();
+    f.bad(&["add", "fixture task", "--expect-implementer", "claude"]);
+    assert_eq!(f.ok(&["status"])["queued"], 0);
+    f.ok(&["implementer", "claude"]);
+    let added = f.ok(&[
+        "add",
+        "fixture task",
+        "--key",
+        "guarded",
+        "--expect-implementer",
+        "claude",
+    ]);
+    assert_eq!(added["implementer"], "claude");
+    f.ok(&["implementer", "codex"]);
+    f.bad(&[
+        "add",
+        "fixture task",
+        "--key",
+        "guarded",
+        "--expect-implementer",
+        "codex",
+    ]);
+    assert_eq!(
+        f.ok(&[
+            "add",
+            "fixture task",
+            "--key",
+            "guarded",
+            "--expect-implementer",
+            "claude"
+        ])["id"],
+        1
+    );
+    assert_eq!(f.ok(&["status"])["queued"], 1);
+}
+
+#[test]
+fn retrying_one_usage_check_preserves_pause_and_other_provider_failures() {
+    let f = Fixture::new();
+    let store = Store::open(Some(f.home.clone())).unwrap();
+    f.edit_state(|s| {
+        s["blocker"] = "Codex unavailable".into();
+        s["claude"]["blocker"] = "Claude unavailable".into();
+    });
+    store.retry_usage(shiftkiln::Provider::Claude).unwrap();
+    let state = store.read().unwrap();
+    assert!(state.paused);
+    assert!(state.claude.blocker.is_none());
+    assert_eq!(state.codex.blocker.as_deref(), Some("Codex unavailable"));
     assert_eq!(f.calls(), "");
 }

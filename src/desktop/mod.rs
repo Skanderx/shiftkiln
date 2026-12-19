@@ -3,7 +3,7 @@
 mod controls;
 mod panels;
 
-use crate::{Mode, Schedule, State, Status, Store, Worker, local_time, now};
+use crate::{Mode, Preferences, Provider, Schedule, State, Status, Store, Worker, local_time, now};
 use anyhow::{Context as _, Result, ensure};
 use controls::*;
 use gpui::{
@@ -15,6 +15,7 @@ use gpui_base::{
     input::{self, InputAccessibility, InputState, TextareaState},
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -104,8 +105,10 @@ enum Filter {
 #[derive(Clone, Copy)]
 enum Act {
     Go(Screen),
-    Pause,
-    Refresh,
+    SetPaused(bool),
+    RetryUsage(Provider),
+    Implementer(Provider),
+    Refresh(Option<Provider>),
     Save,
     Browse,
     Project(usize),
@@ -133,7 +136,8 @@ struct Form {
     retry: Entity<InputState>,
     start: Entity<InputState>,
     end: Entity<InputState>,
-    limit: Entity<InputState>,
+    codex_limit: Entity<InputState>,
+    claude_limit: Entity<InputState>,
 }
 impl Form {
     fn new(w: &mut Window, cx: &mut Context<Panel>) -> Self {
@@ -167,9 +171,15 @@ impl Form {
             ),
             start: single("Start time", "22:00"),
             end: single("End time", "07:00"),
-            limit: single("Stop at (% used)", "85"),
+            codex_limit: single("Codex usage limit (%)", "85"),
+            claude_limit: single("Claude usage limit (%)", "85"),
         }
     }
+}
+
+enum Measurement {
+    Checking,
+    Failed(String),
 }
 
 struct Panel {
@@ -182,10 +192,10 @@ struct Panel {
     focus: FocusHandle,
     form: Form,
     custom: bool,
-    settings_start: (u8, Option<Schedule>),
-    usage_error: Option<String>,
+    settings_start: Preferences,
+    implementer: Provider,
+    measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
-    busy: bool,
     error: Option<String>,
     notice: Option<String>,
     scroll: ScrollHandle,
@@ -217,10 +227,10 @@ impl Panel {
             focus,
             form: Form::new(w, cx),
             custom: false,
-            settings_start: (85, None),
-            usage_error: None,
+            settings_start: State::default().preferences(),
+            implementer: Provider::Codex,
+            measurements: HashMap::new(),
             confirming: None,
-            busy: false,
             error: None,
             notice: None,
             scroll: ScrollHandle::new(),
@@ -277,7 +287,13 @@ impl Panel {
     fn read(&mut self) {
         self.stamp = self.modified();
         match self.store.read() {
-            Ok(s) => self.state = s,
+            Ok(s) => {
+                self.measurements.retain(|provider, result| {
+                    matches!(result, Measurement::Checking)
+                        || self.state.quota(*provider).usage == s.quota(*provider).usage
+                });
+                self.state = s;
+            }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
         self.online = self.store.online().unwrap_or(false);
@@ -321,6 +337,9 @@ impl Panel {
         self.notice = None;
         self.confirming = None;
         if self.screen != screen {
+            if screen == Screen::Add {
+                self.implementer = self.state.implementer;
+            }
             if self.screen == Screen::Add {
                 self.clear_task_form(w, cx);
             }
@@ -338,7 +357,8 @@ impl Panel {
             |f: &Entity<InputState>, value: String| f.update(cx, |s, cx| s.set_value(value, w, cx));
         match screen {
             Screen::Settings => {
-                self.settings_start = (self.state.limit, self.state.schedule.clone());
+                self.settings_start = self.state.preferences();
+                self.implementer = self.state.implementer;
                 self.custom = self.state.schedule.is_some();
                 let schedule = self.state.schedule.clone().unwrap_or(Schedule {
                     start: "22:00".into(),
@@ -346,7 +366,8 @@ impl Panel {
                 });
                 set(&self.form.start, schedule.start);
                 set(&self.form.end, schedule.end);
-                set(&self.form.limit, self.state.limit.to_string());
+                set(&self.form.codex_limit, self.state.codex.limit.to_string());
+                set(&self.form.claude_limit, self.state.claude.limit.to_string());
             }
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
             Screen::Add => {
@@ -415,17 +436,27 @@ impl Panel {
         let value = |f: &Entity<InputState>| f.read(cx).value().trim().to_string();
         match self.screen {
             Screen::Settings => {
-                let pct = value(&self.form.limit)
-                    .parse::<u8>()
-                    .context("Use a whole percentage from 1 to 100.")?;
+                let percent = |field| {
+                    value(field)
+                        .parse::<u8>()
+                        .context("Use a whole percentage from 1 to 100.")
+                };
                 let times = if self.custom {
                     Some(format!("{}-{}", value(&self.form.start), value(&self.form.end)).parse()?)
                 } else {
                     None
                 };
-                self.store.configure(&self.settings_start, pct, times)?;
+                self.store.configure(
+                    &self.settings_start,
+                    Preferences {
+                        implementer: self.implementer,
+                        codex_limit: percent(&self.form.codex_limit)?,
+                        claude_limit: percent(&self.form.claude_limit)?,
+                        schedule: times,
+                    },
+                )?;
                 self.go(Screen::Queue, w, cx);
-                self.notice = Some("Schedule and usage limit saved.".into());
+                self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
@@ -455,7 +486,7 @@ impl Panel {
                             .context("Enter an existing task number or leave it empty.")?,
                     )
                 };
-                let t = self.store.enqueue(
+                let t = self.store.enqueue_checked(
                     self.project.as_deref(),
                     &title,
                     if prompt.trim().is_empty() {
@@ -465,6 +496,7 @@ impl Panel {
                     },
                     None,
                     after,
+                    Some(self.implementer),
                 )?;
                 self.filter = Filter::Current;
                 self.go(Screen::Queue, w, cx);
@@ -486,6 +518,47 @@ impl Panel {
         cx.notify();
     }
 
+    fn show_claude(&self) -> bool {
+        self.state.uses_claude()
+            || (matches!(self.screen, Screen::Settings | Screen::Add)
+                && self.implementer == Provider::Claude)
+    }
+
+    fn measuring(&self, provider: Provider) -> bool {
+        matches!(
+            self.measurements.get(&provider),
+            Some(Measurement::Checking)
+        ) || self.state.active.as_ref().is_some_and(|a| {
+            a.probing
+                && self
+                    .state
+                    .task(a.id)
+                    .is_ok_and(|t| t.provider() == Some(provider))
+        })
+    }
+
+    fn refresh(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        if self.measuring(provider) {
+            return;
+        }
+        self.measurements.insert(provider, Measurement::Checking);
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = blocking::unblock(move || store.refresh(provider)).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.measurements.remove(&provider);
+                if let Err(e) = result {
+                    panel
+                        .measurements
+                        .insert(provider, Measurement::Failed(format!("{e:#}.")));
+                }
+                panel.read();
+                cx.notify()
+            });
+        })
+        .detach()
+    }
+
     fn handle(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         if self.closing {
             return Ok(());
@@ -499,28 +572,32 @@ impl Panel {
                     self.go(Screen::Queue, w, cx)
                 }
             }
-            Act::Pause => {
-                self.store
-                    .set_paused(!self.state.paused && self.state.blocker.is_none())?;
+            Act::SetPaused(paused) => {
+                self.store.set_paused(paused)?;
+                if !paused {
+                    self.start()
+                }
+            }
+            Act::RetryUsage(provider) => {
+                self.store.retry_usage(provider)?;
+                self.measurements.remove(&provider);
                 self.start()
             }
             Act::Start => self.start(),
-            Act::Refresh if !self.busy && self.live => {
-                self.busy = true;
-                self.usage_error = None;
-                let store = self.store.clone();
-                cx.spawn(async move |this, cx| {
-                    let result = blocking::unblock(move || store.refresh()).await;
-                    let _ = this.update(cx, |p, cx| {
-                        p.busy = false;
-                        if let Err(e) = result {
-                            p.usage_error = Some(format!("{e:#}. Retry with Check usage."));
-                        }
-                        p.read();
-                        cx.notify()
-                    });
-                })
-                .detach()
+            Act::Implementer(provider) => {
+                self.implementer = provider;
+                if self.screen == Screen::Add {
+                    // The confirmation button disappears. Return keyboard
+                    // focus to the draft so Command-Return still submits it.
+                    self.form.title.update(cx, |s, cx| s.focus(w, cx));
+                }
+            }
+            Act::Refresh(Some(provider)) if self.live => self.refresh(provider, cx),
+            Act::Refresh(None) if self.live => {
+                self.refresh(Provider::Codex, cx);
+                if self.show_claude() {
+                    self.refresh(Provider::Claude, cx);
+                }
             }
             Act::Save => self.save(w, cx)?,
             Act::Browse => self.browse(w, cx),

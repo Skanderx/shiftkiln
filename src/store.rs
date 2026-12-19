@@ -1,5 +1,6 @@
 use crate::{
-    Meter, Phase, Project, Schedule, State, Status, Task, Usage, check, codex, now, worktree,
+    Phase, Preferences, Project, Provider, Quota, Schedule, State, Status, Task, Usage, check, now,
+    worktree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -16,6 +17,30 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Debug)]
 pub struct Store {
     pub(crate) home: PathBuf,
+}
+
+/// Migrate on read and persist only on the next normal mutation. The bumped
+/// schema prevents an older worker from routing a Claude task to Codex.
+fn decode_state(bytes: &[u8]) -> Result<State> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    match serde_json::from_slice::<Version>(bytes)?.version {
+        1 => {
+            let mut old: serde_json::Value = serde_json::from_slice(bytes)?;
+            old["version"] = 2.into();
+            old["implementer"] = "codex".into();
+            old["claude"] = serde_json::to_value(Quota::default())?;
+            for task in old["tasks"].as_array_mut().context("Missing tasks")? {
+                ensure!(task.is_object(), "Invalid legacy task");
+                task["implementer"] = "codex".into();
+            }
+            Ok(serde_json::from_value(old)?)
+        }
+        2 => Ok(serde_json::from_slice(bytes)?),
+        _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
+    }
 }
 
 impl Store {
@@ -103,14 +128,14 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
             Err(e) => return Err(e.into()),
         };
-        let state: State = serde_json::from_slice(&bytes).with_context(|| {
+        let state = decode_state(&bytes).with_context(|| {
             format!(
                 "Cannot read {}. Restore a valid queue before continuing.",
                 path.display()
             )
         })?;
         ensure!(
-            state.version == 1 && (1..=100).contains(&state.limit),
+            (1..=100).contains(&state.codex.limit) && (1..=100).contains(&state.claude.limit),
             "Unsupported queue version or limit. Check the queue file."
         );
         if let Some(s) = &state.schedule {
@@ -167,6 +192,27 @@ impl Store {
         key: Option<&str>,
         after: Option<u64>,
     ) -> Result<Task> {
+        self.enqueue_checked(repo, title, prompt, key, after, None)
+    }
+
+    /// Require the implementer shown to a user or expected by a submitting
+    /// agent. The comparison and insertion happen under the same lock.
+    pub fn enqueue_checked(
+        &self,
+        repo: Option<&Path>,
+        title: &str,
+        prompt: &str,
+        key: Option<&str>,
+        after: Option<u64>,
+        expected: Option<Provider>,
+    ) -> Result<Task> {
+        let check_provider = |actual| -> Result<()> {
+            ensure!(
+                expected.is_none_or(|p| p == actual),
+                "The implementer differs from the expected provider. Review the selection before submitting again."
+            );
+            Ok(())
+        };
         let title = title.trim();
         let prompt = prompt.trim();
         ensure!(
@@ -213,8 +259,10 @@ impl Store {
                     t.title == title && t.prompt == prompt && t.after == after,
                     "That key belongs to a different task. Inspect it or use a new key."
                 );
+                check_provider(t.implementer)?;
                 return Ok(t.clone());
             }
+            check_provider(s.implementer)?;
             ensure!(
                 parent.is_none_or(|p| p.status != Status::Cancelled),
                 "Choose a dependency that has not been cancelled"
@@ -228,6 +276,7 @@ impl Store {
             let at = now();
             let task = Task {
                 id,
+                implementer: s.implementer,
                 project: project.clone(),
                 title: title.into(),
                 prompt: prompt.into(),
@@ -262,45 +311,77 @@ impl Store {
         self.update(|s| {
             s.paused = paused;
             if !paused {
-                s.blocker = None;
+                s.codex.blocker = None;
+                s.claude.blocker = None;
             }
             Ok(())
         })
     }
+    /// Permit the worker to retry this provider without lifting a manual
+    /// pause, bypassing a wait or clearing another provider's failure.
+    pub fn retry_usage(&self, provider: Provider) -> Result<()> {
+        self.update(|s| {
+            s.quota_mut(provider).blocker = None;
+            Ok(())
+        })
+    }
+
     /// Save a desktop edit without undoing an independent CLI update.
-    pub fn configure(
-        &self,
-        original: &(u8, Option<Schedule>),
-        limit: u8,
-        schedule: Option<Schedule>,
-    ) -> Result<()> {
+    pub fn configure(&self, original: &Preferences, edited: Preferences) -> Result<()> {
+        fn merge<T: PartialEq>(field: &mut T, original: &T, edited: T) -> Result<()> {
+            if *original != edited {
+                ensure!(
+                    *field == *original || *field == edited,
+                    "Settings changed elsewhere. Reopen Settings and check the new values."
+                );
+                *field = edited;
+            }
+            Ok(())
+        }
         ensure!(
-            (1..=100).contains(&limit),
+            [edited.codex_limit, edited.claude_limit]
+                .iter()
+                .all(|n| (1..=100).contains(n)),
             "Choose a usage limit from 1 to 100"
         );
-        if let Some(s) = &schedule {
+        if let Some(s) = &edited.schedule {
             format!("{}-{}", s.start, s.end).parse::<Schedule>()?;
         }
         self.update(|s| {
-            let conflict = "Settings changed elsewhere. Reopen Settings and check the new values.";
-            if original.0 != limit {
-                ensure!(s.limit == original.0 || s.limit == limit, conflict);
-                s.limit = limit;
-            }
-            if original.1 != schedule {
-                ensure!(s.schedule == original.1 || s.schedule == schedule, conflict);
-                s.schedule = schedule;
-            }
+            merge(
+                &mut s.implementer,
+                &original.implementer,
+                edited.implementer,
+            )?;
+            merge(
+                &mut s.codex.limit,
+                &original.codex_limit,
+                edited.codex_limit,
+            )?;
+            merge(
+                &mut s.claude.limit,
+                &original.claude_limit,
+                edited.claude_limit,
+            )?;
+            merge(&mut s.schedule, &original.schedule, edited.schedule)
+        })
+    }
+    pub fn set_implementer(&self, provider: Provider) -> Result<()> {
+        self.update(|s| {
+            s.implementer = provider;
             Ok(())
         })
     }
     pub fn set_limit(&self, limit: u8) -> Result<()> {
+        self.set_provider_limit(Provider::Codex, limit)
+    }
+    pub fn set_provider_limit(&self, provider: Provider, limit: u8) -> Result<()> {
         ensure!(
             (1..=100).contains(&limit),
             "Choose a usage limit from 1 to 100"
         );
         self.update(|s| {
-            s.limit = limit;
+            s.quota_mut(provider).limit = limit;
             Ok(())
         })
     }
@@ -370,18 +451,29 @@ impl Store {
             Ok(t.clone())
         })
     }
-    pub fn refresh(&self) -> Result<Usage> {
-        let windows = codex::probe()?;
-        self.save_usage(windows)
+    // Keep a slow response from overwriting a newer reading. This lock is
+    // separate from queue edits and from the other provider's measurement.
+    pub(crate) fn meter_lock(&self, provider: Provider) -> Result<File> {
+        self.lock_file(match provider {
+            Provider::Claude => "claude-usage.lock",
+            Provider::Codex => "codex-usage.lock",
+        })
     }
-    pub(crate) fn save_usage(&self, windows: Vec<Meter>) -> Result<Usage> {
+
+    pub fn refresh(&self, provider: Provider) -> Result<Usage> {
+        let guard = self.meter_lock(provider)?;
+        guard.try_lock().with_context(|| {
+            format!("A {} usage check is already in progress", provider.label())
+        })?;
+        let windows = provider.probe()?;
         let usage = Usage {
             checked_at: now(),
             windows,
         };
         self.update(|s| {
-            s.usage = Some(usage.clone());
-            s.recheck = None;
+            let quota = s.quota_mut(provider);
+            quota.usage = Some(usage.clone());
+            quota.recheck = None;
             Ok(usage)
         })
     }

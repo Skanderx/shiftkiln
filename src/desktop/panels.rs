@@ -13,29 +13,54 @@ fn duration(s: u64) -> String {
 
 impl Panel {
     fn usage_panel(&self, cx: &Context<Self>) -> Div {
-        let mut pane = col().gap(px(13.)).bg(rgb(RAIL)).p(px(20.)).child(
+        col()
+            .bg(rgb(RAIL))
+            .px(px(20.))
+            .py(px(4.))
+            .when(self.show_claude(), |s| {
+                s.child(self.provider_usage(Provider::Claude, cx))
+                    .child(div().h(px(1.)).bg(rgb(0x3b5053)))
+            })
+            .child(self.provider_usage(Provider::Codex, cx))
+    }
+
+    fn provider_usage(&self, provider: Provider, cx: &Context<Self>) -> Div {
+        let quota = self.state.quota(provider);
+        let (id, measure, sign_in) = match provider {
+            Provider::Codex => ("refresh-codex", "measure-codex", "codex login"),
+            Provider::Claude => ("refresh-claude", "measure-claude", "claude auth login"),
+        };
+        let action = Act::Refresh(Some(provider));
+        let name = provider.label();
+        let current = self.measurements.get(&provider);
+        let busy = self.measuring(provider);
+        let mut pane = col().gap(px(8.)).py(px(11.)).child(
             row()
                 .justify_between()
-                .child(bold("Codex usage", 15., WHITE))
+                .child(bold(name, 15., WHITE))
+                .child(label(format!("{}% limit", quota.limit), 12., NAV_DIM))
                 .child(
-                    button("refresh", "Check Codex usage", Act::Refresh, cx)
-                        .px(px(8.))
-                        .disabled(self.busy)
+                    button(id, format!("Check {name} usage"), action, cx)
+                        .min_h(px(28.))
+                        .px(px(7.))
+                        .py(px(4.))
+                        .disabled(busy)
                         .hover(|s| s.bg(rgb(NAV)))
                         .focus_visible(|s| s.bg(rgb(NAV)).border_color(rgb(ACCENT)))
                         .child(icon(REFRESH, 16., NAV_TEXT)),
                 ),
         );
-        if let Some(usage) = &self.state.usage
+        if let Some(usage) = &quota.usage
             && !usage.windows.is_empty()
         {
             for m in &usage.windows {
                 let name = match m.name.as_str() {
                     "5h" => "5 hours",
+                    "Sonnet 7d" => "Sonnet weekly",
                     "7d" => "Weekly",
                     name => name,
                 };
-                let crossed = m.used >= self.state.limit;
+                let crossed = m.used >= quota.limit;
                 let end = m
                     .resets_at
                     .map(|v| {
@@ -45,7 +70,13 @@ impl Panel {
                             format!("Resets {}", local_time(v))
                         }
                     })
-                    .unwrap_or_else(|| "Reset time unknown".into());
+                    .unwrap_or_else(|| {
+                        if m.used == 0 {
+                            "No reset reported".into()
+                        } else {
+                            "Reset time unknown".into()
+                        }
+                    });
                 let meter = div()
                     .w_full()
                     .h(px(6.))
@@ -63,14 +94,14 @@ impl Panel {
                         div()
                             .absolute()
                             .top(px(-2.))
-                            .left(relative(self.state.limit as f32 / 100.))
+                            .left(relative(quota.limit as f32 / 100.))
                             .h(px(10.))
                             .w(px(2.))
                             .bg(rgb(WHITE)),
                     );
                 pane = pane.child(
                     col()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .child(
                             row()
                                 .justify_between()
@@ -86,7 +117,7 @@ impl Panel {
                 );
             }
             pane = pane.child(label(
-                if self.busy {
+                if busy {
                     "Checking usage…".into()
                 } else {
                     format!("Checked {}", local_time(usage.checked_at))
@@ -97,12 +128,12 @@ impl Panel {
         } else {
             pane = pane
                 .child(label(
-                    "Uses the subscription signed in through your local Codex CLI.",
+                    format!("Sign in with {sign_in} in Terminal to check usage."),
                     13.,
                     NAV_TEXT,
                 ))
                 .child(
-                    button("measure", "Check usage", Act::Refresh, cx)
+                    button(measure, format!("Check {name} usage"), action, cx)
                         .border_color(rgb(0x789491))
                         .text_color(rgb(WHITE))
                         .hover(|s| s.bg(rgb(NAV)))
@@ -111,17 +142,16 @@ impl Panel {
                                 .border_color(rgb(ACCENT))
                                 .text_color(rgb(WHITE))
                         })
-                        .disabled(self.busy)
-                        .child(if self.busy {
-                            "Checking…"
-                        } else {
-                            "Check usage"
-                        }),
+                        .disabled(busy)
+                        .child(if busy { "Checking…" } else { "Check usage" }),
                 );
         }
-        pane.when_some(self.usage_error.as_ref(), |p, err| {
-            p.child(label(err.clone(), 13., ACCENT))
-        })
+        if let Some(Measurement::Failed(error)) = current {
+            pane = pane.child(label(error.clone(), 13., ACCENT));
+        } else if let Some(reason) = &quota.blocker {
+            pane = pane.child(label(reason.clone(), 13., ACCENT));
+        }
+        pane
     }
 
     fn navigation(&self, narrow: bool, cx: &Context<Self>) -> Div {
@@ -239,12 +269,26 @@ impl Panel {
         } else {
             view.mode.label()
         };
-        let action = if !self.online && self.live && self.worker.is_none() && !self.state.paused {
-            secondary("start", "Start worker", Act::Start, cx)
-        } else if self.state.paused || self.state.blocker.is_some() {
-            secondary("pause", "Resume", Act::Pause, cx)
+        let action = if self.state.paused {
+            secondary("pause", "Resume", Act::SetPaused(false), cx)
         } else {
-            secondary("pause", "Pause", Act::Pause, cx)
+            secondary("pause", "Pause", Act::SetPaused(true), cx)
+        };
+        let recovery = if !self.online && self.live && self.worker.is_none() && !self.state.paused {
+            Some(secondary("start", "Start worker", Act::Start, cx))
+        } else if view.mode == Mode::Blocked
+            && let Some(p) = view.provider
+        {
+            Some(
+                if self.state.quota(p).blocker.is_some() {
+                    secondary("retry-usage", "Retry usage", Act::RetryUsage(p), cx)
+                } else {
+                    secondary("remeasure", "Check usage", Act::Refresh(Some(p)), cx)
+                }
+                .disabled(self.measuring(p)),
+            )
+        } else {
+            None
         };
         let mut reason = view.reason;
         if let Some(a) = &self.state.active
@@ -284,6 +328,7 @@ impl Panel {
                     .child(action.disabled(self.closing)),
             )
             .when(narrow, |s| s.child(hint(reason)))
+            .when_some(recovery, |s, b| s.child(row().child(b)))
             .child(line())
             .child(
                 row()
@@ -294,12 +339,22 @@ impl Panel {
                         row()
                             .gap(px(6.))
                             .child(icon(CLOCK, 15., MUTED))
-                            .child(small(format!("{schedule} · {}% limit", self.state.limit))),
+                            .child(small(if narrow {
+                                format!(
+                                    "{schedule}  ·  New tasks use {}",
+                                    self.state.implementer.label()
+                                )
+                            } else {
+                                format!(
+                                    "{schedule}  ·  {} implements new tasks  ·  Codex reviews",
+                                    self.state.implementer.label()
+                                )
+                            })),
                     )
                     .child(
                         button(
                             "edit-schedule",
-                            "Edit schedule and usage limit",
+                            "Edit providers, schedule and usage limits",
                             Act::Go(Screen::Settings),
                             cx,
                         )
@@ -308,7 +363,7 @@ impl Panel {
                         .min_h(px(28.))
                         .text_size(px(13.))
                         .text_color(rgb(TEAL))
-                        .child("Edit schedule")
+                        .child("Edit settings")
                         .child(icon(NEXT, 13., TEAL)),
                     ),
             )
@@ -331,7 +386,7 @@ impl Panel {
                 (
                     "3",
                     "Resume the queue",
-                    "Codex makes the change in a separate worktree. Checks and an independent review run before the local commit.",
+                    "Work runs on a separate branch. Your checks and a read-only Codex review must pass before a local commit.",
                 ),
             ];
             return body
@@ -435,15 +490,18 @@ impl Panel {
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         }
         let mut list = block();
-        let next = self.state.next().map(|t| t.id);
+        let next = self.state.overview(self.online, now()).task_id;
         for (i, t) in tasks.iter().take(self.per_page).enumerate() {
             let active = self.state.is_active(t.id);
             let blocked = t
                 .after
                 .filter(|id| self.state.task(*id).is_ok_and(|p| p.status != Status::Done));
+            let waiting = self.state.waiting_on(t, now());
             let (state, fg, bg) = match t.status {
                 Status::Queued if active => ("Running", TEAL, TINT),
-                Status::Queued if blocked.is_some() => ("Waiting", AMBER, WARM),
+                Status::Queued if blocked.is_some() || waiting.is_some() => {
+                    ("Waiting", AMBER, WARM)
+                }
                 Status::Queued if next == Some(t.id) => ("Next", TEAL, TINT),
                 Status::Queued => ("Queued", MUTED, 0xeef1f0),
                 Status::Done => ("Done", TEAL, TINT),
@@ -452,6 +510,16 @@ impl Panel {
             };
             let detail = if let Some(id) = blocked {
                 format!("After #{id}")
+            } else if let Some(provider) = waiting {
+                format!(
+                    "Waiting for {} {}",
+                    provider.label(),
+                    if t.phase == crate::Phase::Review {
+                        "review"
+                    } else {
+                        "implementation"
+                    }
+                )
             } else if t.status == Status::Held {
                 t.note.lines().next().unwrap_or("Inspect task").to_owned()
             } else if t.status == Status::Done {
@@ -459,10 +527,12 @@ impl Panel {
                     .as_ref()
                     .map(|s| s.chars().take(8).collect())
                     .unwrap_or_default()
+            } else if let Some(provider) = t.provider() {
+                format!("{} · {}", provider.label(), t.phase.label())
             } else if active || !t.base.is_empty() {
                 t.phase.label().into()
             } else {
-                "".into()
+                t.implementer.label().to_owned()
             };
             let meta = format!(
                 "#{}  ·  {}{}",
@@ -605,36 +675,47 @@ impl Panel {
     }
 
     fn settings(&self, cx: &Context<Self>) -> Div {
-        let choice = |id: &'static str, name: &'static str, custom: bool| {
-            button(id, name, Act::Hours(custom), cx)
-                .selected(custom == self.custom)
-                .when(custom == self.custom, |b| {
+        let option = |id: &'static str, name: &'static str, selected: bool, act: Act| {
+            button(id, name, act, cx)
+                .selected(selected)
+                .when(selected, |b| {
                     b.bg(rgb(TINT))
                         .text_color(rgb(TEAL))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .child(icon(CHECK, 14., TEAL))
                 })
-                .when(custom != self.custom, |b| b.border_color(rgb(FIELD)))
+                .when(!selected, |b| b.border_color(rgb(FIELD)))
                 .child(name)
         };
         let limits = block()
             .p(px(21.))
-            .gap(px(16.))
+            .gap(px(13.))
+            .child(section("Implementer for new tasks"))
+            .child(row().flex_wrap().gap(px(10.))
+                .child(option("implement-claude", "Claude Code", self.implementer == Provider::Claude, Act::Implementer(Provider::Claude)))
+                .child(option("implement-codex", "Codex", self.implementer == Provider::Codex, Act::Implementer(Provider::Codex))))
+            .child(hint("Codex reviews every change. Tasks already queued keep their implementer."))
+            .child(line())
+            .child(section("Usage limits"))
+            .child(row().max_w(px(386.)).items_start().gap(px(14.))
+                .child(field("Claude (% used)", &self.form.claude_limit, cx))
+                .child(field("Codex (% used)", &self.form.codex_limit, cx)))
+            .child(hint("Each provider waits at its limit and checks again after reset. A call in progress can exceed the limit."))
+            .child(line())
             .child(section("Daily schedule"))
             .child(row().flex_wrap().gap(px(10.))
-                .child(choice("always", "All hours", false))
-                .child(choice("hours", "Set hours", true)))
+                .child(option("always", "All hours", !self.custom, Act::Hours(false)))
+                .child(option("hours", "Set hours", self.custom, Act::Hours(true))))
             .when(self.custom, |s| {
-                s.child(row().items_start().gap(px(14.))
+                s.child(row().max_w(px(386.)).items_start().gap(px(14.))
                     .child(field("Start time", &self.form.start, cx))
                     .child(field("End time", &self.form.end, cx)))
-                    .child(hint("Use local 24-hour time. A range such as 22:00 to 07:00 runs overnight."))
             })
-            .child(hint("Keep the app or CLI worker open and the computer awake. Steps already in progress finish after the window closes."))
-            .child(line())
-            .child(section("Codex usage"))
-            .child(col().w(px(185.)).child(field("Stop at (% used)", &self.form.limit, cx)))
-            .child(hint("Shiftkiln checks before each model call. If any usage window reaches this limit, it waits for reset and checks again. An active call can cross the limit."))
-            .child(hint("Use a personal ChatGPT plan signed in with codex login. Your account’s credit settings still apply."))
+            .child(hint(if self.custom {
+                "Use local 24-hour time. Overnight hours are supported. Keep the app or worker running."
+            } else {
+                "Keep the app or worker running and your computer awake. Steps in progress can finish after hours."
+            }))
             .child(self.form_buttons("Save settings", cx));
         let projects = self.state.projects.iter().map(|p| {
             col()
@@ -723,9 +804,21 @@ impl Panel {
                 s.child(field("Build on task (optional)", &self.form.after, cx))
                     .child(small("Enter an earlier task number to start from its approved commit."))
             })
-            .child(hint("Codex can read your project and send context to OpenAI. Changes stay on a local task branch until you merge them."))
+            .child(hint(match self.implementer {
+                Provider::Claude => "Claude implements and Codex reviews. Task and project context may be sent to Anthropic and OpenAI.",
+                Provider::Codex => "Codex implements and reviews in separate sessions. Task and project context may be sent to OpenAI.",
+            }))
             .child(self.form_buttons("Add to queue", cx));
-        col().gap(px(20.)).child(heading("New task")).child(form)
+        let selected = self.state.implementer;
+        col().gap(px(20.)).child(heading("New task"))
+            .when(self.implementer != selected, |s| {
+                let adopt = format!("Use {} for this draft", selected.label());
+                s.child(col().p(px(15.)).gap(px(9.)).bg(rgb(WARM)).rounded(px(9.))
+                    .child(label(format!("This draft uses {}. New tasks now use {}. Confirm the change before submitting.", self.implementer.label(), selected.label()),14.,AMBER))
+                    .child(row().child(button("adopt-implementer", adopt.clone(), Act::Implementer(selected), cx)
+                        .bg(rgb(WHITE)).border_color(rgb(FIELD)).child(adopt))))
+            })
+            .child(form)
     }
 
     fn detail(&self, id: u64, cx: &Context<Self>) -> Div {
@@ -749,7 +842,11 @@ impl Panel {
                 id,
                 if active { "Running" } else { t.status.label() }
             )))
-            .child(heading(t.title.clone()));
+            .child(heading(t.title.clone()))
+            .child(hint(format!(
+                "{} implements  ·  Codex reviews",
+                t.implementer.label()
+            )));
         let mut main = block().p(px(20.)).gap(px(13.));
         if t.prompt != t.title {
             main = main.child(hint(t.prompt.clone()));
@@ -926,7 +1023,12 @@ impl Render for Panel {
             Screen::Add => self.add(cx),
             Screen::Detail(id) => self.detail(id, cx),
         };
-        let flash = self.error.as_ref().or(self.notice.as_ref());
+        let flash = if self.screen == Screen::Add && self.implementer != self.state.implementer {
+            // The draft has a dedicated prompt to confirm the new recipient.
+            None
+        } else {
+            self.error.as_ref().or(self.notice.as_ref())
+        };
         let pad = if narrow {
             16.
         } else if width < 906. {
@@ -1006,7 +1108,7 @@ impl Render for Panel {
                 cx.listener(|p, _: &Activity, w, cx| p.act(Act::Go(Screen::Activity), w, cx)),
             )
             .on_action(cx.listener(|p, _: &Submit, w, cx| p.act(Act::Save, w, cx)))
-            .on_action(cx.listener(|p, _: &Refresh, w, cx| p.act(Act::Refresh, w, cx)))
+            .on_action(cx.listener(|p, _: &Refresh, w, cx| p.act(Act::Refresh(None), w, cx)))
             .child(self.navigation(collapsed, cx))
             .child(body)
             .into_any_element()

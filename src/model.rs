@@ -156,9 +156,27 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
+    /// Pin the recipient of the task text and repository when the owner queues it.
+    pub implementer: Provider,
     pub project: Project,
     pub title: String,
     pub prompt: String,
@@ -187,6 +205,22 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn provider(&self) -> Option<Provider> {
+        match self.phase {
+            Phase::Implement => Some(self.implementer),
+            Phase::Review => Some(Provider::Codex),
+            _ => None,
+        }
+    }
+    // Avoid creating idle worktrees when an implementer is known to be unavailable.
+    fn required_provider(&self) -> Option<Provider> {
+        if self.phase == Phase::Prepare {
+            Some(self.implementer)
+        } else {
+            self.provider()
+        }
+    }
+
     pub fn branch(&self) -> String {
         format!("shiftkiln/task-{}", self.id)
     }
@@ -209,7 +243,7 @@ pub struct Event {
     pub message: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub checked_at: i64,
     pub windows: Vec<Meter>,
@@ -221,7 +255,7 @@ impl Usage {
     pub fn wait_until(&self, limit: u8, at: i64) -> Result<Option<i64>> {
         ensure!(
             !self.windows.is_empty(),
-            "No usage windows. Check your Codex login and refresh usage."
+            "No usage windows. Check your login and refresh usage."
         );
         let mut reset = None;
         for w in &self.windows {
@@ -246,34 +280,88 @@ pub struct Recheck {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Quota {
+    pub limit: u8,
+    pub usage: Option<Usage>,
+    pub blocker: Option<String>,
+    pub recheck: Option<Recheck>,
+}
+
+impl Default for Quota {
+    fn default() -> Self {
+        Self {
+            limit: 85,
+            usage: None,
+            blocker: None,
+            recheck: None,
+        }
+    }
+}
+
+enum Gate {
+    Ready,
+    Wait(i64, String),
+    Blocked(String),
+}
+
+impl Quota {
+    fn gate(&self, at: i64) -> Gate {
+        if let Some(reason) = &self.blocker {
+            return Gate::Blocked(reason.clone());
+        }
+        if let Some(retry) = &self.recheck
+            && retry.at > at
+        {
+            return Gate::Wait(retry.at, "Awaiting fresh usage".into());
+        }
+        let Some(usage) = &self.usage else {
+            return Gate::Ready;
+        };
+        match usage.wait_until(self.limit, at) {
+            Ok(None) => Gate::Ready,
+            Err(e) => Gate::Blocked(e.to_string()),
+            Ok(Some(end)) => {
+                let reached = usage
+                    .windows
+                    .iter()
+                    .filter(|m| m.used >= self.limit && m.resets_at.is_some_and(|t| t > at))
+                    .map(|m| format!("{} at {}%", m.name, m.used))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Gate::Wait(end, reached)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
     pub version: u32,
     pub paused: bool,
     pub schedule: Option<Schedule>,
-    pub limit: u8,
+    pub implementer: Provider,
+    // Keep Codex's original on-disk field names when upgrading a v1 queue.
+    #[serde(flatten)]
+    pub codex: Quota,
+    pub claude: Quota,
     pub projects: Vec<Project>,
     pub tasks: Vec<Task>,
     pub active: Option<Active>,
-    pub usage: Option<Usage>,
-    pub blocker: Option<String>,
-    #[serde(default)]
-    pub recheck: Option<Recheck>,
     pub events: Vec<Event>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             paused: true,
             schedule: None,
-            limit: 85,
+            implementer: Provider::Codex,
+            codex: Quota::default(),
+            claude: Quota::default(),
             projects: vec![],
             tasks: vec![],
             active: None,
-            usage: None,
-            blocker: None,
-            recheck: None,
             events: vec![],
         }
     }
@@ -316,22 +404,91 @@ pub struct Overview {
     pub reason: String,
     pub next_at: Option<i64>,
     pub task_id: Option<u64>,
+    pub provider: Option<Provider>,
     pub worker_online: bool,
 }
 
+/// Editable settings are separate from the provider's latest readings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preferences {
+    pub implementer: Provider,
+    pub codex_limit: u8,
+    pub claude_limit: u8,
+    pub schedule: Option<Schedule>,
+}
+
 impl State {
+    pub fn preferences(&self) -> Preferences {
+        Preferences {
+            implementer: self.implementer,
+            codex_limit: self.codex.limit,
+            claude_limit: self.claude.limit,
+            schedule: self.schedule.clone(),
+        }
+    }
+
+    pub fn quota(&self, provider: Provider) -> &Quota {
+        match provider {
+            Provider::Codex => &self.codex,
+            Provider::Claude => &self.claude,
+        }
+    }
+    pub(crate) fn quota_mut(&mut self, provider: Provider) -> &mut Quota {
+        match provider {
+            Provider::Codex => &mut self.codex,
+            Provider::Claude => &mut self.claude,
+        }
+    }
+
+    pub fn uses_claude(&self) -> bool {
+        self.implementer == Provider::Claude
+            || self.tasks.iter().any(|t| {
+                t.implementer == Provider::Claude
+                    && matches!(t.status, Status::Queued | Status::Held)
+            })
+    }
     pub fn task(&self, id: u64) -> Result<&Task> {
         self.tasks
             .iter()
             .find(|t| t.id == id)
             .context("No task with this ID")
     }
-    pub fn next(&self) -> Option<&Task> {
-        self.tasks.iter().find(|t| {
-            t.status == Status::Queued
-                && t.after
-                    .is_none_or(|id| self.task(id).is_ok_and(|p| p.status == Status::Done))
-        })
+    fn eligible(&self, task: &Task) -> bool {
+        task.status == Status::Queued
+            && task
+                .after
+                .is_none_or(|id| self.task(id).is_ok_and(|p| p.status == Status::Done))
+    }
+
+    /// A pause or unfinished dependency is distinct from a provider wait.
+    pub fn waiting_on(&self, task: &Task, at: i64) -> Option<Provider> {
+        if self.is_active(task.id) || !self.eligible(task) {
+            return None;
+        }
+        let provider = task.required_provider()?;
+        (!matches!(self.quota(provider).gate(at), Gate::Ready)).then_some(provider)
+    }
+
+    /// Oldest ready task first. An unavailable provider must not stall
+    /// independent tasks. With no ready task, wake on the earliest known reset.
+    fn select(&self, at: i64) -> Option<(&Task, Gate)> {
+        let mut waiting = None;
+        let mut earliest = i64::MAX;
+        for task in self.tasks.iter().filter(|t| self.eligible(t)) {
+            let gate = task
+                .required_provider()
+                .map_or(Gate::Ready, |p| self.quota(p).gate(at));
+            match gate {
+                Gate::Ready => return Some((task, gate)),
+                Gate::Wait(end, _) if end < earliest => {
+                    earliest = end;
+                    waiting = Some((task, gate));
+                }
+                Gate::Blocked(_) if waiting.is_none() => waiting = Some((task, gate)),
+                _ => {}
+            }
+        }
+        waiting
     }
     pub fn is_active(&self, id: u64) -> bool {
         self.active.as_ref().is_some_and(|a| a.id == id)
@@ -355,17 +512,26 @@ impl State {
         });
     }
     pub fn overview(&self, online: bool, at: i64) -> Overview {
-        let next = self.next();
+        let next = self.select(at);
         let task_id = self
             .active
             .as_ref()
             .map(|a| a.id)
-            .or_else(|| next.map(|t| t.id));
+            .or_else(|| next.as_ref().map(|(t, _)| t.id));
+        let provider = if let Some(a) = &self.active {
+            self.task(a.id).ok().and_then(Task::provider)
+        } else {
+            next.as_ref().and_then(|(task, gate)| match gate {
+                Gate::Ready => task.provider(),
+                _ => task.required_provider(),
+            })
+        };
         let report = |mode, reason: String, next_at| Overview {
             mode,
             reason,
             next_at,
             task_id,
+            provider,
             worker_online: online,
         };
         if let Some(a) = &self.active {
@@ -392,15 +558,13 @@ impl State {
             } else {
                 a.phase.label()
             };
-            return report(Mode::Running, format!("{step} · #{}", a.id), None);
+            let name = provider.map_or(String::new(), |p| format!("{} · ", p.label()));
+            return report(Mode::Running, format!("{name}{step} · #{}", a.id), None);
         }
         if self.paused {
             return report(Mode::Paused, "Resume to allow new steps.".into(), None);
         }
-        if let Some(reason) = &self.blocker {
-            return report(Mode::Blocked, reason.clone(), None);
-        }
-        let Some(task) = next else {
+        let Some((task, gate)) = next else {
             if self
                 .tasks
                 .iter()
@@ -414,49 +578,24 @@ impl State {
             }
             return report(Mode::Idle, "The queue is empty.".into(), None);
         };
-        let mut open = self.schedule.as_ref().and_then(|s| s.next_open(at));
-        if task.phase.uses_model()
-            && let Some(retry) = &self.recheck
-            && retry.at > at
-        {
-            let wake = self
-                .schedule
-                .as_ref()
-                .and_then(|s| s.next_open(retry.at))
-                .unwrap_or(retry.at);
-            return report(
-                Mode::Limited,
-                format!("Awaiting fresh usage. Recheck {}.", local_time(wake)),
-                Some(wake),
-            );
-        }
-        if task.phase.uses_model()
-            && let Some(u) = &self.usage
-        {
-            match u.wait_until(self.limit, at) {
-                Err(e) => return report(Mode::Blocked, e.to_string(), None),
-                Ok(Some(end)) => {
-                    if let Some(s) = &self.schedule {
-                        open = s.next_open(end);
-                    }
-                    let wake = open.unwrap_or(end);
-                    let reached = u
-                        .windows
-                        .iter()
-                        .filter(|m| m.used >= self.limit && m.resets_at.is_some_and(|t| t > at))
-                        .map(|m| format!("{} at {}%", m.name, m.used))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    return report(
-                        Mode::Limited,
-                        format!("{reached} · Next check {}", local_time(wake)),
-                        Some(wake),
-                    );
-                }
-                Ok(None) => {}
+        let name = provider.map_or(String::new(), |p| format!("{} · ", p.label()));
+        match gate {
+            Gate::Blocked(reason) => return report(Mode::Blocked, format!("{name}{reason}"), None),
+            Gate::Wait(end, reason) => {
+                let wake = self
+                    .schedule
+                    .as_ref()
+                    .and_then(|s| s.next_open(end))
+                    .unwrap_or(end);
+                return report(
+                    Mode::Limited,
+                    format!("{name}{reason} · Next check {}", local_time(wake)),
+                    Some(wake),
+                );
             }
+            Gate::Ready => {}
         }
-        if let Some(t) = open {
+        if let Some(t) = self.schedule.as_ref().and_then(|s| s.next_open(at)) {
             return report(
                 Mode::Scheduled,
                 format!("Next window opens {}.", local_time(t)),
@@ -472,7 +611,7 @@ impl State {
         }
         report(
             Mode::Ready,
-            format!("{} · #{}", task.phase.label(), task.id),
+            format!("{name}{} · #{}", task.phase.label(), task.id),
             None,
         )
     }

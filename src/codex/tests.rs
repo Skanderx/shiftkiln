@@ -237,13 +237,18 @@ fn deadline_covers_a_descendant_holding_a_pipe() {
     let mut cmd = Command::new("/bin/sh");
     cmd.current_dir(dir.path())
         .args(["-c", "(sleep 0.5 && touch leaked) & wait"]);
-    let error = exchange(cmd, Duration::from_millis(150), |_, mut stdout| {
-        std::io::copy(&mut stdout, &mut std::io::sink())?;
-        Ok(())
-    })
+    let error = exchange(
+        Provider::Codex,
+        cmd,
+        Duration::from_millis(150),
+        |_, mut stdout| {
+            std::io::copy(&mut stdout, &mut std::io::sink())?;
+            Ok(())
+        },
+    )
     .unwrap_err();
     assert!(error.to_string().contains("timed out"));
-    thread::sleep(Duration::from_millis(550));
+    std::thread::sleep(Duration::from_millis(550));
     assert!(!dir.path().join("leaked").exists());
 }
 

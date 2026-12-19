@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
-use shiftkiln::{Schedule, State, Status, Store, Task, Worker, local_time, now};
+use shiftkiln::{Provider, Schedule, State, Status, Store, Task, Worker, local_time, now};
 use std::{
     io::{self, Read},
     path::PathBuf,
@@ -54,6 +54,9 @@ enum Action {
         /// Start from the approved commit of another task in this repository.
         #[arg(long)]
         after: Option<u64>,
+        /// Reject the task if the selected implementer differs from this provider.
+        #[arg(long)]
+        expect_implementer: Option<Provider>,
     },
     /// Show the worker, queue, schedule and last measured usage.
     Status,
@@ -67,13 +70,20 @@ enum Action {
     Resume,
     /// Set the daily local work window (22:00-07:00) or allow all hours (off).
     Schedule { range: String },
-    /// Stop starting model calls when any usage window reaches this percent used.
+    /// Choose who implements future tasks. Codex reviews every task.
+    Implementer { provider: Provider },
+    /// Stop starting calls to a provider at this percentage used.
     Limit {
+        #[arg(long, value_enum, default_value = "codex")]
+        provider: Provider,
         #[arg(value_parser = clap::value_parser!(u8).range(1..=100))]
         percent: u8,
     },
-    /// Ask the installed Codex CLI for current usage without starting a model.
-    Usage,
+    /// Ask one provider's installed CLI for usage without starting a model.
+    Usage {
+        #[arg(long, value_enum, default_value = "codex")]
+        provider: Provider,
+    },
     /// Requeue held work. A new note requests a fresh implementation and checks.
     Retry {
         id: u64,
@@ -102,6 +112,7 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
 fn summary(t: &Task, s: &State) -> serde_json::Value {
     json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
+        "implementer":t.implementer,"reviewer":Provider::Codex,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
         "phase":t.phase,"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
 
@@ -119,28 +130,39 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         counts(Status::Held),
         counts(Status::Done),
     );
-    let usage = usage_text(&s);
+    let mut usage = usage_text(&s, Provider::Codex);
+    if s.uses_claude() {
+        usage = format!("{}\n{usage}", usage_text(&s, Provider::Claude));
+    }
     let hours = s
         .schedule
         .as_ref()
         .map_or_else(|| "All hours".into(), Schedule::label);
     let worker = if v.worker_online { "online" } else { "offline" };
     let msg = format!(
-        "{} · {}\nWorker {worker} · {hours} local · Limit {}% used\n{usage}\n{queued} queued · {held} held · {done} done",
+        "{} · {}\nWorker {worker} · {hours} local\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held · {done} done",
         v.mode.label(),
         v.reason,
-        s.limit
+        s.implementer.label()
     );
     emit(
         as_json,
-        &json!({"version":s.version,"worker":v,"paused":s.paused,"limit":s.limit,"schedule":s.schedule,
-        "usage":s.usage,"queued":queued,"held":held,"done":done,"active":s.active,"projects":s.projects}),
+        &json!({"version":s.version,"worker":v,"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
+        "implementer":s.implementer,"reviewer":Provider::Codex,
+        "providers":{"codex":s.codex,"claude":s.claude},
+        "usage":s.codex.usage,"queued":queued,"held":held,"done":done,"active":s.active,"projects":s.projects}),
         msg,
     )
 }
-fn usage_text(s: &State) -> String {
-    let Some(u) = &s.usage else {
-        return "Usage unknown · run shiftkiln usage".into();
+fn usage_text(s: &State, provider: Provider) -> String {
+    let quota = s.quota(provider);
+    let name = provider.label();
+    let limit = quota.limit;
+    let Some(u) = &quota.usage else {
+        return format!(
+            "{name} · {limit}% limit · run shiftkiln usage --provider {}",
+            name.to_ascii_lowercase()
+        );
     };
     let rows = u
         .windows
@@ -154,7 +176,10 @@ fn usage_text(s: &State) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("Codex · measured {}\n{rows}", local_time(u.checked_at))
+    format!(
+        "{name} · {limit}% limit · measured {}\n{rows}",
+        local_time(u.checked_at)
+    )
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -179,6 +204,7 @@ fn execute(cli: Cli) -> Result<()> {
             prompt,
             key,
             after,
+            expect_implementer,
             repo,
         } => {
             let details = match prompt.as_deref() {
@@ -191,16 +217,24 @@ fn execute(cli: Cli) -> Result<()> {
                 Some(text) => text.into(),
                 None => title.clone(),
             };
-            let t = store.enqueue(repo.as_deref(), &title, &details, key.as_deref(), after)?;
+            let t = store.enqueue_checked(
+                repo.as_deref(),
+                &title,
+                &details,
+                key.as_deref(),
+                after,
+                expect_implementer,
+            )?;
             let s = store.read()?;
             emit(
                 j,
                 &summary(&t, &s),
                 format!(
-                    "#{} · {} · {}\n{}",
+                    "#{} · {} · {} · {} implements · Codex reviews\n{}",
                     t.id,
                     t.status.label(),
                     t.title,
+                    t.implementer.label(),
                     s.overview(store.online()?, now()).reason
                 ),
             )
@@ -215,10 +249,14 @@ fn execute(cli: Cli) -> Result<()> {
                 } else {
                     t.status.label()
                 };
+                let wait = s
+                    .waiting_on(t, now())
+                    .map_or(String::new(), |p| format!(" · Waiting for {}", p.label()));
                 lines.push(format!(
-                    "#{}  {state:<10} {:<12} {} · {}",
+                    "#{}  {state:<10} {:<12} {} implements · {} · {}{wait}",
                     t.id,
                     t.phase.label(),
+                    t.implementer.label(),
                     t.project.name(),
                     t.title
                 ))
@@ -255,6 +293,7 @@ fn execute(cli: Cli) -> Result<()> {
                     t.attempts,
                     if t.attempts == 1 { "call" } else { "calls" }
                 ),
+                format!("{} implements · Codex reviews", t.implementer.label()),
                 t.prompt.clone(),
                 format!(
                     "Branch {}\nWorktree {}\nCheck logs {}",
@@ -263,6 +302,9 @@ fn execute(cli: Cli) -> Result<()> {
                     logs.display()
                 ),
             ];
+            if let Some(provider) = s.waiting_on(t, now()) {
+                lines.push(format!("Waiting for {} usage", provider.label()));
+            }
             if !t.base.is_empty() {
                 lines.push(format!("Base {}", t.base));
             } else if let Some(base) = &t.source_commit {
@@ -296,6 +338,7 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &json!({
                     "task":task,
+                    "reviewer":Provider::Codex, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
                     "active":s.active.as_ref().filter(|a| a.id == id),
                     "events":events,
                     "branch":t.branch(),
@@ -321,13 +364,21 @@ fn execute(cli: Cli) -> Result<()> {
             })?;
             status(&store, j)
         }
-        Action::Limit { percent } => {
-            store.set_limit(percent)?;
+        Action::Implementer { provider } => {
+            store.set_implementer(provider)?;
             status(&store, j)
         }
-        Action::Usage => {
-            let u = store.refresh()?;
-            emit(j, &u, usage_text(&store.read()?))
+        Action::Limit { provider, percent } => {
+            store.set_provider_limit(provider, percent)?;
+            status(&store, j)
+        }
+        Action::Usage { provider } => {
+            let u = store.refresh(provider)?;
+            emit(
+                j,
+                &json!({"provider":provider,"checked_at":u.checked_at,"windows":u.windows}),
+                usage_text(&store.read()?, provider),
+            )
         }
         Action::Retry { id, note } => {
             let t = store.retry(id, &note)?;

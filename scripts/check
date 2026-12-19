@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local checks and public CI use the same offline provider fixture.
+# Local checks and public CI use the same offline provider fixtures.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check

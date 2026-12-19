@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_base::test_support;
 use serde_json::json;
-use shiftkiln::{Store, desktop, now};
+use shiftkiln::{Provider, Store, desktop, now};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -151,16 +151,24 @@ fn main() -> Result<()> {
         ui.shot("repository")?;
         ui.key("escape")?;
         ui.click("settings")?;
+        ui.click("implement-claude")?;
+        ui.click("implement-codex")?;
+        ui.click("implement-claude")?;
         ui.click("hours")?;
         ui.shot("settings")?;
         store.set_limit(72)?;
         ui.key("cmd-enter")?;
         ensure!(store.read()?.schedule.is_some(), "Schedule was not saved");
         ensure!(
-            store.read()?.limit == 72,
+            store.read()?.codex.limit == 72,
             "Settings lost a concurrent CLI edit"
         );
+        ensure!(
+            store.read()?.implementer == Provider::Claude,
+            "Claude was not selected"
+        );
         store.set_limit(85)?;
+        store.set_provider_limit(Provider::Claude, 80)?;
     }
     store.register(&repository, "cargo test", Some("cargo fmt --check"))?;
     for title in [
@@ -181,6 +189,7 @@ fn main() -> Result<()> {
     let state = store.home().join("queue.json");
     let mut fixture = serde_json::to_value(store.read()?)?;
     fixture["usage"] = json!({"checked_at":now(),"windows":[{"name":"5h","used":68,"resets_at":now()+7100},{"name":"7d","used":42,"resets_at":now()+265000}]});
+    fixture["claude"]["usage"] = json!({"checked_at":now(),"windows":[{"name":"5h","used":36,"resets_at":now()+10600},{"name":"7d","used":59,"resets_at":now()+357600}]});
     fixture["tasks"][3]["status"] = "held".into();
     fixture["tasks"][3]["note"] =
         "Quick check failed. The empty state still flashes on launch.".into();
@@ -189,6 +198,8 @@ fn main() -> Result<()> {
     fs::write(&state, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1072., 736., &out)?;
     ui.shot("queue")?;
+    ui.click("refresh-claude")?;
+    ui.click("refresh-codex")?;
     ui.click("pause")?;
     ensure!(!store.read()?.paused, "Resume failed");
     ui.click("pause")?;
@@ -218,9 +229,39 @@ fn main() -> Result<()> {
     ensure!(store.read()?.tasks.len() == 6, "Keyboard submission failed");
     let saved = store.read()?;
     ensure!(
-        saved.task(6)?.title == "test" && saved.task(6)?.prompt == "pass",
+        saved.task(6)?.title == "test"
+            && saved.task(6)?.prompt == "pass"
+            && saved.task(6)?.implementer == Provider::Claude,
         "Tab should focus the instruction field"
     );
+    // A concurrent agent changing the default must not change the recipient
+    // of an open task form without explicit confirmation, even on repeated ⌘N.
+    ui.key("cmd-n")?;
+    ui.key("a")?;
+    store.set_implementer(Provider::Codex)?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.len() == 6,
+        "Draft changed provider silently"
+    );
+    ui.key("cmd-n")?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.len() == 6,
+        "Reopening a draft changed its implementer"
+    );
+    ui.shot("provider-changed")?;
+    ui.click("adopt-implementer")?;
+    ui.key("cmd-enter")?;
+    if store.read()?.tasks.len() != 7 {
+        ui.shot("failed-submit")?;
+    }
+    ensure!(
+        store.read()?.task(7)?.implementer == Provider::Codex,
+        "Could not confirm provider change"
+    );
+    store.cancel(7)?;
+    store.set_implementer(Provider::Claude)?;
     ui.click(("task", 1_u64))?;
     ui.click("cancel")?;
     ui.click("keep")?;
@@ -233,13 +274,39 @@ fn main() -> Result<()> {
     small.shot("compact-settings")?;
     let mut limited = serde_json::to_value(store.read()?)?;
     limited["paused"] = false.into();
-    limited["tasks"][1]["phase"] = "review".into();
+    for task in limited["tasks"].as_array_mut().unwrap() {
+        if task["status"] == "queued" {
+            task["phase"] = "review".into();
+        }
+    }
     limited["usage"]["windows"][0]["used"] = 86.into();
     fs::write(&state, serde_json::to_vec(&limited)?)?;
     let mut waiting = Screen::new(&store, 1072., 736., &out)?;
+    ensure!(store.read()?.overview(true, now()).mode == shiftkiln::Mode::Limited);
     waiting.shot("limited")?;
     waiting.click("pause")?;
     ensure!(store.read()?.paused, "Cannot pause a waiting queue");
+    let mut blocked = limited;
+    blocked["usage"]["windows"][0]["used"] = 36.into();
+    blocked["claude"]["blocker"] = "Sign in with claude auth login and retry usage.".into();
+    for task in blocked["tasks"].as_array_mut().unwrap() {
+        if task["status"] == "queued" {
+            task["phase"] = "implement".into();
+        }
+    }
+    fs::write(&state, serde_json::to_vec(&blocked)?)?;
+    let mut attention = Screen::new(&store, 1072., 736., &out)?;
+    attention.shot("blocked")?;
+    attention.click("pause")?;
+    ensure!(store.read()?.paused, "Cannot pause a blocked queue");
+    fs::write(&state, serde_json::to_vec(&blocked)?)?;
+    let mut retry = Screen::new(&store, 1072., 736., &out)?;
+    retry.click("retry-usage")?;
+    let saved = store.read()?;
+    ensure!(
+        !saved.paused && saved.claude.blocker.is_none(),
+        "Retry did not clear a Claude hold"
+    );
     println!("Native task controls verified");
     Ok(())
 }

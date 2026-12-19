@@ -1,22 +1,24 @@
 # Shiftkiln
 
-A local coding task queue with a native [GPUI](https://github.com/zed-industries/gpui) app for macOS and a small Rust CLI for macOS and Linux. Set work hours and a Codex usage threshold. Queue tasks yourself or let an agent submit them. Review the resulting Git branches when you’re ready.
+A local coding task queue with a native [GPUI](https://github.com/zed-industries/gpui) app for macOS and a small Rust CLI for macOS and Linux. Choose Claude Code or Codex to implement tasks. Set work hours and a separate usage limit for each provider. Submit work yourself or let an agent queue it through the CLI.
 
-![Shiftkiln showing a paused queue, the next three tasks, a held task and two usage windows. The example uses fictional data.](docs/queue.png)
+![Shiftkiln showing a paused queue, the next three tasks, a held task and separate session and weekly meters for Claude and Codex. The example uses fictional data.](docs/queue.png)
 
 <!-- Task flow, safety invariants and default policy from src/worker.rs, src/model.rs and src/worktree.rs -->
 
-Each task starts in a separate Git worktree. Codex implements the change, your checks run, and a fresh read-only Codex session reviews the staged diff. Shiftkiln commits only the tree that passed those steps. You decide what to merge or push.
+Each task starts in a separate Git worktree. Your chosen CLI implements the change and handles any revision. Your local checks run before a fresh read-only Codex session reviews the staged diff. Shiftkiln commits only the tree that passed those steps. You decide what to merge or push.
 
 **Before you start**
 
-Use only trusted local repositories and tasks. **Checks run with your user permissions** and may execute code changed by a model. Codex sends prompts and project context to OpenAI. Read the [trust and usage guide](docs/provider.md) before connecting private work.
+Use only trusted local repositories and tasks. **Checks run with your user permissions** and may execute code changed by a model. Codex can send task and project context to OpenAI. Choosing Claude also shares context with Anthropic. Read the [trust and usage guide](docs/provider.md) before connecting private work.
 
 ## Install
 
-<!-- Build requirements from Cargo.toml, scripts/package-macos, scripts/install-macos and src/codex.rs -->
+<!-- Build requirements from Cargo.toml, scripts/package-macos, scripts/install-macos, src/codex.rs and src/claude.rs -->
 
-You need Git 2.36 or newer, [Rust](https://rustup.rs/) 1.100 or newer, and the official [Codex CLI](https://developers.openai.com/codex/cli/) with a personal ChatGPT subscription. The Mac app also needs Xcode with its command line tools and Metal. Install the CLI separately and sign in with `codex login`. Shiftkiln uses the CLI's file-backed login. It has no sign-in form, credential importer or API-key fallback.
+You need Git 2.36 or newer, [Rust](https://rustup.rs/) 1.100 or newer, and the official [Codex CLI](https://developers.openai.com/codex/cli/) with a personal ChatGPT subscription. The Mac app also needs Xcode with its command line tools and Metal. Sign in directly with `codex login`. Shiftkiln uses the CLI's file-backed login. Codex handles all independent reviews and is the default implementer on fresh installs.
+
+To use Claude for implementation, also install the official [Claude Code CLI](https://code.claude.com/docs/en/setup) and sign in with `claude auth login` using your own supported subscription. Each provider manages its own login. Shiftkiln ships neither CLI and has no credential importer or API-key fallback. Review the [integration conditions and tested versions](docs/provider.md) before use.
 
 ```sh
 git clone https://github.com/Skanderx/shiftkiln.git
@@ -29,7 +31,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. For an upgrade, quit the app, run `scripts/package-macos` and replace the old app with `target/Shiftkiln.app`. The existing CLI link and queue continue to work.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. For an upgrade, quit the app, run `scripts/package-macos` and replace the old app with `target/Shiftkiln.app`. The existing CLI link continues to work. Version 0.2 reads the previous queue and saves it in the new format on the next change. Update both clients together. Existing tasks stay with Codex.
 
 **CLI only**
 
@@ -43,16 +45,19 @@ The CLI builds without the desktop dependencies. Both front ends share a queue. 
 
 <!-- Defaults and actions from src/model.rs, src/main.rs and src/desktop/mod.rs -->
 
-The queue starts **paused**. In the app, click **Check usage**, connect a repository, enter the command that verifies it, then choose **New task**. Set work hours in **Settings** and click **Resume** when ready. Keep the app open or use `shiftkiln run` in a terminal. Only one worker can own a queue.
+The queue starts **paused**. In **Settings**, select **Claude Code** or **Codex** for new tasks, choose your usage limits and work hours, then save. Check usage in the sidebar, connect a repository and enter the command that verifies it. Choose **New task** and click **Resume** when ready. Keep the app open or use `shiftkiln run` in a terminal. Only one worker can own a queue.
 
-For a Rust repository, the same workflow in a terminal looks like this.
+These terminal commands use Claude for implementation and Codex for review in a Rust repository. For Codex alone, skip the three lines that mention Claude.
 
 ```sh
 cd /path/to/your/project
-shiftkiln usage
+shiftkiln usage --provider codex
+shiftkiln usage --provider claude
+shiftkiln limit 80 --provider claude
+shiftkiln implementer claude
 shiftkiln init . --check 'cargo test --locked' --quick 'cargo fmt --check'
 shiftkiln add 'Handle empty search results and add a regression test' --key search-empty-v1
-shiftkiln limit 85
+shiftkiln limit 85 --provider codex
 shiftkiln schedule 22:00-07:00
 shiftkiln resume
 shiftkiln run
@@ -62,10 +67,11 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 
 ## Run at your pace
 
-<!-- Admission, waits, recovery and checks implemented by src/worker.rs, src/check.rs, src/model.rs and src/codex.rs -->
+<!-- Admission, waits, recovery and checks implemented by src/worker.rs, src/check.rs, src/model.rs, src/codex.rs and src/claude.rs -->
 
 - **Pause** finishes the current step and persists across restarts. No new model call starts if you pause during a usage check.
-- **Usage** is the percentage *used* in each standard Codex window. At the default 85%, the worker waits if any measured window is at or above 85%. It checks again after the relevant reset and within your work hours. A fresh reading must permit the next model call.
+- **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. It needs a fresh reading before every implementation, revision and review.
+- **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a checked change waits for review. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
 - **A running call can cross the threshold.** This setting cannot enforce a hard spending cap. Other sessions share capacity and your provider's credit settings still apply. Missing or inconsistent readings stop new calls. See [provider behavior](docs/provider.md).
 - **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check and each model turn get 30 minutes each.
 - **Held** means the task needs attention. One automatic revision is allowed after a failed check or review. Further failures, unexpected changes and interrupted work stop that task. Other independent tasks can proceed. Open the task to see the reason, local logs, worktree and retry controls.
@@ -80,7 +86,9 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 | `shiftkiln list` · `shiftkiln show 1` | Find a task, inspect the branch, checks, review and recent events. |
 | `shiftkiln pause` · `shiftkiln resume` | Save or lift a manual pause. |
 | `shiftkiln schedule 09:00-17:00` · `shiftkiln schedule off` | Set one daily interval or permit all hours. |
-| `shiftkiln limit 80` · `shiftkiln usage` | Change the threshold or request current measurements. |
+| `shiftkiln implementer claude` · `shiftkiln implementer codex` | Choose the implementer for future tasks. Codex always reviews. |
+| `shiftkiln limit 80 --provider claude` | Set the threshold for one provider, from 1 to 100% used. Omit `--provider` for Codex. |
+| `shiftkiln usage --provider claude` · `shiftkiln usage --provider codex` | Check a subscription through its CLI. Plain `shiftkiln usage` checks Codex. |
 | `shiftkiln init . --check 'npm test'` | Register or update a repository for future tasks. |
 | `shiftkiln add 'Improve errors' --after 1` | Start from task 1’s approved commit once available. |
 | `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry the held step. |
@@ -91,7 +99,7 @@ An agent can use `--json`, a stable `--key` and a prompt on stdin. See the [agen
 
 <!-- Keyboard bindings from src/desktop/mod.rs::init -->
 
-On macOS use **⌘N** for a task, **⌘↩** to save, **⌘,** for settings, **⌘R** to check usage, **⌘1** for the queue, **⌘2** for activity and **Esc** to go back.
+On macOS use **⌘N** for a task, **⌘↩** to save, **⌘,** for settings, **⌘R** to refresh visible providers, **⌘1** for the queue, **⌘2** for activity and **Esc** to go back.
 
 ## Inspect a result
 
@@ -113,6 +121,6 @@ cargo run --locked --features desktop --bin shiftkiln-app
 cargo run --locked --features ui-tests --example verify-ui -- target/screens
 ```
 
-Tests require Python 3 and Git. They use temporary repositories and a fake provider. CI needs no Codex account or live model calls. The optional native check exercises mouse and keyboard input and renders fictional tasks offscreen.
+Tests require Python 3 and Git. They use temporary repositories and offline substitutes for both CLIs. CI needs no provider accounts or model calls. The optional native check exercises mouse and keyboard input and renders fictional tasks offscreen.
 
 Read the [implementation plan and design decisions](docs/plan.md). Contributions are welcome under the [MIT license](LICENSE).

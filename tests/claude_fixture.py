@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Offline Claude Code stand-in. Every response uses a fictional account."""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).resolve().parent
+args = sys.argv[1:]
+
+def note(name):
+    with (root / 'calls').open('a') as out:
+        print(name, file=out)
+
+def setting(key, default=""):
+    path = root / ('claude_' + key)
+    return path.read_text().strip() if path.is_file() else default
+
+def send(result, code=0):
+    print(json.dumps(result), flush=True)
+    sys.exit(code)
+
+def reset(key, seconds, short=False):
+    raw = setting(key, str(int(time.time()) + seconds))
+    if raw == "none":
+        return ""
+    if not raw.isdigit():
+        return " · resets " + raw
+    at = datetime.fromtimestamp(int(raw), tz=timezone.utc)
+    clock = at.strftime("%I:%M%p").lower().lstrip("0")
+    date = "" if short else f"{at.strftime('%b')} {at.day} at "
+    return f" · resets {date}{clock} (UTC)"
+
+assert not set(os.environ).intersection({
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'OPENAI_API_KEY',
+    'CODEX_HOME', 'GITHUB_TOKEN', 'CLAUDE_AGENT_SDK_VERSION',
+})
+mode = setting('mode', 'ok')
+if args == ['auth', 'status', '--json']:
+    note('claude-auth')
+    send({'loggedIn': True, 'authMethod': setting('auth', 'claude.ai'),
+          'subscriptionType': setting('plan', 'pro'), 'apiProvider': 'firstParty',
+          'email': 'private-account@example.com', 'orgId': 'private-org'})
+
+assert '--print' in args or '-p' in args
+for flag in ['--restricted', '--safe-mode', '--no-session-persistence', '--strict-mcp-config', '--no-chrome']:
+    assert flag in args, flag
+assert args[args.index('--output-format')+1] == 'json'
+assert args[args.index('--permission-mode')+1] == 'dontAsk'
+assert args[args.index('--permission-prompts')+1] == 'none'
+assert json.loads(args[args.index('--mcp-config')+1]) == {'mcpServers': {}}
+tools = args[args.index('--tools')+1]
+if args[-1] == '/usage':
+    assert tools == ''
+    note('claude-usage')
+    info = [
+        "You are currently using your subscription to power your Claude Code usage",
+        "Current session: " + setting('used','11') + "% used" + reset('reset', 7200, True),
+        "Current week (all models): " + setting('week','27') + "% used" + reset('week_reset', 4 * 86400),
+    ]
+    if mode == 'missing_week':
+        info.pop()
+    if mode == 'credits':
+        info[0] = 'You are currently using usage credits'
+    if mode == 'slow_usage':
+        (root / 'sampled').touch()
+        deadline = time.monotonic() + 10
+        while (root / 'wait').exists() and time.monotonic() < deadline:
+            time.sleep(.03)
+    send({'type':'result','subtype':'success','is_error':False,
+          'num_turns':1 if mode == 'model' else 0,
+          'local_command':'usage','duration_api_ms':0,
+          'total_cost_usd':1 if mode == 'charged' else 0,
+          'modelUsage':{},'result':'\n'.join(info)})
+note('claude-implement')
+allowed = {"Read", "Glob", "Grep", "Edit", "Write"}
+assert set(tools.split(',')) == allowed
+assert set(args[args.index('--allowedTools')+1].split(',')) == allowed
+assert args[args.index('--model')+1] == 'sonnet'
+prompt = sys.stdin.read()
+assert "fixture task" in prompt and "fixture task" not in " ".join(args)
+assert "private-check-marker" not in prompt
+if mode in ('hard', 'unconfirmed'):
+    if mode == 'hard':
+        (root / 'claude_used').write_text('100')
+    send({'type':'result', 'subtype':'success', 'is_error':True,
+          'api_error_status':429 if mode == 'hard' else None,
+          'result':"Quota refused" if mode == 'hard' else "You've hit your limit"}, 1)
+if mode == 'malformed':
+    print('private-invalid-output')
+    sys.exit(1)
+target = Path('example.txt')
+if mode == 'review_repair' and target.exists():
+    assert 'Review findings' in prompt
+if mode == 'fail_once' and not target.exists():
+    target.write_text('red')
+else:
+    if mode == 'fail_once':
+        assert 'Quick check failed' in prompt and 'file tools only' in prompt
+        assert 'Reproduce the failure locally' not in prompt
+    with target.open("a") as out:
+        out.write("green\n")
+send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
+      'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
+      'permission_denials':['private-denial'] if mode == 'denied' else [],
+      'result':'Implemented with the Claude Code CLI'})

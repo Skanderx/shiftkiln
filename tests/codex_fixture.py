@@ -94,7 +94,10 @@ elif role == "read-only":
         sys.exit(1)
     if mode == "review_edit":
         Path("example.txt").write_text("drift")
-    answer = json.dumps({"verdict":"revise" if mode=="revise" else "approve","summary":"Review findings"})
+    if mode == "revise_once":
+        (root / "mode").write_text("ok")
+        assert "Implemented with the Claude Code CLI" in prompt
+    answer = json.dumps({"verdict":"revise" if mode in ("revise", "revise_once") else "approve","summary":"Review findings"})
     if mode == "malformed":
         answer = "approved"
 else:

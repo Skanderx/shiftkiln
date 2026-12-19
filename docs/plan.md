@@ -1,6 +1,6 @@
 # Implementation plan
 
-The goal is one small local tool for a developer who wants to queue coding work, bound model usage, and return to inspectable changes. A single Rust library owns policy. The Mac desktop app and command line are clients of that library. One worker runs tasks in order, skipping those waiting for a prerequisite.
+The goal is one small local tool for a developer who wants to queue coding work, bound model usage, and return to inspectable changes. A single Rust library owns policy. The Mac desktop app and command line are clients of that library. One worker takes the oldest runnable task, skipping work that needs an unfinished prerequisite or an unavailable provider.
 
 ## What shaped the design
 
@@ -22,12 +22,19 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 1. **Define the local queue.** [Model](../src/model.rs) and [storage](../src/store.rs) keep the schedule, usage, active phase, tasks and recent events together. A separate worker lease allows concurrent status, pause and enqueue operations. Test concurrent submissions with the same idempotency key and conflicting settings edits.
 2. **Bound dispatch.** The [worker](../src/worker.rs) checks pause, schedule and quota before a model step, then checks eligibility again after the provider probe. Sleep while blocked. Exercise overnight windows, daylight saving changes, delayed readings, shutdown during a probe and automatic wake after reset.
 3. **Make progress verifiable.** Pin an independent task's base at submission. Start dependent work only from an approved commit. [Git operations](../src/worktree.rs) compare the working tree and index to the checked tree. [Local checks](../src/check.rs) have deadlines and bounded logs. Verify drift, empty revisions, unexpected branches, timeouts and interrupted commits.
-4. **Keep the provider boundary narrow.** The [Codex adapter](../src/codex.rs) reads account metadata and runs fresh implementation and review sessions through the installed executable. Reject unexpected identities, missing meters and invalid verdicts. Test with an [offline provider](../tests/codex_fixture.py) in real temporary Git repositories.
+4. **Keep the provider boundary narrow.** The [Claude adapter](../src/claude.rs) can implement and revise. The [Codex adapter](../src/codex.rs) can implement and always reviews in a separate session. Each uses the owner’s installed CLI. Reject unsupported identities, ambiguous meters, incomplete turns and invalid verdicts. Test with [offline Claude](../tests/claude_fixture.py) and [offline Codex](../tests/codex_fixture.py) in real temporary Git repositories.
 5. **Make both clients usable.** The [CLI](../src/main.rs) supports JSON, stdin and idempotent task submissions. The [desktop app](../src/desktop/mod.rs) exposes the next action, schedule, measured limits, waiting reasons, review results and task files. [Native checks](../examples/verify_ui.rs) exercise clicks, keyboard shortcuts, focus, empty states and compact windows.
 6. **Ship from the same checks.** [CI](../.github/workflows/check.yml) runs [scripts/check](../scripts/check) on Linux and macOS. The native Metal exercise is separate so hosted runners can build and test without a GPU. The [package script](../scripts/package-macos) builds a locally signed app with the same CLI.
 
+## Two-provider acceptance criteria
+
+- Pin the implementer at enqueue and keep it through retries, one permitted repair and changes to the default. Treat version 1 tasks as Codex tasks. Test duplicate keys and a default change while drafting.
+- Give each provider its own threshold, meter, stale-reading backoff and blocking reason. Serialize checks for a single provider while keeping pause and the other provider responsive. Test a delayed high reading against an overlapping worker.
+- Keep local checks outside the model and retain their evidence. If review must wait for Codex, resume at the checked tree. If the reviewer requests a repair, return the findings to the pinned implementer. No automatic fallback or account rotation.
+- Verify the [desktop](../examples/verify_ui.rs) at full and compact sizes with synthetic account data. Exercise the worker in [CLI tests](../tests/queue.rs) without real credentials. A live integration check is separate from public CI and can use subscription capacity.
+
 ## Boundaries
 
-There is no hosted service, account pool, automatic merge, unattended push, model-based scheduler or MCP listener. A daily schedule works while the app or worker is running. One threshold applies to every standard Codex usage window. A single worker makes each dispatch decision easy to explain.
+There is no hosted service, account pool, automatic merge, unattended push, model-based scheduler or MCP listener. A daily schedule works while the app or worker is running. A provider’s threshold applies to every recognized usage window for that provider. A single worker makes each dispatch decision easy to explain.
 
 Before adding concurrency or another provider, measure time per approved task, repeated failures on identical bases, calls made while blocked and time spent in checks. Keep prerequisite completion separate from completion of the requested outcome. A faster queue is only useful if the verified work is correct.
