@@ -3,7 +3,10 @@
 mod controls;
 mod panels;
 
-use crate::{Mode, Preferences, Provider, Schedule, State, Status, Store, Worker, local_time, now};
+use crate::{
+    Mode, Preferences, Provider, Schedule, State, Status, Store, Submission, Worker, local_time,
+    now,
+};
 use anyhow::{Context as _, Result, ensure};
 use controls::*;
 use gpui::{
@@ -113,6 +116,7 @@ enum Act {
     Browse,
     Project(usize),
     Hours(bool),
+    ShareHints(bool),
     Pick(Filter),
     Cancel(u64),
     Confirm(u64),
@@ -132,6 +136,7 @@ struct Form {
     quick: Entity<InputState>,
     title: Entity<InputState>,
     instructions: Entity<TextareaState>,
+    acceptance: Entity<TextareaState>,
     after: Entity<InputState>,
     retry: Entity<InputState>,
     start: Entity<InputState>,
@@ -141,15 +146,20 @@ struct Form {
 }
 impl Form {
     fn new(w: &mut Window, cx: &mut Context<Panel>) -> Self {
-        let instructions = cx.new(|cx| {
-            let mut input = TextareaState::new(w, cx)
-                .rows(5)
-                .placeholder("What should change? How will you know it works?");
-            input.set_accessibility(
-                InputAccessibility::new(None).with_label(Some("Instructions".into())),
-            );
-            input
-        });
+        let mut text = |name: &'static str, hint: &'static str, rows| {
+            cx.new(|cx| {
+                let mut input = TextareaState::new(w, cx).rows(rows).placeholder(hint);
+                input
+                    .set_accessibility(InputAccessibility::new(None).with_label(Some(name.into())));
+                input
+            })
+        };
+        let instructions = text("Task context", "What should change and why?", 3);
+        let acceptance = text(
+            "Acceptance criteria",
+            "How will you know the change works?",
+            2,
+        );
         let mut single = |name: &'static str, hint: &'static str| {
             cx.new(|cx| {
                 let mut input = InputState::new(w, cx).placeholder(hint);
@@ -165,10 +175,8 @@ impl Form {
             title: single("Task title", "Handle empty search results"),
             after: single("Build on task", "Task number"),
             instructions,
-            retry: single(
-                "Retry note",
-                "Describe the fix or leave blank to retry this step",
-            ),
+            acceptance,
+            retry: single("Retry note", "Add context for the implementer and reviewer"),
             start: single("Start time", "22:00"),
             end: single("End time", "07:00"),
             codex_limit: single("Codex usage limit (%)", "85"),
@@ -192,6 +200,7 @@ struct Panel {
     focus: FocusHandle,
     form: Form,
     custom: bool,
+    share_hints: bool,
     settings_start: Preferences,
     implementer: Provider,
     measurements: HashMap<Provider, Measurement>,
@@ -227,6 +236,7 @@ impl Panel {
             focus,
             form: Form::new(w, cx),
             custom: false,
+            share_hints: false,
             settings_start: State::default().preferences(),
             implementer: Provider::Codex,
             measurements: HashMap::new(),
@@ -344,6 +354,7 @@ impl Panel {
                 self.clear_task_form(w, cx);
             }
             if self.screen == Screen::Repository {
+                self.share_hints = false;
                 for f in [&self.form.path, &self.form.check, &self.form.quick] {
                     f.update(cx, |s, cx| s.set_value("", w, cx));
                 }
@@ -376,7 +387,12 @@ impl Panel {
                 }
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
-            Screen::Detail(_) => set(&self.form.retry, String::new()),
+            Screen::Detail(id) => {
+                set(&self.form.retry, String::new());
+                if self.state.task(id).is_ok_and(|t| t.blocker.is_some()) {
+                    self.form.retry.update(cx, |s, cx| s.focus(w, cx));
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -386,9 +402,9 @@ impl Panel {
         for f in [&self.form.title, &self.form.after] {
             f.update(cx, |s, cx| s.set_value("", w, cx));
         }
-        self.form
-            .instructions
-            .update(cx, |s, cx| s.set_value("", w, cx));
+        for f in [&self.form.instructions, &self.form.acceptance] {
+            f.update(cx, |s, cx| s.set_value("", w, cx));
+        }
     }
 
     fn browse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -462,15 +478,20 @@ impl Panel {
                 let path = value(&self.form.path);
                 ensure!(!path.is_empty(), "Choose a local Git repository.");
                 let quick = value(&self.form.quick);
-                let project = self.store.register(
+                let project = self.store.register_with_hints(
                     Path::new(&path),
                     &value(&self.form.check),
                     (!quick.is_empty()).then_some(&quick),
+                    self.share_hints,
                 )?;
                 self.project = Some(project.root);
                 self.read();
                 self.go(Screen::Add, w, cx);
-                self.notice = Some("Repository connected. Add your first task.".into());
+                self.notice = Some(if !quick.is_empty() && project.quick.is_none() {
+                    "Quick and full checks match. Running the full check once.".into()
+                } else {
+                    "Repository connected. Add a task.".into()
+                });
             }
             Screen::Add => {
                 let title = value(&self.form.title);
@@ -486,24 +507,35 @@ impl Panel {
                             .context("Enter an existing task number or leave it empty.")?,
                     )
                 };
-                let t = self.store.enqueue_checked(
-                    self.project.as_deref(),
-                    &title,
-                    if prompt.trim().is_empty() {
+                let criteria = self.form.acceptance.read(cx).value().trim().to_string();
+                let t = self.store.submit(Submission {
+                    repo: self.project.as_deref(),
+                    title: &title,
+                    prompt: if prompt.trim().is_empty() {
                         &title
                     } else {
                         &prompt
                     },
-                    None,
+                    acceptance: (!criteria.is_empty()).then_some(&criteria),
                     after,
-                    Some(self.implementer),
-                )?;
+                    expected: Some(self.implementer),
+                    ..Default::default()
+                })?;
                 self.filter = Filter::Current;
                 self.go(Screen::Queue, w, cx);
                 self.notice = Some(format!("Task #{} added to the queue.", t.id));
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn retry(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.store
+            .retry(id, self.form.retry.read(cx).value().as_str())?;
+        self.filter = Filter::Current;
+        self.go(Screen::Queue, w, cx);
+        self.notice = Some(format!("Task #{id} queued for retry."));
         Ok(())
     }
 
@@ -599,7 +631,17 @@ impl Panel {
                     self.refresh(Provider::Claude, cx);
                 }
             }
-            Act::Save => self.save(w, cx)?,
+            Act::Save => {
+                if let Screen::Detail(id) = self.screen
+                    && self.confirming.is_none()
+                    && self.state.task(id)?.status == Status::Held
+                    && !self.form.retry.read(cx).value().trim().is_empty()
+                {
+                    self.retry(id, w, cx)?;
+                } else {
+                    self.save(w, cx)?;
+                }
+            }
             Act::Browse => self.browse(w, cx),
             Act::Project(i) => {
                 let selected = &self
@@ -612,6 +654,7 @@ impl Panel {
                     ensure!(
                         self.form.title.read(cx).value().is_empty()
                             && self.form.instructions.read(cx).value().is_empty()
+                            && self.form.acceptance.read(cx).value().is_empty()
                             && self.form.after.read(cx).value().is_empty(),
                         "To switch repositories, cancel this draft first or clear its fields."
                     );
@@ -622,6 +665,7 @@ impl Panel {
                 }
             }
             Act::Hours(custom) => self.custom = custom,
+            Act::ShareHints(value) => self.share_hints = value,
             Act::Pick(filter) => {
                 self.filter = filter;
                 self.per_page = 30;
@@ -633,12 +677,7 @@ impl Panel {
                 self.go(Screen::Queue, w, cx);
                 self.notice = Some(format!("Cancelled task #{id}. Its files stay on disk."));
             }
-            Act::Retry(id) => {
-                self.store
-                    .retry(id, self.form.retry.read(cx).value().as_str())?;
-                self.filter = Filter::Current;
-                self.go(Screen::Queue, w, cx);
-            }
+            Act::Retry(id) => self.retry(id, w, cx)?,
             Act::Copy(id) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.state.task(id)?.branch()));
                 self.notice = Some("Branch name copied.".into());

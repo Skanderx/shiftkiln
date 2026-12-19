@@ -58,6 +58,8 @@ assert "--ephemeral" in sys.argv and "--json" in sys.argv
 assert "--dangerously-bypass-approvals-and-sandbox" not in sys.argv
 role = sys.argv[sys.argv.index("--sandbox")+1]
 prompt = sys.stdin.read()
+if (root / 'capture').exists():
+    (root / ('codex' + '-' + role + '.txt')).write_text(prompt)
 assert prompt.count("fixture task") == 1
 assert "private-check-marker" not in prompt
 send({"type":"thread.started","thread_id":"local"})
@@ -83,7 +85,7 @@ if role == "workspace-write":
             out.write("green\n")
     if mode == "wait_review":
         (root / "used").write_text("85")
-    answer = "Implemented the example"
+    answer = "BLOCKED\nChoose a platform." if mode == "blocked" else "Implemented the example"
 elif role == "read-only":
     note("review")
     assert "--output-schema" in sys.argv
@@ -98,9 +100,16 @@ elif role == "read-only":
         (root / "mode").write_text("ok")
         assert "Implemented with the Claude Code CLI" in prompt
     answer = json.dumps({"verdict":"revise" if mode in ("revise", "revise_once") else "approve","summary":"Review findings"})
+    if mode == "review_blocked":
+        answer = json.dumps({"verdict":"blocked","summary":"Missing a policy decision."})
     if mode == "malformed":
         answer = "approved"
 else:
     raise AssertionError("Unexpected permission mode")
 send({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":answer}})
-send({"type":"turn.completed","usage":{}})
+usage = {}
+if setting("tokens") == "yes":
+    usage = {"input_tokens":210, "cached_input_tokens":90, "output_tokens":42, "reasoning_output_tokens":13}
+if setting("tokens") == "bad":
+    usage = {"input_tokens":210, "output_tokens":"unavailable"}
+send({"type":"turn.completed","usage":usage})

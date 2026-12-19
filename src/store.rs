@@ -1,6 +1,6 @@
 use crate::{
-    Phase, Preferences, Project, Provider, Quota, Schedule, State, Status, Task, Usage, check, now,
-    worktree,
+    Phase, Preferences, Project, Provider, QUEUE_VERSION, Quota, Schedule, State, Status, Task,
+    Usage, check, now, worktree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -12,6 +12,19 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// Input shared by the desktop editor and the CLI. The queue owns the
+/// immutable copy used by all sessions for a task.
+#[derive(Default)]
+pub struct Submission<'a> {
+    pub repo: Option<&'a Path>,
+    pub title: &'a str,
+    pub prompt: &'a str,
+    pub acceptance: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub after: Option<u64>,
+    pub expected: Option<Provider>,
+}
+
 /// One local queue. Mutations take the short state lock. The worker takes a
 /// separate lease, so a long model call never prevents a pause or an enqueue.
 #[derive(Clone, Debug)]
@@ -20,27 +33,37 @@ pub struct Store {
 }
 
 /// Migrate on read and persist only on the next normal mutation. The bumped
-/// schema prevents an older worker from routing a Claude task to Codex.
+/// schema keeps old workers from dropping acceptance criteria or blockers.
 fn decode_state(bytes: &[u8]) -> Result<State> {
     #[derive(serde::Deserialize)]
     struct Version {
         version: u32,
     }
-    match serde_json::from_slice::<Version>(bytes)?.version {
+    let mut state: State = match serde_json::from_slice::<Version>(bytes)?.version {
         1 => {
             let mut old: serde_json::Value = serde_json::from_slice(bytes)?;
-            old["version"] = 2.into();
             old["implementer"] = "codex".into();
             old["claude"] = serde_json::to_value(Quota::default())?;
             for task in old["tasks"].as_array_mut().context("Missing tasks")? {
                 ensure!(task.is_object(), "Invalid legacy task");
                 task["implementer"] = "codex".into();
             }
-            Ok(serde_json::from_value(old)?)
+            serde_json::from_value(old)?
         }
-        2 => Ok(serde_json::from_slice(bytes)?),
+        2 => serde_json::from_slice(bytes)?,
+        QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
+    };
+    // Only a new registration can grant permission to share diagnostics.
+    for project in state
+        .projects
+        .iter_mut()
+        .chain(state.tasks.iter_mut().map(|t| &mut t.project))
+    {
+        project.share_check_hints = false;
     }
+    state.version = QUEUE_VERSION;
+    Ok(state)
 }
 
 impl Store {
@@ -162,10 +185,22 @@ impl Store {
         check_command: &str,
         quick: Option<&str>,
     ) -> Result<Project> {
-        check::validate(check_command)?;
-        if let Some(cmd) = quick {
-            check::validate(cmd)?;
-        }
+        self.register_with_hints(root, check_command, quick, false)
+    }
+
+    pub fn register_with_hints(
+        &self,
+        root: &Path,
+        check_command: &str,
+        quick: Option<&str>,
+        share_check_hints: bool,
+    ) -> Result<Project> {
+        let full = check::checked_args(check_command, None)?;
+        // A repeated command provides no extra evidence. Keep the full timeout.
+        let quick = match quick {
+            Some(cmd) if check::checked_args(cmd, None)? == full => None,
+            other => other,
+        };
         let root = worktree::root(root)?;
         ensure!(
             !self.home.starts_with(&root) && !root.starts_with(&self.home),
@@ -175,6 +210,7 @@ impl Store {
             root,
             check: check_command.trim().into(),
             quick: quick.map(|s| s.trim().into()),
+            share_check_hints,
         };
         self.update(|state| {
             state.projects.retain(|p| p.root != project.root);
@@ -206,6 +242,37 @@ impl Store {
         after: Option<u64>,
         expected: Option<Provider>,
     ) -> Result<Task> {
+        self.submit(Submission {
+            repo,
+            title,
+            prompt,
+            key,
+            after,
+            expected,
+            acceptance: None,
+        })
+    }
+
+    pub fn submit(&self, input: Submission<'_>) -> Result<Task> {
+        let Submission {
+            repo,
+            title,
+            prompt,
+            acceptance,
+            key,
+            after,
+            expected,
+        } = input;
+        let acceptance = acceptance.map(str::trim);
+        if let Some(criteria) = acceptance {
+            ensure!(
+                (1..=4096).contains(&criteria.len())
+                    && criteria
+                        .chars()
+                        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
+                "Use 1–4096 bytes of acceptance criteria, or omit the field"
+            );
+        }
         let check_provider = |actual| -> Result<()> {
             ensure!(
                 expected.is_none_or(|p| p == actual),
@@ -256,7 +323,10 @@ impl Store {
                     .find(|t| t.key.as_deref() == Some(k) && t.project.root == project.root)
             {
                 ensure!(
-                    t.title == title && t.prompt == prompt && t.after == after,
+                    t.title == title
+                        && t.prompt == prompt
+                        && t.acceptance.as_deref() == acceptance
+                        && t.after == after,
                     "That key belongs to a different task. Inspect it or use a new key."
                 );
                 check_provider(t.implementer)?;
@@ -280,6 +350,7 @@ impl Store {
                 project: project.clone(),
                 title: title.into(),
                 prompt: prompt.into(),
+                acceptance: acceptance.map(str::to_owned),
                 key: key.map(Into::into),
                 after,
                 status: Status::Queued,
@@ -296,10 +367,12 @@ impl Store {
                 local_failure: String::new(),
                 commit: None,
                 note: String::new(),
+                blocker: None,
                 implementation: String::new(),
                 review: String::new(),
                 feedback: String::new(),
                 guidance: String::new(),
+                previous_question: None,
                 revised: false,
                 interrupted: false,
             };
@@ -411,12 +484,14 @@ impl Store {
                     t.phase = Phase::Implement;
                 }
                 t.guidance = note.trim().into();
+                t.previous_question = t.blocker.take().map(|b| b.reason);
                 t.feedback.clear();
                 t.tree.clear();
                 t.review.clear();
             }
             t.revised = false;
             t.interrupted = false;
+            t.blocker = None;
             t.status = Status::Queued;
             t.updated_at = now();
             t.note = "Queued for retry".into();
@@ -446,6 +521,7 @@ impl Store {
                 "Only queued or held tasks can be cancelled"
             );
             t.updated_at = now();
+            t.blocker = None;
             t.status = Status::Cancelled;
             t.note = "Cancelled by user".into();
             Ok(t.clone())

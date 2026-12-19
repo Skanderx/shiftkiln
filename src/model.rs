@@ -3,7 +3,9 @@ use jiff::{Timestamp, Zoned, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, str::FromStr};
 
-use crate::Meter;
+use crate::{Event, Meter};
+
+pub(crate) const QUEUE_VERSION: u32 = 3;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -99,6 +101,8 @@ pub struct Project {
     pub root: PathBuf,
     pub check: String,
     pub quick: Option<String>,
+    #[serde(default)]
+    pub share_check_hints: bool,
 }
 impl Project {
     pub fn name(&self) -> String {
@@ -121,9 +125,6 @@ pub enum Phase {
     Commit,
 }
 impl Phase {
-    pub fn uses_model(self) -> bool {
-        matches!(self, Self::Implement | Self::Review)
-    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Prepare => "Prepare",
@@ -173,6 +174,12 @@ impl Provider {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentBlocker {
+    pub provider: Provider,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: u64,
     /// Pin the recipient of the task text and repository when the owner queues it.
@@ -180,6 +187,8 @@ pub struct Task {
     pub project: Project,
     pub title: String,
     pub prompt: String,
+    #[serde(default)]
+    pub acceptance: Option<String>,
     pub key: Option<String>,
     pub after: Option<u64>,
     pub status: Status,
@@ -195,22 +204,33 @@ pub struct Task {
     pub tree: String,
     pub commit: Option<String>,
     pub note: String,
+    #[serde(default)]
+    pub blocker: Option<AgentBlocker>,
     pub implementation: String,
     pub review: String,
     pub feedback: String,
     #[serde(default)]
     pub guidance: String,
+    /// Preserve the question behind a short owner answer across fresh sessions.
+    #[serde(default)]
+    pub previous_question: Option<String>,
     pub(crate) revised: bool,
     pub(crate) interrupted: bool,
 }
 
 impl Task {
-    pub fn provider(&self) -> Option<Provider> {
-        match self.phase {
-            Phase::Implement => Some(self.implementer),
-            Phase::Review => Some(Provider::Codex),
-            _ => None,
+    pub fn status_label(&self, active: bool) -> &'static str {
+        if active {
+            "Running"
+        } else if self.blocker.is_some() {
+            "Needs input"
+        } else {
+            self.status.label()
         }
+    }
+
+    pub fn provider(&self) -> Option<Provider> {
+        self.role().map(|role| role.provider)
     }
     // Avoid creating idle worktrees when an implementer is known to be unavailable.
     fn required_provider(&self) -> Option<Provider> {
@@ -232,15 +252,8 @@ pub struct Active {
     pub phase: Phase,
     pub since: i64,
     pub probing: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Event {
-    pub at: i64,
-    pub id: u64,
-    pub phase: Phase,
-    pub seconds: u64,
-    pub message: String,
+    #[serde(default)]
+    pub deadline_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +366,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: QUEUE_VERSION,
             paused: true,
             schedule: None,
             implementer: Provider::Codex,
@@ -493,24 +506,6 @@ impl State {
     pub fn is_active(&self, id: u64) -> bool {
         self.active.as_ref().is_some_and(|a| a.id == id)
     }
-    pub(crate) fn record(
-        &mut self,
-        id: u64,
-        phase: Phase,
-        seconds: u64,
-        message: impl Into<String>,
-    ) {
-        if self.events.len() >= 256 {
-            self.events.drain(..self.events.len() - 255);
-        }
-        self.events.push(Event {
-            at: now(),
-            id,
-            phase,
-            seconds,
-            message: message.into(),
-        });
-    }
     pub fn overview(&self, online: bool, at: i64) -> Overview {
         let next = self.select(at);
         let task_id = self
@@ -565,6 +560,13 @@ impl State {
             return report(Mode::Paused, "Resume to allow new steps.".into(), None);
         }
         let Some((task, gate)) = next else {
+            if let Some(t) = self.tasks.iter().find(|t| t.blocker.is_some()) {
+                return report(
+                    Mode::Attention,
+                    format!("Task #{} needs input. Open it in Held to reply.", t.id),
+                    None,
+                );
+            }
             if self
                 .tasks
                 .iter()

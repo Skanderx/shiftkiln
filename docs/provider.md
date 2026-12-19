@@ -51,6 +51,38 @@ OpenAI documents [local and open-source app-server authentication](https://learn
 
 The worker rejects empty changes, some common credential filenames and private-key headers. This is a limited accident check. Use a trusted secret scanner for sensitive projects. Git hooks are disabled for the worker’s own Git operations. Put required verification in the registered command. The worker supports ordinary UTF-8 Git checkouts with an initial commit, no submodules and all needed objects available locally.
 
+## What a session receives
+
+Each implementation or review sees the goal, any context and acceptance criteria, the registered command names and arguments, and the latest owner clarification with its question when available. Do not put secrets in command arguments. The worker gives each session a UTC start and deadline corresponding to the 30-minute process timeout. The clock starts after admission. Subscription percentages decide when to start work. They cannot tell a model how many tokens are left for this task.
+
+An implementation can finish with `BLOCKED` on the first line followed by the question, or `BLOCKED: reason`. The same marker in Markdown bold is accepted. Only the final response of a successful, complete turn is interpreted. A review can return the structured verdict `blocked`. Either path preserves changes and holds the current phase. The question itself cannot approve, run a check, or choose another provider. A note on retry sends the owner’s latest clarification through fresh implementation, checks and review. Review still requires the checked Git tree and a separate affirmative verdict.
+
+**Local measurements.** Activity summarizes up to 256 recorded steps. For [Claude Code](https://code.claude.com/docs/en/agent-sdk/cost-tracking), Shiftkiln adds the uncached, cache-read and cache-creation input counts across the models in `modelUsage`. For [Codex](https://learn.chatgpt.com/docs/non-interactive-mode), it reads the input and output totals on `turn.completed` without adding cached or reasoning subtotals again. Missing or malformed counts leave that attempt unreported. Counts describe the work the CLI reported and can include cached tokens. They carry no estimate of billing, plan consumption or remaining quota. No extra model call is made to calculate them.
+
+## Check hints
+
+Registration accepts one executable plus arguments per check. The worker detects missing absolute executables and checks its own PATH for bare program names before implementation. Repository-relative scripts can be created by the task itself. A missing tool, launch error, timeout or signal holds the step for inspection. A normal nonzero exit sends the failed check name, command and exit code to the implementer for a bounded repair.
+
+To opt in, turn on **Failure hints** when connecting a repository, or use `shiftkiln init . --check './scripts/check' --share-check-hints`. Registration applies to future tasks. Register again without the option to disable it for future submissions. Existing tasks keep the commands and permission they were given.
+
+With sharing on, Shiftkiln provides a fresh private file in `SHIFTKILN_HINT_FILE` to each check. A trusted script can write a small, deliberate diagnostic to it. For example, an executable `scripts/check` in a project that tests a plain text status marker might contain the following.
+
+```sh
+#!/bin/sh
+if ! grep -qx ready status.txt
+then
+    if [ -n "$SHIFTKILN_HINT_FILE" ]
+    then
+        printf '%s\n' 'status.txt must contain the word ready on its own line.' > "$SHIFTKILN_HINT_FILE"
+    fi
+    exit 1
+fi
+```
+
+Only a nonempty, valid UTF-8 message of at most 1,024 bytes, including newlines, can be used after a normal failure. Shiftkiln reads the original file descriptor, ignores invalid or oversized content, and drops the temporary file after the check. It does not extract hints from stdout or stderr. A hint can appear in local feedback, event history and JSON details. It goes to the implementer as untrusted data. The reviewer receives the implementation summary, which may refer to the fix.
+
+**Treat the hint as shared text.** A check can run code changed by an agent. The channel limits size and rejects terminal controls, but cannot recognize private information. Use fixed, actionable messages, keep credentials and personal data out, and leave sharing off if you cannot trust the script and its dependencies.
+
 ## Local state
 
 | Platform | Default directory |
@@ -60,9 +92,9 @@ The worker rejects empty changes, some common credential filenames and private-k
 
 Set an absolute `SHIFTKILN_HOME` or use `--home` for a dedicated queue outside all source repositories. Keep one queue per repository to avoid task branch name collisions. Use a local filesystem that supports file locks and atomic rename.
 
-- `queue.json` holds the queue, project paths, instructions, bounded summaries, usage, last local failure excerpt and the last 256 events. State is private plaintext. Keep the directory out of Git and do not upload it with bug reports.
+- `queue.json` holds the queue, project paths, instructions, criteria, clarifications, bounded summaries, opt-in hints, usage, the latest local failure excerpt and the last 256 events with available timing and token counts. State is private plaintext. Keep the directory out of Git and do not upload it with bug reports.
 - `work/<id>` holds a linked worktree. `checks/<id>/` keeps the last 128 KiB of combined output for each check log. A retry of the same check may replace its log. Local check output is excluded from model prompts and JSON task summaries. Both providers can inspect repository files. Their own storage and telemetry follow CLI settings and provider policies.
-- Version 0.2 reads version 1 queues as Codex-only work and persists version 2 on the first change. Stop older workers before upgrading and keep a backup if you might need to downgrade. Version 0.1 cannot open version 2 queues.
+- Version 0.3 reads version 1 queues as Codex-only work and preserves version 2 provider assignments. Both upgrades default to private checks. Reading leaves the queue file untouched. The next mutation saves version 3, which older workers cannot open. Quit both clients and back up the queue before upgrading if you might downgrade.
 - Worker, usage and queue locks are separate. Edits use a synced temporary file and an atomic rename. Never hand-edit a running queue. Stop the worker before making a backup. Keep linked worktrees at their registered paths.
 - After a crash, a new worker remeasures interrupted probes, recognizes an already-written approved commit only when tree and parent match, and holds uncertain work for inspection. Check for any remaining subprocesses before retrying. A note on retry requests fresh implementation and verification.
 - Cancelled tasks retain their files. Inspect worktrees for ignored artifacts and local changes before removing them. Removing the app or CLI does not remove the queue.

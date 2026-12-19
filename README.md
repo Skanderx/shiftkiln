@@ -31,7 +31,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. For an upgrade, quit the app, run `scripts/package-macos` and replace the old app with `target/Shiftkiln.app`. The existing CLI link continues to work. Version 0.2 reads the previous queue and saves it in the new format on the next change. Update both clients together. Existing tasks stay with Codex.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. For an upgrade, quit the app, run `scripts/package-macos` and replace the old app with `target/Shiftkiln.app`. The existing CLI link continues to work. Quit all older workers and upgrade both clients together. Version 0.3 reads v1 and v2 queues, keeps existing provider assignments and saves v3 on the next change. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
 
 **CLI only**
 
@@ -56,7 +56,9 @@ shiftkiln usage --provider claude
 shiftkiln limit 80 --provider claude
 shiftkiln implementer claude
 shiftkiln init . --check 'cargo test --locked' --quick 'cargo fmt --check'
-shiftkiln add 'Handle empty search results and add a regression test' --key search-empty-v1
+shiftkiln add 'Handle empty search results' --key search-empty-v1 \
+  --prompt 'People currently see a flash of stale results.' \
+  --accept 'Show a stable empty state and add a regression test.'
 shiftkiln limit 85 --provider codex
 shiftkiln schedule 22:00-07:00
 shiftkiln resume
@@ -73,8 +75,18 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 - **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. It needs a fresh reading before every implementation, revision and review.
 - **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a checked change waits for review. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
 - **A running call can cross the threshold.** This setting cannot enforce a hard spending cap. Other sessions share capacity and your provider's credit settings still apply. Missing or inconsistent readings stop new calls. See [provider behavior](docs/provider.md).
-- **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check and each model turn get 30 minutes each.
+- **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check and each model turn have separate 30-minute deadlines. Shiftkiln shows the real session deadline to the model and in the queue. When you register identical quick and full commands, only the full check runs.
 - **Held** means the task needs attention. One automatic revision is allowed after a failed check or review. Further failures, unexpected changes and interrupted work stop that task. Other independent tasks can proceed. Open the task to see the reason, local logs, worktree and retry controls.
+
+## When the agent needs input
+
+<!-- Task criteria and reporting from src/harness.rs, src/provider.rs, src/worker.rs, src/store.rs and src/desktop/panels.rs -->
+
+Give the agent a goal and, optionally, a reason and **acceptance criteria**. The implementer, any repair session and the reviewer all see the same criteria.
+
+An agent can ask for a missing decision or report an unavailable tool. **Held → Needs input** keeps the worktree intact and stops automatic attempts on that task. Open the task and type your answer, or use `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. A note starts fresh implementation and verification. If you fixed the environment yourself, retry without a note to continue at the held step. A blocked review can then reuse the checked tree.
+
+Failure output stays local. A failed check gives the implementer its command and exit code. Trusted check scripts can also send an [optional short hint](docs/provider.md#check-hints). Sharing starts off.
 
 ## Control the queue
 
@@ -83,6 +95,7 @@ Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine
 | Command | Purpose |
 | --- | --- |
 | `shiftkiln status` | See the current step, reason for waiting, work hours and last usage reading. |
+| `shiftkiln stats` · `shiftkiln stats 1` | See recent outcomes, elapsed time and reported tokens for the queue or one task. |
 | `shiftkiln list` · `shiftkiln show 1` | Find a task, inspect the branch, checks, review and recent events. |
 | `shiftkiln pause` · `shiftkiln resume` | Save or lift a manual pause. |
 | `shiftkiln schedule 09:00-17:00` · `shiftkiln schedule off` | Set one daily interval or permit all hours. |
@@ -99,7 +112,15 @@ An agent can use `--json`, a stable `--key` and a prompt on stdin. See the [agen
 
 <!-- Keyboard bindings from src/desktop/mod.rs::init -->
 
-On macOS use **⌘N** for a task, **⌘↩** to save, **⌘,** for settings, **⌘R** to refresh visible providers, **⌘1** for the queue, **⌘2** for activity and **Esc** to go back.
+On macOS use **⌘N** for a task, **Tab** and **Shift-Tab** to move between fields, **⌘↩** to save or submit a typed answer, **⌘,** for settings, **⌘R** to refresh visible providers, **⌘1** for the queue, **⌘2** for activity and **Esc** to go back.
+
+## Where time and tokens went
+
+<!-- Recent history, metrics and retention from src/activity.rs, src/worker.rs and src/desktop/panels.rs -->
+
+Open **Activity** or run `shiftkiln stats`. Both summarize the most recent 256 recorded steps. See which tasks needed repairs or a decision, how long checks took, and how many sessions reported token counts. Older steps may have timing only. Token totals can be partial. Use `shiftkiln usage` for subscription limits.
+
+![Activity with fictional data showing a repair, an input request, check time and token counts for Claude and Codex.](docs/activity.png)
 
 ## Inspect a result
 

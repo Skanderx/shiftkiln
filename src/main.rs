@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
-use shiftkiln::{Provider, Schedule, State, Status, Store, Task, Worker, local_time, now};
+use shiftkiln::{
+    Provider, REVIEWER, Schedule, State, Status, Store, Submission, Task, Worker, local_time, now,
+};
 use std::{
     io::{self, Read},
     path::PathBuf,
@@ -38,13 +40,19 @@ enum Action {
         /// Optional shorter check to catch failures before the full suite.
         #[arg(long)]
         quick: Option<String>,
+        /// Let trusted checks send a short failure hint via SHIFTKILN_HINT_FILE.
+        #[arg(long)]
+        share_check_hints: bool,
     },
     /// Queue a task. The title doubles as the instructions when --prompt is omitted.
     Add {
         title: String,
-        /// Task details and acceptance criteria. Use - to read from stdin.
+        /// Task context. Use - to read from stdin.
         #[arg(long)]
         prompt: Option<String>,
+        /// What must be true for this change to count as done.
+        #[arg(long)]
+        accept: Option<String>,
         /// Registered repository. Required if there is more than one.
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -60,6 +68,8 @@ enum Action {
     },
     /// Show the worker, queue, schedule and last measured usage.
     Status,
+    /// Summarize recent steps, repairs and reported tokens. Optionally filter by task.
+    Stats { id: Option<u64> },
     /// List tasks in queue order, including held and finished tasks.
     List,
     /// Inspect one task, its check logs, branch and recent steps.
@@ -112,8 +122,8 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
 fn summary(t: &Task, s: &State) -> serde_json::Value {
     json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
-        "implementer":t.implementer,"reviewer":Provider::Codex,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
-        "phase":t.phase,"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+        "implementer":t.implementer,"reviewer":REVIEWER,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+        "phase":t.phase,"needs_input":t.blocker.is_some(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
 
 fn status(store: &Store, as_json: bool) -> Result<()> {
@@ -130,6 +140,12 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         counts(Status::Held),
         counts(Status::Done),
     );
+    let needs_input = s.tasks.iter().filter(|t| t.blocker.is_some()).count();
+    let input = match needs_input {
+        0 => String::new(),
+        1 => " (1 needs input)".into(),
+        n => format!(" ({n} need input)"),
+    };
     let mut usage = usage_text(&s, Provider::Codex);
     if s.uses_claude() {
         usage = format!("{}\n{usage}", usage_text(&s, Provider::Claude));
@@ -139,8 +155,14 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         .as_ref()
         .map_or_else(|| "All hours".into(), Schedule::label);
     let worker = if v.worker_online { "online" } else { "offline" };
+    let deadline = s
+        .active
+        .as_ref()
+        .and_then(|a| a.deadline_at)
+        .map(|at| format!(" · Due {}", local_time(at)))
+        .unwrap_or_default();
     let msg = format!(
-        "{} · {}\nWorker {worker} · {hours} local\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held · {done} done",
+        "{} · {}{deadline}\nWorker {worker} · {hours} local\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held{input} · {done} done",
         v.mode.label(),
         v.reason,
         s.implementer.label()
@@ -148,9 +170,9 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
     emit(
         as_json,
         &json!({"version":s.version,"worker":v,"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
-        "implementer":s.implementer,"reviewer":Provider::Codex,
+        "implementer":s.implementer,"reviewer":REVIEWER,
         "providers":{"codex":s.codex,"claude":s.claude},
-        "usage":s.codex.usage,"queued":queued,"held":held,"done":done,"active":s.active,"projects":s.projects}),
+        "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"active":s.active,"projects":s.projects}),
         msg,
     )
 }
@@ -187,21 +209,28 @@ fn execute(cli: Cli) -> Result<()> {
     let store = Store::open(cli.home)?;
     let j = cli.json;
     match cli.command.unwrap_or(Action::Status) {
-        Action::Init { repo, check, quick } => {
-            let p = store.register(&repo, &check, quick.as_deref())?;
-            emit(
-                j,
-                &p,
-                format!(
-                    "Registered {} · Check with {}\nQueue work with shiftkiln add 'Task title'",
-                    p.root.display(),
-                    p.check
-                ),
-            )
+        Action::Init {
+            repo,
+            check,
+            quick,
+            share_check_hints,
+        } => {
+            let p =
+                store.register_with_hints(&repo, &check, quick.as_deref(), share_check_hints)?;
+            let mut msg = format!("Registered {} · Check with {}", p.root.display(), p.check);
+            if quick.is_some() && p.quick.is_none() {
+                msg.push_str("\nQuick and full checks match. Running the full check once.");
+            }
+            if p.share_check_hints {
+                msg.push_str("\nFailure hints enabled for new tasks. Keep secrets out of SHIFTKILN_HINT_FILE.");
+            }
+            msg.push_str("\nQueue work with shiftkiln add 'Task title'");
+            emit(j, &p, msg)
         }
         Action::Add {
             title,
             prompt,
+            accept,
             key,
             after,
             expect_implementer,
@@ -217,14 +246,15 @@ fn execute(cli: Cli) -> Result<()> {
                 Some(text) => text.into(),
                 None => title.clone(),
             };
-            let t = store.enqueue_checked(
-                repo.as_deref(),
-                &title,
-                &details,
-                key.as_deref(),
+            let t = store.submit(Submission {
+                repo: repo.as_deref(),
+                title: &title,
+                prompt: &details,
+                acceptance: accept.as_deref(),
+                key: key.as_deref(),
                 after,
-                expect_implementer,
-            )?;
+                expected: expect_implementer,
+            })?;
             let s = store.read()?;
             emit(
                 j,
@@ -232,7 +262,7 @@ fn execute(cli: Cli) -> Result<()> {
                 format!(
                     "#{} · {} · {} · {} implements · Codex reviews\n{}",
                     t.id,
-                    t.status.label(),
+                    t.status_label(s.is_active(t.id)),
                     t.title,
                     t.implementer.label(),
                     s.overview(store.online()?, now()).reason
@@ -240,15 +270,67 @@ fn execute(cli: Cli) -> Result<()> {
             )
         }
         Action::Status => status(&store, j),
+        Action::Stats { id } => {
+            let s = store.read()?;
+            if let Some(id) = id {
+                s.task(id)?;
+            }
+            let stats = s.stats(id);
+            if j {
+                return emit(true, &stats, "");
+            }
+            let mut lines = vec![
+                format!(
+                    "Recent steps {} · Legacy {} · {:.1}s active",
+                    stats.steps,
+                    stats.legacy_steps,
+                    stats.elapsed_ms as f64 / 1000.
+                ),
+                format!(
+                    "Commits {} · Repairs requested {} · Repair limits {} · Input requests {}",
+                    stats.commits, stats.revisions, stats.revision_limits, stats.needs_input
+                ),
+                format!(
+                    "Check steps {} · Failed {} · {:.1}s checking",
+                    stats.checks,
+                    stats.failed_checks,
+                    stats.check_ms as f64 / 1000.
+                ),
+                format!(
+                    "Provider limits {} · Step errors {} · Interruptions {}",
+                    stats.limits, stats.failures, stats.interruptions
+                ),
+            ];
+            for (label, p) in [
+                ("Claude", &stats.providers.claude),
+                ("Codex", &stats.providers.codex),
+            ] {
+                if p.attempts == 0 {
+                    continue;
+                }
+                let tokens = p.tokens.map_or_else(
+                    || "No token data".to_string(),
+                    |n| {
+                        format!(
+                            "Tokens {} in / {} out ({} of {} reported)",
+                            n.input, n.output, p.reports, p.attempts
+                        )
+                    },
+                );
+                lines.push(format!(
+                    "{label} · Attempts {} · Reviews {} · {:.1}s · {tokens}",
+                    p.attempts,
+                    p.reviews,
+                    p.elapsed_ms as f64 / 1000.
+                ));
+            }
+            emit(j, &stats, lines.join("\n"))
+        }
         Action::List => {
             let s = store.read()?;
             let mut lines = vec![];
             for t in &s.tasks {
-                let state = if s.is_active(t.id) {
-                    "Running"
-                } else {
-                    t.status.label()
-                };
+                let state = t.status_label(s.is_active(t.id));
                 let wait = s
                     .waiting_on(t, now())
                     .map_or(String::new(), |p| format!(" · Waiting for {}", p.label()));
@@ -281,11 +363,7 @@ fn execute(cli: Cli) -> Result<()> {
                     "#{} · {} · {}",
                     id,
                     t.title,
-                    if s.is_active(id) {
-                        "Running"
-                    } else {
-                        t.status.label()
-                    }
+                    t.status_label(s.is_active(id))
                 ),
                 format!(
                     "{} · {} implementation {}",
@@ -302,6 +380,20 @@ fn execute(cli: Cli) -> Result<()> {
                     logs.display()
                 ),
             ];
+            if let Some(criteria) = &t.acceptance {
+                lines.push(format!("Acceptance criteria\n{criteria}"));
+            }
+            if let Some(question) = &t.previous_question {
+                lines.push(format!("Previous question\n{question}"));
+            }
+            if !t.guidance.is_empty() {
+                lines.push(format!("Owner clarification\n{}", t.guidance));
+            }
+            if t.blocker.is_some() {
+                lines.push(format!(
+                    "Answer with shiftkiln retry {id} --note 'Your answer'"
+                ));
+            }
             if let Some(provider) = s.waiting_on(t, now()) {
                 lines.push(format!("Waiting for {} usage", provider.label()));
             }
@@ -338,7 +430,7 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &json!({
                     "task":task,
-                    "reviewer":Provider::Codex, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+                    "reviewer":REVIEWER, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
                     "active":s.active.as_ref().filter(|a| a.id == id),
                     "events":events,
                     "branch":t.branch(),

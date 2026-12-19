@@ -149,6 +149,9 @@ fn main() -> Result<()> {
         ui.shot("welcome")?;
         ui.click("first-project")?;
         ui.shot("repository")?;
+        ui.click("share-hints")?;
+        ui.shot("repository-hints")?;
+        ui.click("share-hints")?;
         ui.key("escape")?;
         ui.click("settings")?;
         ui.click("implement-claude")?;
@@ -191,10 +194,23 @@ fn main() -> Result<()> {
     fixture["usage"] = json!({"checked_at":now(),"windows":[{"name":"5h","used":68,"resets_at":now()+7100},{"name":"7d","used":42,"resets_at":now()+265000}]});
     fixture["claude"]["usage"] = json!({"checked_at":now(),"windows":[{"name":"5h","used":36,"resets_at":now()+10600},{"name":"7d","used":59,"resets_at":now()+357600}]});
     fixture["tasks"][3]["status"] = "held".into();
+    fixture["tasks"][3]["phase"] = "implement".into();
+    fixture["tasks"][3]["acceptance"] = "Show a stable empty state on launch.".into();
+    fixture["tasks"][3]["blocker"] =
+        json!({"provider":"claude","reason":"Which view should appear before the first search?"});
     fixture["tasks"][3]["note"] =
-        "Quick check failed. The empty state still flashes on launch.".into();
+        "Claude needs input. Which view should appear before the first search?".into();
     fixture["tasks"][4]["status"] = "done".into();
-    fixture["events"] = json!([{"id":4,"at":now()-300,"phase":"quick_check","seconds":18,"message":"Snapshot mismatch on launch."}]);
+    fixture["events"] = json!([
+        {"id":5,"at":now()-780,"phase":"implement","seconds":86,"outcome":"passed","provider":"claude","tokens":{"input":9840,"output":1240},"message":"Claude implementation ready for checks."},
+        {"id":5,"at":now()-756,"phase":"quick_check","seconds":24,"outcome":"revision","message":"Quick check failed (cargo fmt --check, exit 1)."},
+        {"id":5,"at":now()-718,"phase":"implement","seconds":38,"outcome":"passed","provider":"claude","tokens":{"input":7140,"output":188},"message":"Claude implementation ready for checks."},
+        {"id":5,"at":now()-694,"phase":"quick_check","seconds":24,"outcome":"passed","message":"cargo fmt --check passed."},
+        {"id":5,"at":now()-631,"phase":"check","seconds":63,"outcome":"passed","message":"cargo test passed."},
+        {"id":5,"at":now()-570,"phase":"review","seconds":61,"outcome":"passed","provider":"codex","tokens":{"input":8240,"output":742},"message":"Codex read-only review approved."},
+        {"id":5,"at":now()-569,"phase":"commit","seconds":1,"outcome":"committed","message":"Approved and committed on shiftkiln/task-5"},
+        {"id":4,"at":now()-300,"phase":"implement","seconds":18,"outcome":"needs_input","provider":"claude","message":"Claude needs input. Which view should appear before the first search?"}
+    ]);
     fs::write(&state, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1072., 736., &out)?;
     ui.shot("queue")?;
@@ -205,11 +221,17 @@ fn main() -> Result<()> {
     ui.click("pause")?;
     ensure!(store.read()?.paused, "Pause failed");
     ui.click("held")?;
+    ui.shot("held")?;
     ui.click(("task", 4_u64))?;
     ui.shot("detail")?;
+    for k in ["h", "o", "m", "e"] {
+        ui.key(k)?;
+    }
     ui.click("retry")?;
     ensure!(
-        store.read()?.task(4)?.status == shiftkiln::Status::Queued,
+        store.read()?.task(4)?.status == shiftkiln::Status::Queued
+            && store.read()?.task(4)?.blocker.is_none()
+            && store.read()?.task(4)?.guidance == "home",
         "Retry failed"
     );
     ui.key("cmd-2")?;
@@ -223,16 +245,36 @@ fn main() -> Result<()> {
         store.read()?.tasks.len() == 5,
         "Cancelled draft leaked into a new task"
     );
-    for k in ["t", "e", "s", "t", "tab", "p", "a", "s", "s", "cmd-enter"] {
+    for k in [
+        "t",
+        "e",
+        "s",
+        "t",
+        "tab",
+        "p",
+        "a",
+        "s",
+        "s",
+        "tab",
+        "shift-tab",
+        "tab",
+        "o",
+        "k",
+        "cmd-enter",
+    ] {
         ui.key(k)?;
+    }
+    if store.read()?.tasks.len() != 6 {
+        ui.shot("key-failure")?;
     }
     ensure!(store.read()?.tasks.len() == 6, "Keyboard submission failed");
     let saved = store.read()?;
     ensure!(
         saved.task(6)?.title == "test"
             && saved.task(6)?.prompt == "pass"
+            && saved.task(6)?.acceptance.as_deref() == Some("ok")
             && saved.task(6)?.implementer == Provider::Claude,
-        "Tab should focus the instruction field"
+        "Tab should focus task context then acceptance criteria"
     );
     // A concurrent agent changing the default must not change the recipient
     // of an open task form without explicit confirmation, even on repeated ⌘N.
@@ -257,7 +299,8 @@ fn main() -> Result<()> {
         ui.shot("failed-submit")?;
     }
     ensure!(
-        store.read()?.task(7)?.implementer == Provider::Codex,
+        store.read()?.task(7)?.implementer == Provider::Codex
+            && store.read()?.task(7)?.acceptance.is_none(),
         "Could not confirm provider change"
     );
     store.cancel(7)?;
@@ -270,6 +313,8 @@ fn main() -> Result<()> {
     ensure!(store.read()?.task(1)?.status == shiftkiln::Status::Cancelled);
     let mut small = Screen::new(&store, 396., 520., &out)?;
     small.shot("compact")?;
+    small.click("activity")?;
+    small.shot("compact-activity")?;
     small.click("settings")?;
     small.shot("compact-settings")?;
     let mut limited = serde_json::to_value(store.read()?)?;
@@ -307,6 +352,17 @@ fn main() -> Result<()> {
         !saved.paused && saved.claude.blocker.is_none(),
         "Retry did not clear a Claude hold"
     );
+    // The lease makes this isolated queue look online. No task is dispatched.
+    let _lease = shiftkiln::Worker::acquire(store.clone())?;
+    let mut live = serde_json::to_value(store.read()?)?;
+    let since = now() - 320;
+    live["active"] = json!({"id":2,"phase":"implement","since":since,"probing":false,"deadline_at":since + 1800});
+    fs::write(&state, serde_json::to_vec(&live)?)?;
+    let mut running = Screen::new(&store, 1072., 736., &out)?;
+    ensure!(store.read()?.overview(store.online()?, now()).mode == shiftkiln::Mode::Running);
+    running.shot("running")?;
+    running.click(("task", 2_u64))?;
+    running.shot("session")?;
     println!("Native task controls verified");
     Ok(())
 }

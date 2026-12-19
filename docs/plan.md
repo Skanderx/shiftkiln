@@ -14,6 +14,8 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 | [How to stop your autoresearch loop from cheating](https://x.com/i/status/2033971089853059414) | Keep checks, retry limits and the expected Git tree in the worker. A model's summary cannot mark work done. |
 | [gpt-5.6-sol without hitting limits](https://x.com/i/status/2076078865060151465) | Treat overshoot as a risk. Use actual CLI measurements and avoid assuming every account has the same windows. |
 | [Using LLM-as-a-judge to score and improve your software factory](https://x.com/i/status/2130381209163170159) | Record step durations, holds and outcomes first. Measure where time goes without adding a model call to score every turn. |
+| [What every Agent Harness is missing](https://glass.ramp.com/news/what-every-agent-harness-is-missing) | Keep provider dispatch and role-specific context in the [headless harness](../src/harness.rs). Keep admission, Git verification and storage independent of prompts and the native window. |
+| [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/) | State the goal, success criteria, real deadline and tooling boundaries. Ask for missing decisions, skip duplicate checks, and measure outcomes and token coverage from actual attempts. |
 
 [GPUI](https://github.com/zed-industries/gpui) supplies the native window and renderer. [GPUI Base](https://github.com/longbridge/gpui-kit) supplies accessible input and button primitives. The renderer also lets us verify real interactions offline.
 
@@ -32,6 +34,19 @@ A retrospective of long coding runs surfaced repeated repairs, long inactive per
 - Give each provider its own threshold, meter, stale-reading backoff and blocking reason. Serialize checks for a single provider while keeping pause and the other provider responsive. Test a delayed high reading against an overlapping worker.
 - Keep local checks outside the model and retain their evidence. If review must wait for Codex, resume at the checked tree. If the reviewer requests a repair, return the findings to the pinned implementer. No automatic fallback or account rotation.
 - Verify the [desktop](../examples/verify_ui.rs) at full and compact sizes with synthetic account data. Exercise the worker in [CLI tests](../tests/queue.rs) without real credentials. A live integration check is separate from public CI and can use subscription capacity.
+
+## How to evaluate a harness change
+
+Roles are compiled into the app. Each pairs an instruction builder and a permitted CLI operation with the provider used for admission. Repositories cannot load executable plugins. An independent read-only review remains the owner's final quality check. There are no intermediate grading calls or mandatory subagent steps.
+
+Use `scripts/check` to exercise the [offline scenarios](../tests/queue.rs) with real Git trees and deterministic provider responses. Compare outcomes, model attempts and checks for each case. The two CLI fixtures log the operations they receive, so the assertions can catch an unwanted call even if it fails.
+
+- Complete work should pass the checks and one review. One genuine check failure can trigger one repair. Identical quick and full commands should run once.
+- An implementation asking a question after a partial edit must stay held with zero checks or reviews. A blocked review should be able to resume without a second implementation.
+- Missing host tools should cost no model attempt. A check stopped by a signal must leave the checked files available for retry.
+- Older events and missing token reports must stay distinguishable from measured zeroes. `shiftkiln --json stats ID` gives the [local measurements](agent-cli.md#read-recent-results-without-a-provider-call) for one task.
+
+The fixtures verify control flow. To assess model quality, use comparable real tasks and an independent check of the resulting behavior. Record provider and CLI versions, base commit, acceptance criteria and token-report coverage. Compare like-for-like successful results and count failed attempts too. Cached input and elapsed time alone cannot measure subscription savings.
 
 ## Boundaries
 

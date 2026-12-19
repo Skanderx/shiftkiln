@@ -1,0 +1,138 @@
+//! Summarize the same bounded local history used by Activity and show.
+//! Missing measurements remain missing. Event descriptions are never parsed.
+use crate::{Phase, Provider, State};
+use serde::{Deserialize, Serialize};
+
+pub const HISTORY_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct Tokens {
+    /// All input tokens including cache reads and writes, counted once.
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    #[default]
+    Legacy,
+    Passed,
+    Committed,
+    Revision,
+    RevisionLimit,
+    NeedsInput,
+    Limited,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Event {
+    pub at: i64,
+    pub id: u64,
+    pub phase: Phase,
+    pub seconds: u64,
+    pub message: String,
+    #[serde(default)]
+    pub outcome: StepOutcome,
+    pub elapsed_ms: Option<u64>,
+    pub provider: Option<Provider>,
+    pub tokens: Option<Tokens>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SessionStats {
+    pub attempts: usize,
+    pub reviews: usize,
+    pub elapsed_ms: u64,
+    pub reports: usize,
+    pub tokens: Option<Tokens>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Providers {
+    pub codex: SessionStats,
+    pub claude: SessionStats,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Stats {
+    pub steps: usize,
+    pub legacy_steps: usize,
+    pub commits: usize,
+    pub revisions: usize,
+    pub revision_limits: usize,
+    pub needs_input: usize,
+    pub limits: usize,
+    pub failures: usize,
+    pub interruptions: usize,
+    pub elapsed_ms: u64,
+    pub checks: usize,
+    pub failed_checks: usize,
+    pub check_ms: u64,
+    pub providers: Providers,
+}
+
+impl State {
+    pub(crate) fn record(&mut self, event: Event) {
+        if self.events.len() >= HISTORY_LIMIT {
+            self.events.drain(..=self.events.len() - HISTORY_LIMIT);
+        }
+        self.events.push(event);
+    }
+
+    pub fn stats(&self, id: Option<u64>) -> Stats {
+        let mut stats = Stats::default();
+        for event in self
+            .events
+            .iter()
+            .filter(|e| id.is_none_or(|id| e.id == id))
+        {
+            stats.steps += 1;
+            let ms = event
+                .elapsed_ms
+                .unwrap_or_else(|| event.seconds.saturating_mul(1000));
+            stats.elapsed_ms = stats.elapsed_ms.saturating_add(ms);
+            match event.outcome {
+                StepOutcome::Legacy => {
+                    stats.legacy_steps += 1;
+                    continue;
+                }
+                StepOutcome::Committed => stats.commits += 1,
+                StepOutcome::Revision => stats.revisions += 1,
+                StepOutcome::RevisionLimit => stats.revision_limits += 1,
+                StepOutcome::NeedsInput => stats.needs_input += 1,
+                StepOutcome::Limited => stats.limits += 1,
+                StepOutcome::Failed => stats.failures += 1,
+                StepOutcome::Interrupted => stats.interruptions += 1,
+                StepOutcome::Passed => {}
+            }
+            if matches!(event.phase, Phase::QuickCheck | Phase::Check) {
+                stats.checks += 1;
+                stats.check_ms = stats.check_ms.saturating_add(ms);
+                if matches!(
+                    event.outcome,
+                    StepOutcome::Revision | StepOutcome::RevisionLimit | StepOutcome::Failed
+                ) {
+                    stats.failed_checks += 1;
+                }
+            }
+            let sessions = match event.provider {
+                Some(Provider::Codex) => &mut stats.providers.codex,
+                Some(Provider::Claude) => &mut stats.providers.claude,
+                None => continue,
+            };
+            sessions.attempts += 1;
+            sessions.reviews += usize::from(event.phase == Phase::Review);
+            sessions.elapsed_ms = sessions.elapsed_ms.saturating_add(ms);
+            if let Some(tokens) = event.tokens {
+                sessions.reports += 1;
+                let sum = sessions.tokens.get_or_insert_default();
+                sum.input = sum.input.saturating_add(tokens.input);
+                sum.output = sum.output.saturating_add(tokens.output);
+            }
+        }
+        stats
+    }
+}

@@ -2,6 +2,16 @@ use super::*;
 use gpui::{Div, FontWeight, relative};
 use gpui_base::Scrollbar;
 
+fn grouped(n: u64) -> String {
+    let mut text = n.to_string();
+    let mut i = text.len();
+    while i > 3 {
+        i -= 3;
+        text.insert(i, ',');
+    }
+    text
+}
+
 fn duration(s: u64) -> String {
     match s {
         0 => "<1s".into(),
@@ -295,6 +305,9 @@ impl Panel {
             && view.mode == Mode::Running
         {
             reason.push_str(&format!(" · {}", duration((now() - a.since).max(0) as u64)));
+            if let Some(at) = a.deadline_at {
+                reason.push_str(&format!(" · Due {}", local_time(at)));
+            }
         }
         if self.closing {
             reason = "The window will close when the worker stops.".into();
@@ -506,6 +519,7 @@ impl Panel {
                 Status::Queued => ("Queued", MUTED, 0xeef1f0),
                 Status::Done => ("Done", TEAL, TINT),
                 Status::Cancelled => ("Cancelled", MUTED, 0xeef1f0),
+                Status::Held if t.blocker.is_some() => ("Needs input", AMBER, WARM),
                 Status::Held => ("Held", RED, WARN),
             };
             let detail = if let Some(id) = blocked {
@@ -603,11 +617,105 @@ impl Panel {
         )
     }
 
+    fn activity_summary(&self, narrow: bool) -> Div {
+        let stats = self.state.stats(None);
+        let metric = |name: &'static str, n: usize| {
+            col()
+                .gap(px(2.))
+                .child(bold(n.to_string(), 22., TEAL))
+                .child(small(name))
+        };
+        let range = match stats.steps {
+            1 => "Last step".to_string(),
+            n => format!("Last {n} steps"),
+        };
+        let mut card = block()
+            .p(px(if narrow { 15. } else { 20. }))
+            .gap(px(13.))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(10.))
+                    .flex_wrap()
+                    .child(section(range))
+                    .child(small(format!(
+                        "{} active",
+                        duration(stats.elapsed_ms / 1000)
+                    ))),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(metric("Commits", stats.commits))
+                    .child(metric("Repairs", stats.revisions))
+                    .child(metric("Input requests", stats.needs_input))
+                    .when(!narrow, |s| {
+                        s.child(metric("Failed checks", stats.failed_checks))
+                    }),
+            );
+        if stats.legacy_steps > 0 {
+            card = card.child(small(format!(
+                "Older steps with timing only · {}",
+                stats.legacy_steps
+            )));
+        }
+        if stats.checks > 0 {
+            card = card.child(line()).child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(bold("Checks", 14., INK))
+                    .child(hint(format!(
+                        "{} run · {} failed · {}",
+                        stats.checks,
+                        stats.failed_checks,
+                        duration(stats.check_ms / 1000)
+                    ))),
+            );
+        }
+        for (name, sessions) in [
+            ("Claude", stats.providers.claude),
+            ("Codex", stats.providers.codex),
+        ] {
+            if sessions.attempts == 0 {
+                continue;
+            }
+            let reports = match sessions.tokens {
+                Some(tokens) => format!(
+                    "Tokens · {} in · {} out · {}/{} reported",
+                    grouped(tokens.input),
+                    grouped(tokens.output),
+                    sessions.reports,
+                    sessions.attempts
+                ),
+                None => "Token counts unavailable".to_owned(),
+            };
+            let detail = match sessions.attempts {
+                1 => "1 attempt".to_owned(),
+                n => format!("{n} attempts"),
+            };
+            let heading = row()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(bold(name, 14., INK))
+                .child(hint(format!(
+                    "{detail} · {}",
+                    duration(sessions.elapsed_ms / 1000)
+                )));
+            card = card
+                .child(line())
+                .child(col().gap(px(3.)).child(heading).child(small(reports)));
+        }
+        card
+    }
+
     fn activity_panel(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let events = &self.state.events;
-        let mut body = col().gap(px(20.)).child(heading("Activity")).child(hint(
-            "Recent steps and their run times. Waiting between steps is excluded.",
-        ));
+        let mut body = col().gap(px(17.)).child(heading("Activity"));
         if events.is_empty() {
             return body.child(
                 block()
@@ -619,6 +727,9 @@ impl Panel {
                     )),
             );
         }
+        body = body
+            .child(self.activity_summary(narrow))
+            .child(section("Recent steps"));
         let mut list = block();
         for (i, e) in events.iter().rev().take(self.per_page).enumerate() {
             let title = self
@@ -726,6 +837,9 @@ impl Panel {
                     row.child(small(format!("Quick check · {quick}")))
                 })
                 .child(small(format!("Check · {}", p.check)))
+                .when(p.share_check_hints, |s| {
+                    s.child(small("Failure hints are shared with the implementer."))
+                })
         });
         let repositories = block()
             .p(px(21.))
@@ -763,12 +877,20 @@ impl Panel {
             ));
         let form = block()
             .p(px(21.))
-            .gap(px(18.))
+            .gap(px(14.))
             .child(path)
             .child(hint("Choose a Git checkout with at least one commit. New tasks start from committed files."))
             .child(field("Check command", &self.form.check, cx))
             .child(field("Quick check (optional)", &self.form.quick, cx))
             .child(hint("Enter one command per field. A quick check runs first. For multiple steps, use a script in the repository."))
+            .child(row().gap(px(10.)).flex_wrap().child(
+                button("share-hints", "Share failure hints with the implementer", Act::ShareHints(!self.share_hints), cx)
+                    .selected(self.share_hints)
+                    .border_color(rgb(FIELD))
+                    .when(self.share_hints, |s| s.bg(rgb(TINT)).child(icon(CHECK, 14., TEAL)))
+                    .child(if self.share_hints { "Failure hints on" } else { "Failure hints off" })
+            ).child(small("Optional · Check logs stay local.")))
+            .when(self.share_hints, |s| s.child(hint("A failing check may send up to 1 KiB from SHIFTKILN_HINT_FILE to the implementer. Keep secrets out of this file.")))
             .child(warning)
             .child(self.form_buttons("Connect repository", cx));
         col()
@@ -794,12 +916,12 @@ impl Panel {
         });
         let form = block()
             .p(px(21.))
-            .gap(px(17.))
-            .child(bold("Repository", 14., INK))
-            .child(row().gap(px(9.)).flex_wrap().children(choices))
+            .gap(px(13.))
+            .child(row().gap(px(10.)).flex_wrap().child(bold("Repository", 14., INK)).children(choices))
             .when_some(self.project.as_ref(), |s, root| s.child(small(root.display().to_string())))
             .child(field("Task title", &self.form.title, cx))
-            .child(area("Instructions (optional)", &self.form.instructions, cx))
+            .child(area("Task context (optional)", &self.form.instructions, cx))
+            .child(area("Acceptance criteria (optional)", &self.form.acceptance, cx))
             .when(!self.state.tasks.is_empty(), |s| {
                 s.child(field("Build on task (optional)", &self.form.after, cx))
                     .child(small("Enter an earlier task number to start from its approved commit."))
@@ -840,7 +962,7 @@ impl Panel {
                 "{}  ·  Task #{}  ·  {}",
                 t.project.name(),
                 id,
-                if active { "Running" } else { t.status.label() }
+                t.status_label(active)
             )))
             .child(heading(t.title.clone()))
             .child(hint(format!(
@@ -850,6 +972,21 @@ impl Panel {
         let mut main = block().p(px(20.)).gap(px(13.));
         if t.prompt != t.title {
             main = main.child(hint(t.prompt.clone()));
+        }
+        if let Some(text) = &t.acceptance {
+            main = main
+                .child(bold("Acceptance criteria", 14., INK))
+                .child(hint(text.clone()));
+        }
+        if !t.guidance.is_empty() {
+            main = main.child(bold("Your clarification", 14., INK));
+            if let Some(question) = &t.previous_question {
+                main = main.child(hint(question.clone()));
+            }
+            main = main.child(label(t.guidance.clone(), 14., INK));
+        }
+        if active && let Some(at) = self.state.active.as_ref().and_then(|a| a.deadline_at) {
+            main = main.child(small(format!("Session deadline · {}", local_time(at))));
         }
         if let Some(parent) = t.after {
             main = main.child(
@@ -864,7 +1001,21 @@ impl Panel {
                 ),
             )
         }
-        if !t.note.is_empty() {
+        if let Some(blocker) = &t.blocker {
+            main = main.child(
+                col()
+                    .gap(px(5.))
+                    .p(px(13.))
+                    .bg(rgb(WARM))
+                    .rounded(px(8.))
+                    .child(bold(
+                        format!("{} needs input", blocker.provider.label()),
+                        14.,
+                        AMBER,
+                    ))
+                    .child(label(blocker.reason.clone(), 14., AMBER)),
+            );
+        } else if !t.note.is_empty() {
             main = main.child(label(
                 t.note.clone(),
                 14.,
@@ -897,10 +1048,16 @@ impl Panel {
                 .child(small(t.local_failure.clone()));
         }
         if t.status == Status::Held {
-            let guide = "Leave blank to retry this step. Add instructions to request a new implementation and fresh checks.";
+            let title = if t.blocker.is_some() {
+                "Your answer"
+            } else {
+                "Retry note (optional)"
+            };
+            let guide =
+                "A note restarts implementation and checks. Leave blank to retry just this step.";
             main = main
                 .child(line())
-                .child(field("Retry note (optional)", &self.form.retry, cx))
+                .child(field(title, &self.form.retry, cx))
                 .child(hint(guide));
         }
         if !active && matches!(t.status, Status::Queued | Status::Held) {
@@ -955,7 +1112,12 @@ impl Panel {
             .p(px(20.))
             .gap(px(10.))
             .child(section("Run history"))
-            .child(hint(format!("Check command · {}", t.project.check)));
+            .child(hint(format!("Check command · {}", t.project.check)))
+            .when(t.project.share_check_hints, |s| {
+                s.child(small(
+                    "The implementer can receive failure hints from this check.",
+                ))
+            });
         for e in self.state.events.iter().rev().filter(|e| e.id == id) {
             steps = steps
                 .child(line())

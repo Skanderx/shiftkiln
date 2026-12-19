@@ -3,17 +3,19 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LOG_LIMIT: usize = 128 * 1024;
 const TAIL_LIMIT: usize = 2048;
+const HINT_LIMIT: u64 = 1024;
 
 #[derive(Debug)]
 pub struct Outcome {
-    pub passed: bool,
+    pub exit: i32,
+    pub hint: Option<String>,
     pub tail: String,
 }
 
@@ -45,14 +47,67 @@ fn arguments(command: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-pub fn validate(command: &str) -> Result<()> {
-    arguments(command).map(drop)
+// Check absolute host paths at registration. Resolve bare names using the
+// worker's actual PATH before paying for an implementation. Relative scripts
+// may be created by the task itself, so leave those to the normal check.
+pub fn checked_args(command: &str, worktree: Option<&Path>) -> Result<Vec<String>> {
+    let args = arguments(command)?;
+    let name = &args[0];
+    let path = Path::new(name);
+    let executable = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if path.is_absolute() {
+        ensure!(
+            executable(path),
+            "Check program {name} is missing or not executable. Check its path and permissions."
+        );
+    } else if !name.contains('/')
+        && let Some(dir) = worktree
+        && let Some(search) = std::env::var_os("PATH")
+    {
+        ensure!(
+            std::env::split_paths(&search).any(|p| executable(&dir.join(p).join(name))),
+            "Check program {name} is unavailable on the worker's PATH. Install it or fix PATH, then retry."
+        );
+    }
+    Ok(args)
 }
 
-pub fn run(worktree: &Path, command: &str, log: &Path, timeout: Duration) -> Result<Outcome> {
+// Read only the original file descriptor. A replaced path, truncated UTF-8
+// string, terminal control sequence or oversize hint must never become feedback.
+fn read_hint(file: &tempfile::NamedTempFile) -> Option<String> {
+    let mut hint = String::new();
+    file.as_file()
+        .take(HINT_LIMIT + 1)
+        .read_to_string(&mut hint)
+        .ok()?;
+    if hint.len() > HINT_LIMIT as usize
+        || hint
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    let hint = hint.trim();
+    (!hint.is_empty()).then(|| hint.to_string())
+}
+
+pub fn run(
+    worktree: &Path,
+    command: &str,
+    log: &Path,
+    timeout: Duration,
+    share_hints: bool,
+) -> Result<Outcome> {
     let args = arguments(command)?;
     ensure!(!timeout.is_zero(), "check timeout must be positive");
-    let mut file = tempfile::NamedTempFile::new_in(log.parent().context("missing log folder")?)?;
+    let folder = log.parent().context("missing log folder")?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    let hint = share_hints
+        .then(|| tempfile::NamedTempFile::new_in(folder))
+        .transpose()?;
     let (mut input, output) = io::pipe()?;
     // SAFETY: input owns the fresh read descriptor for this entire call.
     if unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
@@ -74,8 +129,8 @@ pub fn run(worktree: &Path, command: &str, log: &Path, timeout: Duration) -> Res
         "MACOSX_DEPLOYMENT_TARGET",
     ];
     let start = Instant::now();
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
         .current_dir(worktree)
         .env_clear()
         .envs(
@@ -88,10 +143,15 @@ pub fn run(worktree: &Path, command: &str, log: &Path, timeout: Duration) -> Res
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output)
-        .process_group(0)
+        .process_group(0);
+    if let Some(file) = &hint {
+        cmd.env("SHIFTKILN_HINT_FILE", file.path());
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start check {}", args[0]))?;
 
+    drop(cmd);
     let mut bytes = VecDeque::with_capacity(LOG_LIMIT);
     let mut pump = || -> io::Result<bool> {
         let mut block = [0; 16 * 1024];
@@ -141,6 +201,9 @@ pub fn run(worktree: &Path, command: &str, log: &Path, timeout: Duration) -> Res
     file.write_all(data)?;
     file.persist(log)?;
     let status = result?;
+    let exit = status.code().with_context(|| {
+        format!("Check stopped by {status}. Inspect the log and retry the check.")
+    })?;
     let summary = String::from_utf8_lossy(&data[data.len().saturating_sub(TAIL_LIMIT)..]);
     let tail: String = summary
         .trim()
@@ -148,7 +211,12 @@ pub fn run(worktree: &Path, command: &str, log: &Path, timeout: Duration) -> Res
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
     Ok(Outcome {
-        passed: status.success(),
+        exit,
+        hint: if exit == 0 {
+            None
+        } else {
+            hint.as_ref().and_then(read_hint)
+        },
         tail: if tail.is_empty() {
             status.to_string()
         } else {
@@ -177,7 +245,7 @@ mod tests {
             "a > b",
             "a $(b)",
         ] {
-            assert!(validate(cmd).is_err(), "{cmd:?}");
+            assert!(checked_args(cmd, None).is_err(), "{cmd:?}");
         }
         assert_eq!(
             arguments(r#""a b" 'x & y' z\;z"#).unwrap(),
@@ -193,6 +261,7 @@ mod tests {
             "./missing",
             &dir.path().join("log"),
             Duration::from_secs(1),
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("could not start check"));
@@ -207,9 +276,10 @@ mod tests {
             cmd,
             &dir.path().join("log"),
             Duration::from_secs(3),
+            false,
         )
         .unwrap();
-        assert!(out.passed);
+        assert_eq!(out.exit, 0);
         assert_eq!(out.tail, "ready");
     }
 
@@ -229,9 +299,10 @@ mod tests {
             "'./my check' 'two words'",
             &log,
             Duration::from_secs(3),
+            false,
         )
         .unwrap();
-        assert!(!out.passed);
+        assert_eq!(out.exit, 7);
         assert_eq!(out.tail, "two words\nfailure");
         assert_eq!(
             fs::metadata(log).unwrap().permissions().mode() & 0o777,
@@ -240,12 +311,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_oversized_invalid_or_replaced_hints_do_not_reach_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let run_check = |script: &str, share| {
+            run(
+                dir.path(),
+                &format!("/bin/sh -c '{script}'"),
+                &log,
+                Duration::from_secs(3),
+                share,
+            )
+            .unwrap()
+        };
+        let off = run_check(r#"test -z "$SHIFTKILN_HINT_FILE""#, false);
+        assert_eq!(off.exit, 0);
+        let success = run_check(r#"echo unused > "$SHIFTKILN_HINT_FILE""#, true);
+        assert!(success.hint.is_none());
+        fs::write(dir.path().join("secret"), "private").unwrap();
+        for script in [
+            "exit 1",
+            r#"printf "%01025d" 1 > "$SHIFTKILN_HINT_FILE"; exit 1"#,
+            r#"printf "bad\033[31m" > "$SHIFTKILN_HINT_FILE"; exit 1"#,
+            r#"printf "\377" > "$SHIFTKILN_HINT_FILE"; exit 1"#,
+            r#"ln -sf "$PWD/secret" "$SHIFTKILN_HINT_FILE"; exit 1"#,
+        ] {
+            let result = run_check(script, true);
+            assert_eq!(result.exit, 1);
+            assert!(result.hint.is_none(), "{script}");
+        }
+    }
+
+    #[test]
     fn large_output_keeps_bounded_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let check = "/bin/sh -c 'dd if=/dev/zero bs=1024 count=200 2>/dev/null && echo done'";
-        let out = run(dir.path(), check, &log, Duration::from_secs(5)).unwrap();
-        assert!(out.passed);
+        let out = run(dir.path(), check, &log, Duration::from_secs(5), false).unwrap();
+        assert_eq!(out.exit, 0);
         assert_eq!(out.tail, "done");
         assert_eq!(fs::metadata(log).unwrap().len(), LOG_LIMIT as u64);
     }
@@ -255,7 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let check = "/bin/sh -c 'echo start; (sleep 0.5; touch escaped) & wait'";
-        let err = run(dir.path(), check, &log, Duration::from_millis(200)).unwrap_err();
+        let err = run(dir.path(), check, &log, Duration::from_millis(200), false).unwrap_err();
         assert!(err.to_string().contains("timed out"));
         assert_eq!(fs::read_to_string(log).unwrap(), "start\n");
         std::thread::sleep(Duration::from_millis(550));

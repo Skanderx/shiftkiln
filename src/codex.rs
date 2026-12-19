@@ -2,8 +2,9 @@
 //! response cross this boundary. Never include raw events in an error.
 
 use crate::{
-    Meter, Provider,
-    provider::{ExpiredMeter, Reply, exchange},
+    Meter, Provider, Tokens,
+    harness::Turn,
+    provider::{ExpiredMeter, Reply, Response, exchange},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
@@ -13,7 +14,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn command(kind: &str) -> Result<Command> {
@@ -43,7 +44,7 @@ pub fn probe() -> Result<Vec<Meter>> {
     let (meters, status) = exchange(
         Provider::Codex,
         cmd,
-        Duration::from_secs(30),
+        Instant::now() + Duration::from_secs(30),
         |input, output| account(input, messages(output, 1024 * 1024)),
     )?;
     ensure!(
@@ -240,11 +241,19 @@ fn meters(report: &Value, plan: &str, now: i64) -> Result<Vec<Meter>> {
 
 const REVIEW_SCHEMA: &str = r#"{
     "type":"object", "additionalProperties":false, "required":["verdict","summary"],
-    "properties":{"verdict":{"type":"string","enum":["approve","revise"]},"summary":{"type":"string"}}
+    "properties":{"verdict":{"type":"string","enum":["approve","revise","blocked"]},"summary":{"type":"string"}}
 }"#;
 
 /// Dispatch one stage after the worker has checked a fresh `probe()` result.
-pub fn run(dir: &Path, prompt: &str, review: bool) -> Result<Reply> {
+pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, false)
+}
+
+pub(crate) fn review(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, true)
+}
+
+fn run(dir: &Path, turn: Turn, review: bool) -> Result<Response> {
     let mut cmd = command("exec")?;
     cmd.current_dir(dir).args([
         "--json",
@@ -275,11 +284,11 @@ pub fn run(dir: &Path, prompt: &str, review: bool) -> Result<Reply> {
         cmd.arg("--output-schema").arg(file.path());
     }
     cmd.arg("-");
-    let prompt = prompt.to_owned();
-    let (reply, status) = exchange(
+    let prompt = turn.prompt;
+    let (response, status) = exchange(
         Provider::Codex,
         cmd,
-        Duration::from_secs(1800),
+        turn.deadline,
         move |mut input, output| {
             input.write_all(prompt.as_bytes())?;
             drop(input);
@@ -287,10 +296,10 @@ pub fn run(dir: &Path, prompt: &str, review: bool) -> Result<Reply> {
         },
     )?;
     ensure!(
-        status.success() || matches!(reply, Reply::Limited),
+        status.success() || matches!(response.reply, Reply::Limited),
         "Codex exited unsuccessfully. Inspect the worktree before retrying"
     );
-    Ok(reply)
+    Ok(response)
 }
 
 fn hard_limit(error: &Value) -> bool {
@@ -308,9 +317,10 @@ fn hard_limit(error: &Value) -> bool {
         })
 }
 
-fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<Reply> {
+fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<Response> {
     let mut started = false;
     let mut completed = false;
+    let mut tokens = None;
     let mut answer = None;
     for event in events {
         let mut event = event?;
@@ -318,8 +328,18 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
         match event["type"].as_str() {
             Some("thread.started") if !started => {}
             Some("turn.started") if !started => started = true,
-            Some("error") if hard_limit(&event) => return Ok(Reply::Limited),
-            Some("turn.failed") if hard_limit(&event["error"]) => return Ok(Reply::Limited),
+            Some("error") if hard_limit(&event) => {
+                return Ok(Response {
+                    reply: Reply::Limited,
+                    tokens: None,
+                });
+            }
+            Some("turn.failed") if hard_limit(&event["error"]) => {
+                return Ok(Response {
+                    reply: Reply::Limited,
+                    tokens: None,
+                });
+            }
             Some("turn.failed" | "error") => {
                 bail!("Codex failed. Check the CLI login and connection")
             }
@@ -340,7 +360,15 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
                     answer = Some(item["text"].take());
                 }
             }
-            Some("turn.completed") if started => completed = true,
+            Some("turn.completed") if started => {
+                completed = true;
+                // Cached and reasoning subtotals already belong to the totals.
+                let usage = &event["usage"];
+                tokens = usage["input_tokens"]
+                    .as_u64()
+                    .zip(usage["output_tokens"].as_u64())
+                    .map(|(input, output)| Tokens { input, output });
+            }
             _ => bail!("Unexpected Codex event. Check your CLI version"),
         }
     }
@@ -352,8 +380,15 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
         text.len() <= 32 * 1024 && !text.trim().is_empty(),
         "Invalid Codex answer length"
     );
+    Ok(Response {
+        reply: answer_for(text, review)?,
+        tokens,
+    })
+}
+
+fn answer_for(text: String, review: bool) -> Result<Reply> {
     if !review {
-        return Ok(Reply::Complete(text));
+        return Ok(Reply::implementation(text));
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -367,6 +402,7 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
     match verdict.verdict.as_str() {
         "approve" => Ok(Reply::Approved(verdict.summary)),
         "revise" => Ok(Reply::Revise(verdict.summary)),
+        "blocked" => Ok(Reply::Blocked(verdict.summary)),
         _ => bail!("Invalid Codex verdict"),
     }
 }

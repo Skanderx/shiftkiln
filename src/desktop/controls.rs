@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_base::{
     Button, Input, Textarea,
-    input::{InputState, TextareaState},
+    input::{IndentInline, InputState, OutdentInline, TextareaState},
 };
 
 pub const RAIL: u32 = 0x192b30;
@@ -157,33 +157,62 @@ pub fn nav(
         .child(name)
 }
 
-fn field_box(handle: gpui::FocusHandle) -> Div {
-    col()
-        .w_full()
-        .py(px(10.))
-        .px(px(12.))
-        .bg(rgb(WHITE))
-        .text_color(rgb(INK))
-        .text_size(px(15.))
-        .line_height(px(22.))
-        .border_1()
-        .rounded(px(8.))
-        .border_color(rgb(FIELD))
-        .track_focus(&handle)
-        .focus(|s| s.border_color(rgb(FOCUS)).bg(rgb(0xf3f9ff)))
+// The input already registers its handle as a tab stop. Tracking the same
+// handle on its frame would put it in the tab order twice and trap Shift-Tab.
+#[derive(IntoElement)]
+struct FieldFrame {
+    handle: gpui::FocusHandle,
+    input: gpui::AnyElement,
+}
+
+impl RenderOnce for FieldFrame {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let handle = self.handle;
+        col()
+            .w_full()
+            .py(px(10.))
+            .px(px(12.))
+            .bg(rgb(WHITE))
+            .text_color(rgb(INK))
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .border_1()
+            .rounded(px(8.))
+            .border_color(rgb(FIELD))
+            .when(handle.is_focused(window), |s| {
+                s.border_color(rgb(FOCUS)).bg(rgb(0xf3f9ff))
+            })
+            .on_mouse_down(gpui::MouseButton::Left, move |_, w, cx| handle.focus(w, cx))
+            .child(self.input)
+    }
 }
 pub fn field(name: &'static str, f: &Entity<InputState>, cx: &Context<Panel>) -> Div {
     col()
         .gap(px(7.))
         .flex_1()
         .child(bold(name, 14., INK))
-        .child(field_box(f.focus_handle(cx)).child(Input::new(f)))
+        .child(FieldFrame {
+            handle: f.focus_handle(cx),
+            input: Input::new(f).into_any_element(),
+        })
 }
 pub fn area(name: &'static str, f: &Entity<TextareaState>, cx: &Context<Panel>) -> Div {
     col()
         .gap(px(7.))
         .child(bold(name, 14., INK))
-        .child(field_box(f.focus_handle(cx)).child(Textarea::new(f)))
+        // In a form, Tab moves focus. Keep Return available for paragraphs.
+        .capture_action(|_: &IndentInline, w, cx| {
+            cx.stop_propagation();
+            w.focus_next(cx);
+        })
+        .capture_action(|_: &OutdentInline, w, cx| {
+            cx.stop_propagation();
+            w.focus_prev(cx);
+        })
+        .child(FieldFrame {
+            handle: f.focus_handle(cx),
+            input: Textarea::new(f).into_any_element(),
+        })
 }
 
 // Small line icons share a 24-unit grid and inherit the control's contrast.

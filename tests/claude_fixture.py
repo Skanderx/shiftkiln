@@ -81,8 +81,14 @@ assert set(tools.split(',')) == allowed
 assert set(args[args.index('--allowedTools')+1].split(',')) == allowed
 assert args[args.index('--model')+1] == 'sonnet'
 prompt = sys.stdin.read()
+if (root / 'capture').exists():
+    (root / ('claude' + '-' + 'implementation' + '.txt')).write_text(prompt)
 assert "fixture task" in prompt and "fixture task" not in " ".join(args)
 assert "private-check-marker" not in prompt
+if mode == 'wait':
+    deadline = time.monotonic()+12
+    while (root/'wait').exists() and time.monotonic() < deadline:
+        time.sleep(.03)
 if mode in ('hard', 'unconfirmed'):
     if mode == 'hard':
         (root / 'claude_used').write_text('100')
@@ -103,7 +109,16 @@ else:
         assert 'Reproduce the failure locally' not in prompt
     with target.open("a") as out:
         out.write("green\n")
+usage = {}
+if setting("tokens") == "yes":
+    usage = {
+        "private-model-1":{"inputTokens":8, "outputTokens":5, "cacheReadInputTokens":12, "cacheCreationInputTokens":10},
+        "private-model-2":{"inputTokens":3, "outputTokens":7, "cacheReadInputTokens":2, "cacheCreationInputTokens":0},
+    }
+if setting("tokens") == "bad":
+    usage = {"private-model-1":{"inputTokens":-42, "outputTokens":10}}
 send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
+      'modelUsage':usage,
       'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
       'permission_denials':['private-denial'] if mode == 'denied' else [],
-      'result':'Implemented with the Claude Code CLI'})
+      'result':'BLOCKED\nNeed the target platform.' if mode == 'blocked' else 'Implemented with the Claude Code CLI'})

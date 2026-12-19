@@ -724,7 +724,7 @@ fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
     let status = f.ok(&["implementer", "claude"]);
     assert_eq!(status["implementer"], "claude");
     assert_eq!(status["reviewer"], "codex");
-    assert_eq!(status["version"], 2);
+    assert_eq!(status["version"], 3);
     assert_eq!(status["limit"], 69);
     assert_eq!(status["providers"]["codex"]["limit"], 69);
     assert_eq!(status["providers"]["claude"]["limit"], 85);
@@ -1101,4 +1101,415 @@ fn retrying_one_usage_check_preserves_pause_and_other_provider_failures() {
     assert!(state.claude.blocker.is_none());
     assert_eq!(state.codex.blocker.as_deref(), Some("Codex unavailable"));
     assert_eq!(f.calls(), "");
+}
+
+#[test]
+fn a_reported_blocker_keeps_partial_edits_and_waits_for_owner_input() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_mode", "blocked");
+    f.ready("ok");
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["phase"], "implement");
+    assert_eq!(held["task"]["blocker"]["provider"], "claude");
+    assert_eq!(
+        held["task"]["blocker"]["reason"],
+        "Need the target platform."
+    );
+    assert!(held["task"]["commit"].is_null());
+    assert!(
+        Path::new(held["worktree"].as_str().unwrap())
+            .join("example.txt")
+            .exists()
+    );
+    f.once();
+    assert_eq!(f.calls(), "claude-auth\nclaude-usage\nclaude-implement\n");
+    f.set("claude_mode", "ok");
+    f.set("capture", "yes");
+    f.ok(&["retry", "1", "--note", "Target macOS"]);
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert!(done["task"]["blocker"].is_null());
+    for file in ["claude-implementation.txt", "codex-read-only.txt"] {
+        let prompt = fs::read_to_string(f.bin.join(file)).unwrap();
+        assert!(prompt.contains("Need the target platform."));
+        assert!(prompt.contains("Owner clarification\nTarget macOS"));
+    }
+    assert_eq!(done["task"]["attempts"], 2);
+}
+
+#[test]
+fn codex_can_request_input_during_implementation_or_review_without_spending_a_repair() {
+    for (mode, phase) in [("blocked", "implement"), ("review_blocked", "review")] {
+        let f = Fixture::new();
+        f.ready(mode);
+        let report = f.once();
+        assert_eq!(report["task"]["status"], "held");
+        assert_eq!(report["task"]["blocker"]["provider"], "codex");
+        assert_eq!(report["task"]["phase"], phase);
+        assert_eq!(report["task"]["attempts"], 1);
+        assert!(!report["task"]["revised"].as_bool().unwrap());
+        assert_eq!(f.ok(&["list"])[0]["needs_input"], true);
+        assert_eq!(f.ok(&["status"])["needs_input"], 1);
+        f.set("mode", "ok");
+        f.ok(&["retry", "1"]);
+        let done = f.once();
+        assert_eq!(done["task"]["status"], "done");
+        assert_eq!(f.ok(&["status"])["needs_input"], 0);
+        if phase == "review" {
+            assert_eq!(
+                f.calls(),
+                "usage\nimplement\nquick\nfull\nusage\nreview\nusage\nreview\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn implementation_and_review_can_see_their_actual_deadlines_and_only_relevant_context() {
+    let f = Fixture::new();
+    f.set("claude_mode", "wait");
+    f.set("capture", "true");
+    f.set("wait", "true");
+    f.ok(&["implementer", "claude"]);
+    f.ready("ok");
+    let worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.bin.join("claude-implementation.txt").exists());
+    let active = f.ok(&["status"])["active"].clone();
+    f.clear_wait();
+    parse(worker.wait_with_output().unwrap());
+    let started = active["since"].as_i64().unwrap();
+    let utc = |at| jiff::Timestamp::from_second(at).unwrap().to_string();
+    assert_eq!(active["deadline_at"], started + 1800);
+    let sent = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(sent.contains(&utc(started)));
+    assert!(sent.contains(&utc(started + 1800)));
+    for prompt in [&sent, &review] {
+        assert!(prompt.contains("Deadline") && prompt.contains("30 min"));
+        assert!(!prompt.contains("Owner clarification") && !prompt.contains("Previous findings"));
+        assert_eq!(prompt.matches("fixture task").count(), 1);
+        assert!(prompt.contains("BLOCKED") || prompt.contains("blocked"));
+        assert!(!prompt.contains("private-account") && !prompt.contains("private-check-marker"));
+    }
+    assert!(!sent.contains("Implementation summary"));
+    assert!(review.contains("Implemented with the Claude Code CLI"));
+    assert_eq!(f.ok(&["show", "1"])["task"]["status"], "done");
+}
+
+#[test]
+fn success_criteria_are_pinned_for_implementation_repair_review_and_key_reuse() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("capture", "true");
+    f.set("mode", "revise_once");
+    f.set("claude_mode", "review_repair");
+    let criteria = "Preserve empty values when reopening.";
+    let args = [
+        "add",
+        "fixture task",
+        "--prompt",
+        "Users lose filters when navigating back.",
+        "--accept",
+        criteria,
+        "--key",
+        "criteria",
+    ];
+    assert_eq!(f.ok(&args)["id"], 1);
+    assert_eq!(f.ok(&args)["id"], 1);
+    let mut changed = args;
+    changed[5] = "A different outcome.";
+    f.bad(&changed);
+    f.bad(&["add", "fixture task", "--accept", "  "]);
+    f.bad(&["add", "fixture task", "--accept", &"a".repeat(4097)]);
+    f.ok(&["resume"]);
+    let done = f.once();
+    assert_eq!(done["task"]["acceptance"], criteria);
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["attempts"], 2);
+    for path in ["claude-implementation.txt", "codex-read-only.txt"] {
+        let sent = fs::read_to_string(f.bin.join(path)).unwrap();
+        assert_eq!(sent.matches(criteria).count(), 1);
+        assert!(sent.contains("Users lose filters"));
+    }
+}
+
+#[test]
+fn upgrading_v2_preserves_assignments_and_only_writes_after_an_edit() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ready("ok");
+    f.edit_state(|s| {
+        s["version"] = 2.into();
+        let task = s["tasks"][0].as_object_mut().unwrap();
+        task.remove("blocker");
+        task.remove("acceptance");
+        // No v2 owner could approve a check hint, even with extra fields.
+        s["tasks"][0]["project"]["share_check_hints"] = true.into();
+        s["projects"][0]["share_check_hints"] = true.into();
+    });
+    let path = f.home.join("queue.json");
+    let before = fs::read(&path).unwrap();
+    let status = f.ok(&["status"]);
+    assert_eq!(status["version"], 3);
+    assert_eq!(status["projects"][0]["share_check_hints"], false);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    f.ok(&["pause"]);
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 3);
+    assert_eq!(saved["tasks"][0]["implementer"], "claude");
+    assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], false);
+    assert!(saved["tasks"][0]["acceptance"].is_null());
+    assert_eq!(f.calls(), "");
+    f.edit_state(|s| s["version"] = 4.into());
+    f.bad(&["resume"]);
+}
+
+#[test]
+fn repairs_get_the_exit_code_and_only_explicit_check_hints_pinned_at_submission() {
+    for share in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["implementer", "claude"]);
+        f.set("capture", "yes");
+        f.set("claude_mode", "fail_once");
+        f.set(
+            "fixture-check",
+            r#"#!/bin/sh
+echo private-check-marker >&2
+if [ -n "$SHIFTKILN_HINT_FILE" ]; then
+    printf '%s\n' 'The saved value must end with a newline.' > "$SHIFTKILN_HINT_FILE"
+fi
+grep -q green example.txt || exit 17
+"#,
+        );
+        let args = [
+            "init",
+            "--check",
+            "fixture-check full",
+            "--quick",
+            "fixture-check quick",
+            "--share-check-hints",
+        ];
+        if share {
+            f.ok(&args);
+        }
+        f.ready("ok");
+        f.ok(if share { &args[..5] } else { &args });
+        let report = f.once();
+        assert_eq!(report["task"]["status"], "done", "{report}");
+        assert_eq!(report["task"]["project"]["share_check_hints"], share);
+        assert_eq!(report["task"]["attempts"], 2);
+        let repair = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+        let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+        assert!(repair.contains("fixture-check quick, exit 17"), "{repair}");
+        assert_eq!(repair.contains("must end with a newline"), share);
+        assert!(!review.contains("must end with a newline"));
+        assert!(!report.to_string().contains("private-check-marker"));
+        assert!(
+            fs::read_to_string(f.home.join("checks/1/1-quick.log"))
+                .unwrap()
+                .contains("private-check-marker")
+        );
+        assert_eq!(fs::read_dir(f.home.join("checks/1")).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn a_check_stopped_by_a_signal_holds_the_step_instead_of_spending_a_repair() {
+    let f = Fixture::new();
+    f.set("fixture-check", "#!/bin/sh\nkill -TERM $$\n");
+    f.ready("ok");
+    let t = &f.once()["task"];
+    assert_eq!(t["status"], "held");
+    assert_eq!(t["phase"], "quick_check");
+    assert!(t["note"].as_str().unwrap().contains("signal"));
+    assert_eq!(t["attempts"], 1);
+    assert_eq!(t["revised"], false);
+}
+
+#[test]
+fn stats_measure_repair_cost_by_provider_without_counting_probes_or_saving_raw_data() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("claude_tokens", "yes");
+    f.set("tokens", "yes");
+    f.set("claude_mode", "fail_once");
+    f.ready("ok");
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    let before = f.calls();
+    let stats = f.ok(&["stats"]);
+    assert_eq!(stats, f.ok(&["stats", "1"]));
+    f.bad(&["stats", "999"]);
+    assert_eq!(f.calls(), before);
+    assert_eq!(stats["steps"], 8);
+    assert_eq!(stats["legacy_steps"], 0);
+    assert_eq!(stats["commits"], 1);
+    assert_eq!(stats["revisions"], 1);
+    assert_eq!(stats["checks"], 3);
+    assert_eq!(stats["failed_checks"], 1);
+    let claude = &stats["providers"]["claude"];
+    assert_eq!(claude["attempts"], 2);
+    assert_eq!(claude["reports"], 2);
+    assert_eq!(claude["tokens"]["input"], 70);
+    assert_eq!(claude["tokens"]["output"], 24);
+    let codex = &stats["providers"]["codex"];
+    assert_eq!(codex["reviews"], 1);
+    assert_eq!(codex["attempts"], 1);
+    assert_eq!(codex["tokens"]["input"], 210);
+    assert_eq!(codex["tokens"]["output"], 42);
+    assert!(stats["elapsed_ms"].as_u64().unwrap() >= claude["elapsed_ms"].as_u64().unwrap());
+    assert_eq!(done["events"][2]["outcome"], "revision");
+    assert_eq!(done["events"][1]["provider"], "claude");
+    assert_eq!(done["events"][1]["tokens"]["input"], 35);
+    assert!(!stats.to_string().contains("fixture"));
+    assert!(
+        !fs::read_to_string(f.home.join("queue.json"))
+            .unwrap()
+            .contains("private-model")
+    );
+}
+
+#[test]
+fn stats_distinguish_missing_reports_legacy_steps_and_unavailable_providers() {
+    let f = Fixture::new();
+    f.edit_state(|s| {
+        s["events"] = serde_json::json!([{
+            "id":1, "phase":"implement", "at":1, "seconds":2, "message":"One revision requested."
+        }])
+    });
+    f.ready("ok");
+    f.set("used", "100");
+    f.once();
+    let stats = f.ok(&["stats"]);
+    assert_eq!(stats["legacy_steps"], 1);
+    assert_eq!(stats["revisions"], 0);
+    assert_eq!(stats["providers"]["codex"]["attempts"], 0);
+    f.set("used", "3");
+    f.set("tokens", "bad");
+    f.set("mode", "blocked");
+    f.ok(&["usage"]);
+    f.once();
+    let stats = f.ok(&["stats"]);
+    assert_eq!(stats["needs_input"], 1);
+    assert_eq!(stats["providers"]["codex"]["attempts"], 1);
+    assert_eq!(stats["providers"]["codex"]["reports"], 0);
+    assert!(stats["providers"]["codex"]["tokens"].is_null());
+    f.ok(&["cancel", "1"]);
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["add", "second fixture task"]);
+    f.set("mode", "ok");
+    f.set("claude_tokens", "bad");
+    f.ok(&["run", "--once"]);
+    let second = f.ok(&["stats", "2"]);
+    assert_eq!(second["commits"], 1);
+    assert_eq!(second["needs_input"], 0);
+    assert_eq!(second["providers"]["claude"]["attempts"], 1);
+    assert_eq!(second["providers"]["claude"]["reports"], 0);
+    assert!(second["providers"]["claude"]["tokens"].is_null());
+    assert_eq!(f.ok(&["stats"])["needs_input"], 1);
+}
+
+#[test]
+fn missing_host_checks_are_caught_before_spending_a_model_attempt() {
+    let f = Fixture::new();
+    let missing = f.bin.join("missing-check");
+    f.bad(&["init", "--check", missing.to_str().unwrap()]);
+    f.bad(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--quick",
+        missing.to_str().unwrap(),
+    ]);
+    let check = f.bin.join("fixture-check");
+    let offline = f.bin.join("offline");
+    fs::rename(&check, &offline).unwrap();
+    f.ready("ok");
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["phase"], "implement");
+    assert_eq!(held["task"]["attempts"], 0);
+    assert!(
+        held["task"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-check")
+    );
+    assert_eq!(f.calls(), "");
+    assert_eq!(f.ok(&["stats"])["providers"]["codex"]["attempts"], 0);
+    fs::rename(&offline, &check).unwrap();
+    f.ok(&["retry", "1"]);
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["attempts"], 1);
+}
+
+#[test]
+fn an_identical_quick_check_runs_once_with_the_full_check_budget() {
+    let f = Fixture::new();
+    let project = f.ok(&[
+        "init",
+        "--check",
+        "fixture-check full",
+        "--quick",
+        "fixture-check  'full'",
+    ]);
+    assert!(project["quick"].is_null());
+    f.ready("ok");
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(f.calls(), "usage\nimplement\nfull\nusage\nreview\n");
+    assert_eq!(f.ok(&["stats"])["checks"], 1);
+    assert_eq!(done["events"][2]["phase"], "check");
+}
+
+#[test]
+fn activity_filters_after_eviction_and_tracks_revision_limits_separately() {
+    let f = Fixture::new();
+    f.ready("revise");
+    f.edit_state(|s| {
+        s["events"] = (0..256)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 1, "phase": "check", "at": i, "seconds": 2,
+                    "message":"Legacy check", "outcome":if i == 0 { "committed" } else { "legacy" }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+    });
+    let result = f.once();
+    assert_eq!(result["task"]["status"], "held");
+    let events = result["events"].as_array().unwrap();
+    assert_eq!(events.len(), 256);
+    assert_eq!(events.last().unwrap()["outcome"], "revision_limit");
+    let stats = f.ok(&["stats", "1"]);
+    assert_eq!(stats["steps"], 256);
+    assert_eq!(stats["legacy_steps"], 247);
+    assert_eq!(stats["commits"], 0);
+    assert_eq!(stats["revisions"], 1);
+    assert_eq!(stats["revision_limits"], 1);
+    assert_eq!(stats["providers"]["codex"]["attempts"], 4);
+    assert_eq!(stats["providers"]["codex"]["reviews"], 2);
+}
+
+#[test]
+fn check_preflight_does_not_require_a_repository_script_before_implementation() {
+    let f = Fixture::new();
+    f.ok(&["init", "--check", "./new-check"]);
+    f.ready("ok");
+    let t = &f.once()["task"];
+    assert_eq!(t["phase"], "check");
+    assert_eq!(t["attempts"], 1);
+    assert_eq!(f.calls(), "usage\nimplement\n");
+    let s = f.ok(&["stats"]);
+    assert_eq!(s["failed_checks"], 1);
+    assert_eq!(s["failures"], 1);
+    assert_eq!(s["revisions"], 0);
 }

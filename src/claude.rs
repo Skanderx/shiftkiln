@@ -1,8 +1,10 @@
 //! Claude Code owns its authentication. Parse its built-in local /usage command
 //! independently from model output. Never persist the report or account data.
 use crate::{
-    Meter, Provider, now,
-    provider::{ExpiredMeter, Reply, exchange},
+    Meter, Provider, Tokens,
+    harness::Turn,
+    now,
+    provider::{ExpiredMeter, Reply, Response, exchange},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::{
@@ -15,7 +17,7 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SUBSCRIPTION: &str =
@@ -52,41 +54,57 @@ fn print_command(tools: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn invoke(cmd: Command, input: Option<&str>, timeout: u64) -> Result<(Value, bool)> {
-    let input = input.map(str::to_owned);
-    let (data, status) = exchange(
-        Provider::Claude,
-        cmd,
-        Duration::from_secs(timeout),
-        move |mut stdin, stdout| {
-            if let Some(text) = input {
-                stdin.write_all(text.as_bytes())?;
-            }
-            drop(stdin);
-            let mut bytes = Vec::new();
-            stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= MAX_OUTPUT,
-                "Claude Code exceeded the response limit"
-            );
-            serde_json::from_slice(&bytes).map_err(|_| {
-                anyhow!("Unexpected Claude Code output. Check the CLI version and login")
-            })
-        },
-    )?;
+fn invoke(cmd: Command, input: Option<String>, deadline: Instant) -> Result<(Value, bool)> {
+    let (data, status) = exchange(Provider::Claude, cmd, deadline, move |mut stdin, stdout| {
+        if let Some(text) = input {
+            stdin.write_all(text.as_bytes())?;
+        }
+        drop(stdin);
+        let mut bytes = Vec::new();
+        stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_OUTPUT,
+            "Claude Code exceeded the response limit"
+        );
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("Unexpected Claude Code output. Check the CLI version and login"))
+    })?;
     Ok((data, status.success()))
 }
 
-pub(crate) fn implement(dir: &Path, prompt: &str) -> Result<Reply> {
+// Claude reports uncached input, cache reads and cache creation separately.
+// Keep counts only. Partial per-model data would understate the session total.
+fn token_counts(usage: &Value) -> Option<Tokens> {
+    let models = usage.as_object()?;
+    if models.is_empty() {
+        return None;
+    }
+    models
+        .values()
+        .try_fold(Tokens::default(), |mut sum, model| {
+            for field in [
+                "inputTokens",
+                "cacheReadInputTokens",
+                "cacheCreationInputTokens",
+            ] {
+                sum.input = sum.input.checked_add(model[field].as_u64()?)?;
+            }
+            sum.output = sum.output.checked_add(model["outputTokens"].as_u64()?)?;
+            Some(sum)
+        })
+}
+
+pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
     const TOOLS: &str = "Read,Glob,Grep,Edit,Write";
     let mut cmd = print_command(TOOLS)?;
     cmd.current_dir(dir)
         .args(["--model", "sonnet", "--allowedTools", TOOLS]);
-    let (data, ok) = invoke(cmd, Some(prompt), 1800)?;
+    let (data, ok) = invoke(cmd, Some(turn.prompt), turn.deadline)?;
     ensure!(
         data["type"] == "result" && data["local_command"].is_null(),
         "Expected a Claude Code implementation result. Inspect the worktree."
     );
+    let tokens = token_counts(&data["modelUsage"]);
     let summary = data["result"].as_str().unwrap_or("").trim();
     // Only classifier fields or a failure from the CLI may signal a limit.
     // Text from a successful model turn is never a usage report.
@@ -95,7 +113,10 @@ pub(crate) fn implement(dir: &Path, prompt: &str) -> Result<Reply> {
             || summary.starts_with("You've hit your limit")
             || summary.starts_with("You've hit your usage limit"))
     {
-        return Ok(Reply::Limited);
+        return Ok(Response {
+            reply: Reply::Limited,
+            tokens,
+        });
     }
     ensure!(
         data["permission_denials"]
@@ -112,7 +133,10 @@ pub(crate) fn implement(dir: &Path, prompt: &str) -> Result<Reply> {
             && (1..=32_768).contains(&summary.len()),
         "Claude Code did not finish the implementation. Inspect the worktree before retrying."
     );
-    Ok(Reply::Complete(summary.to_owned()))
+    Ok(Response {
+        reply: Reply::implementation(summary.to_owned()),
+        tokens,
+    })
 }
 
 pub(crate) fn probe() -> Result<Vec<Meter>> {
@@ -120,7 +144,7 @@ pub(crate) fn probe() -> Result<Vec<Meter>> {
     let mut auth = command()?;
     auth.current_dir(tmp.path())
         .args(["auth", "status", "--json"]);
-    let (account, ok) = invoke(auth, None, 20)?;
+    let (account, ok) = invoke(auth, None, Instant::now() + Duration::from_secs(20))?;
     ensure!(
         ok && account["loggedIn"] == true
             && account["authMethod"] == "claude.ai"
@@ -133,7 +157,7 @@ pub(crate) fn probe() -> Result<Vec<Meter>> {
     );
     let mut usage = print_command("")?;
     usage.current_dir(tmp.path()).args(["--", "/usage"]);
-    let (data, ok) = invoke(usage, None, 45)?;
+    let (data, ok) = invoke(usage, None, Instant::now() + Duration::from_secs(45))?;
     ensure!(
         ok && data["type"] == "result"
             && data["subtype"] == "success"

@@ -135,7 +135,7 @@ fn turn(answer: &str, review: bool) -> Result<Reply> {
         json!({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":answer}}),
         json!({"type":"turn.completed","usage":{"output_tokens":40}}),
     ];
-    result(events.into_iter().map(Ok), review)
+    Ok(result(events.into_iter().map(Ok), review)?.reply)
 }
 
 #[test]
@@ -197,7 +197,10 @@ fn separate_quota_from_transport_failure_and_model_text() {
         let event = json!({"type":"turn.failed", "error":error});
         assert!(matches!(
             result(std::iter::once(Ok(event)), false),
-            Ok(Reply::Limited)
+            Ok(Response {
+                reply: Reply::Limited,
+                ..
+            })
         ));
     }
     let error = json!({"type":"error","message":"429 sensitive server details"});
@@ -240,7 +243,7 @@ fn deadline_covers_a_descendant_holding_a_pipe() {
     let error = exchange(
         Provider::Codex,
         cmd,
-        Duration::from_millis(150),
+        Instant::now() + Duration::from_millis(150),
         |_, mut stdout| {
             std::io::copy(&mut stdout, &mut std::io::sink())?;
             Ok(())

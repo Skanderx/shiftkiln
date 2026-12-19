@@ -1,5 +1,5 @@
 //! Shared boundaries for the two user-installed command line programs.
-use crate::{Provider, claude, codex};
+use crate::{Provider, Tokens, claude, codex};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,11 +20,39 @@ pub struct Meter {
 }
 
 #[derive(Debug)]
+pub(crate) struct Response {
+    pub reply: Reply,
+    pub tokens: Option<Tokens>,
+}
+
+#[derive(Debug)]
 pub enum Reply {
     Complete(String),
+    Blocked(String),
     Approved(String),
     Revise(String),
     Limited,
+}
+
+impl Reply {
+    /// Both implementers use one explicit stop signal in their final response.
+    /// A blocker can only hold work. Text can never authorize a commit.
+    pub(crate) fn implementation(text: String) -> Self {
+        let body = text.trim();
+        let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+        let reason = if matches!(first.trim(), "BLOCKED" | "**BLOCKED**") {
+            Some(rest)
+        } else {
+            ["BLOCKED:", "**BLOCKED**:", "**BLOCKED:**"]
+                .into_iter()
+                .find_map(|marker| body.strip_prefix(marker))
+        };
+        match reason.map(str::trim) {
+            Some("") => Self::Blocked("The implementer reported a blocker without details.".into()),
+            Some(value) => Self::Blocked(value.into()),
+            None => Self::Complete(text),
+        }
+    }
 }
 
 /// A valid but expired meter can briefly persist after the reported reset.
@@ -76,11 +104,14 @@ impl Provider {
 pub(crate) fn exchange<T: Send + 'static>(
     provider: Provider,
     mut cmd: Command,
-    timeout: Duration,
+    deadline: Instant,
     io: impl FnOnce(ChildStdin, ChildStdout) -> Result<T> + Send + 'static,
 ) -> Result<(T, ExitStatus)> {
     let name = provider.label();
-    let deadline = Instant::now() + timeout;
+    ensure!(
+        Instant::now() < deadline,
+        "{name} session deadline passed before launch"
+    );
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::piped())
@@ -115,4 +146,45 @@ pub(crate) fn exchange<T: Send + 'static>(
         let _ = child.wait();
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_first_line_can_request_input() {
+        for text in [
+            "BLOCKED: missing file",
+            "BLOCKED\r\nmissing file",
+            "**BLOCKED**\nmissing file",
+            "BLOCKED",
+        ] {
+            assert!(
+                matches!(Reply::implementation(text.into()), Reply::Blocked(reason) if !reason.is_empty()),
+                "{text}"
+            );
+        }
+        for text in [
+            "Fixed BLOCKED: status",
+            "BLOCKED_COUNT = 0",
+            "Summary\nBLOCKED",
+            "BLOCKED cases now work",
+        ] {
+            assert!(
+                matches!(Reply::implementation(text.into()), Reply::Complete(_)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_budget_never_launches_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir.path()).args(["-c", "touch launched"]);
+        let err = exchange(Provider::Claude, cmd, Instant::now(), |_, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("before launch"));
+        assert!(!dir.path().join("launched").exists());
+    }
 }
