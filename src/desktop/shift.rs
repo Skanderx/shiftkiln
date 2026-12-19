@@ -2,6 +2,7 @@
 use super::*;
 use crate::Overview;
 use gpui::{Div, Role, relative};
+use gpui_base::TestSupportExt as _;
 use jiff::{Timestamp, tz::TimeZone};
 
 fn clock(at: i64) -> String {
@@ -195,7 +196,28 @@ impl Panel {
                     } else {
                         "Two tasks running"
                     };
-                    return (title.into(), view.reason.clone());
+                    let detail = if self.state.projects.len() > 1 {
+                        self.state
+                            .running()
+                            .map(|a| {
+                                let step = if a.probing {
+                                    "Checking usage"
+                                } else {
+                                    a.phase.label()
+                                };
+                                let project = self
+                                    .state
+                                    .task(a.id)
+                                    .map(|t| self.queue_project(t))
+                                    .unwrap_or_default();
+                                format!("#{} {step} · {project}", a.id)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        view.reason.clone()
+                    };
+                    return (title.into(), detail);
                 }
                 let a = self.state.active.as_ref().unwrap();
                 let title = if view.mode == Mode::Pausing {
@@ -227,10 +249,15 @@ impl Panel {
                     };
                     detail.push_str(&format!("  ·  {caption}"));
                 }
+                if self.state.projects.len() > 1
+                    && let Ok(task) = self.state.task(a.id)
+                {
+                    detail.push_str(&format!("  ·  {}", self.queue_project(task)));
+                }
                 (title, detail)
             }
             Mode::Limited => (
-                format!("{provider} is waiting"),
+                format!("Waiting for {provider}"),
                 view.reason
                     .strip_prefix(&format!("{provider} · "))
                     .unwrap_or(&view.reason)
@@ -259,7 +286,13 @@ impl Panel {
         }
     }
 
-    fn timeline(&self, view: &Overview, at: i64, cx: &Context<Self>) -> gpui_base::Button {
+    fn timeline(
+        &self,
+        view: &Overview,
+        at: i64,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> gpui_base::Button {
         let schedule = self.state.schedule.as_ref();
         let mut marks = Vec::new();
         let mut resets = Vec::new();
@@ -370,7 +403,9 @@ impl Panel {
                                     .child(icon(NEXT, 13., MIST)),
                             ),
                     )
-                    .child(strip(&self.hours, schedule, at, &marks, true))
+                    .when(!compact, |s| {
+                        s.child(strip(&self.hours, schedule, at, &marks, true))
+                    })
                     .when(!marks.is_empty(), |s| s.child(legend)),
             )
     }
@@ -434,7 +469,8 @@ impl Panel {
                     state
                         .id("worker")
                         .role(Role::Status)
-                        .aria_label(format!("{title}. {detail}")),
+                        .aria_label(format!("{title}. {detail}"))
+                        .test_support(),
                 ),
             );
         let top = if stacked {
@@ -443,7 +479,12 @@ impl Panel {
                 .px(px(9.))
                 .py(px(5.))
                 .child(status)
-                .child(self.timeline(&view, at, cx))
+                .child(self.timeline(
+                    &view,
+                    at,
+                    width < 465. && self.state.tasks.iter().any(|t| t.status == Status::Queued),
+                    cx,
+                ))
         } else {
             row()
                 .gap(px(20.))
@@ -453,7 +494,7 @@ impl Panel {
                 .child(
                     col()
                         .w(px((width * 0.37).min(430.)))
-                        .child(self.timeline(&view, at, cx)),
+                        .child(self.timeline(&view, at, false, cx)),
                 )
         };
         col()

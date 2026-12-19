@@ -162,7 +162,7 @@ impl Panel {
         } else {
             "Connect your first project"
         };
-        let description = "Give an agent a task. Shiftkiln runs your checks and a separate Codex review before making a local commit.";
+        let description = "Choose a Git repository you trust. You’ll set the check command before adding your first task.";
         let intro = col()
             .flex_1()
             .gap(px(12.))
@@ -204,7 +204,7 @@ impl Panel {
             (
                 "01",
                 "Connect a repository",
-                "Choose a local Git project and its check command.",
+                "Choose the commands Shiftkiln can run locally.",
             ),
             (
                 "02",
@@ -218,7 +218,7 @@ impl Panel {
                 } else {
                     "Review the result"
                 },
-                "Each task gets a separate branch. You choose what to merge.",
+                "Shiftkiln runs checks and a separate Codex review before committing locally. You choose what to merge.",
             ),
         ];
         let journey = if narrow { col() } else { row().items_start() }
@@ -316,6 +316,24 @@ impl Panel {
             .child(add)
     }
 
+    // Keep names stable across filters and show only the parents needed
+    // to distinguish this checkout from other registered projects.
+    pub(super) fn queue_project(&self, task: &Task) -> String {
+        let root = &task.project.root;
+        for parent in root.ancestors().skip(1) {
+            let suffix = root.strip_prefix(parent).unwrap();
+            if !self
+                .state
+                .projects
+                .iter()
+                .any(|other| other.root != *root && other.root.ends_with(suffix))
+            {
+                return suffix.display().to_string();
+            }
+        }
+        root.display().to_string()
+    }
+
     // One shortcut, including when the queue is paused. Prefer a question
     // with a direct answer, then the most recently held step.
     fn attention_task(&self) -> Option<&Task> {
@@ -361,6 +379,11 @@ impl Panel {
                     ALERT,
                 )
             };
+        let name = if self.state.projects.len() > 1 {
+            format!("{name}  ·  {}", self.queue_project(t))
+        } else {
+            name
+        };
         let reason = replies::preview(reason);
         let summary = bold(reason.clone(), 14., INK).truncate();
         let link = row()
@@ -375,7 +398,7 @@ impl Panel {
                     row()
                         .justify_between()
                         .gap(px(6.))
-                        .child(bold(name.clone(), 13., AMBER))
+                        .child(bold(name.clone(), 13., AMBER).truncate())
                         .child(link),
                 )
                 .child(summary)
@@ -383,7 +406,11 @@ impl Panel {
             row()
                 .gap(px(15.))
                 .child(icon(symbol, 20., AMBER))
-                .child(bold(name.clone(), 14., AMBER).flex_none())
+                .child(
+                    bold(name.clone(), 14., AMBER)
+                        .max_w(px(width * 0.4))
+                        .truncate(),
+                )
                 .child(summary.flex_1())
                 .child(link)
         };
@@ -409,6 +436,42 @@ impl Panel {
         )
     }
 
+    fn wait_reason(&self, task: &Task, at: i64) -> Option<String> {
+        if self.state.is_active(task.id) {
+            return None;
+        }
+        if let Some((parent, reason)) = self.state.dependency_wait(task) {
+            return Some(match reason {
+                "approval" => format!("Approve #{parent}"),
+                "integration" => "Combine branches".into(),
+                _ if self
+                    .state
+                    .task(parent)
+                    .is_ok_and(|t| t.status == Status::Held) =>
+                {
+                    format!("After #{parent} (held)")
+                }
+                _ => format!("After #{parent}"),
+            });
+        }
+        let provider = self.state.waiting_on(task, at)?;
+        let quota = self.state.quota(provider);
+        let name = provider.label();
+        Some(if quota.blocker.is_some() {
+            format!("Retry {name} usage")
+        } else if quota.recheck.as_ref().is_some_and(|r| r.at > at) {
+            format!("Awaiting {name} usage")
+        } else if quota
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.wait_until(quota.limit, at).is_err())
+        {
+            format!("Check {name} usage")
+        } else {
+            format!("{name} usage limit")
+        })
+    }
+
     fn task_list(&self, width: f32, cx: &Context<Self>) -> Div {
         let mut tasks = self
             .state
@@ -426,21 +489,71 @@ impl Panel {
             None
         };
         let offset = usize::from(attention.is_some());
+        let at = now();
+        // Jump within the loaded page without sorting by a changing quota.
+        let mut jump = None;
+        if width < 465.
+            && self.screen == Screen::Queue
+            && self.filter == Filter::Current
+            && !tasks.is_empty()
+        {
+            let (index, caption) = tasks
+                .iter()
+                .take(self.per_page)
+                .enumerate()
+                .find_map(|(i, task)| {
+                    self.wait_reason(task, at)
+                        .map(|why| (i, format!("#{} waiting · {why}", task.id)))
+                })
+                .unwrap_or_else(|| (0, "Show tasks".into()));
+            let anchor = gpui::ScrollAnchor::for_handle(self.scroll.clone());
+            jump = Some((index, anchor.clone()));
+            let focus = self.list_focus[index + offset].clone();
+            list = list
+                .child(
+                    gpui_base::Button::new("show-queue-row")
+                        .accessibility_label(format!(
+                            "{caption}. Jump to task #{}",
+                            tasks[index].id
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .min_h(px(32.))
+                        .cursor_pointer()
+                        .px(px(9.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(WHITE))
+                        .hover(|s| s.bg(rgb(TINT)))
+                        .focus_visible(|s| s.border_color(rgb(FOCUS)))
+                        .child(bold(caption, 13., TEAL).truncate())
+                        .child(bold("↓", 15., TEAL))
+                        .on_click(move |_, w, cx| {
+                            w.focus(&focus, cx);
+                            anchor.scroll_to(w, cx);
+                        }),
+                )
+                .child(div().h(px(6.)));
+        }
         if let Some(q) = attention {
             list = list.child(q).child(div().h(px(8.)));
         }
-        let at = now();
-        let next = self.state.overview(self.online, at).task_id;
+        let view = self.state.overview(self.online, at);
         let compact = width < 800.;
         for (i, t) in tasks.iter().take(self.per_page).enumerate() {
             let active = self.state.is_active(t.id) && self.online;
-            let dependency = self.state.dependency_wait(t);
-            let waiting = self.state.waiting_on(t, at);
+            let waiting = self.wait_reason(t, at);
+            let delayed = waiting.is_some();
             let (status, ink) = match t.status {
                 Status::Queued if active => ("Running", RUST),
                 Status::Queued if self.state.is_active(t.id) => ("Stopped", RED),
-                Status::Queued if dependency.is_some() || waiting.is_some() => ("Waiting", AMBER),
-                Status::Queued if next == Some(t.id) => ("Next", TEAL),
+                Status::Queued if delayed => ("Waiting", AMBER),
+                Status::Queued if view.mode == Mode::Ready && view.task_id == Some(t.id) => {
+                    ("Ready", TEAL)
+                }
                 Status::Queued => ("Queued", MUTED),
                 Status::Done if t.commit.is_some() => (
                     t.human.status().label(),
@@ -451,22 +564,8 @@ impl Panel {
                 Status::Held if t.blocker.is_some() => (t.status_label(false), AMBER),
                 Status::Held => ("Held", RED),
             };
-            let detail = if let Some((parent, reason)) = dependency {
-                match reason {
-                    "approval" => format!("Approve #{parent}"),
-                    "integration" => "Combine branches".to_string(),
-                    _ => format!("After #{parent}"),
-                }
-            } else if let Some(p) = waiting {
-                format!(
-                    "{} · {}",
-                    p.label(),
-                    if t.phase == crate::Phase::Review {
-                        "Review"
-                    } else {
-                        "Implement"
-                    }
-                )
+            let detail = if let Some(reason) = waiting {
+                reason
             } else if t.can_check_edits() {
                 "Check existing edits".into()
             } else if t.status == Status::Held {
@@ -491,11 +590,13 @@ impl Panel {
             } else {
                 t.implementer.label().to_string()
             };
-            let project = t.project.name();
+            let project = self.queue_project(t);
             let selected = self.screen == Screen::Detail(t.id);
             let id = format!("#{}", t.id);
             let title = bold(t.title.clone(), 15., INK).truncate();
-            let secondary = if compact {
+            let secondary = if compact && (active || delayed) {
+                format!("{id}  ·  {detail}  ·  {project}")
+            } else if compact {
                 format!("{id}  ·  {project}  ·  {detail}")
             } else {
                 detail.clone()
@@ -508,6 +609,10 @@ impl Panel {
             )
             .track_focus(&self.list_focus[i + offset])
             .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
+            .when_some(
+                jump.as_ref().filter(|(index, _)| *index == i),
+                |s, (_, anchor)| s.anchor_scroll(Some(anchor.clone())),
+            )
             .w_full()
             .justify_start()
             .gap(px(if compact { 9. } else { 15. }))
@@ -523,11 +628,11 @@ impl Panel {
                     .h(px(if compact { 30. } else { 20. }))
                     .rounded(px(1.5))
                     .when(
-                        active || selected || t.status == Status::Held || status == "Next",
+                        active || selected || t.status == Status::Held || status == "Ready",
                         |s| s.bg(rgb(ink)),
                     ),
             );
-            if compact || t.status == Status::Held {
+            if compact || t.status == Status::Held || delayed {
                 b = b.child(
                     col().flex_1().gap(px(3.)).child(title).child(
                         small(if compact {

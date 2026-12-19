@@ -951,6 +951,96 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     pair["tasks"][1]["after"] = serde_json::Value::Null;
     pair["second"] = json!({"id":2,"phase":"check","since":now()-16,"probing":false});
     render(&pair, Mode::Running, "parallel")?;
+    let mut delayed = pair.clone();
+    let mut client = pair["projects"][0].clone();
+    client["root"] = "/sample/client/api".into();
+    let mut server = client.clone();
+    server["root"] = "/sample/server/api".into();
+    delayed["projects"] = json!([pair["projects"][0], client, server]);
+    delayed["tasks"][0]["project"] = client.clone();
+    delayed["tasks"][1]["project"] = server;
+    delayed["tasks"][3]["project"] = client.clone();
+    delayed["tasks"][4]["project"] = client;
+    delayed["claude"]["usage"]["windows"][0]["used"] = 95.into();
+    delayed["tasks"][4]["status"] = "queued".into();
+    delayed["tasks"][4]["after"] = 4.into();
+    let file = store.home().join("queue.json");
+    fs::write(&file, serde_json::to_vec(&delayed)?)?;
+    {
+        let mut narrow = Screen::new(store, 320., 454., out)?;
+        narrow.shot("parallel-wait-320")?;
+        narrow.reach("show-queue-row")?;
+        narrow.click("show-queue-row")?;
+        narrow.require(("task", 3_u64))?;
+    }
+    let mut compact = Screen::new(store, 396., 454., out)?;
+    compact.shot("parallel-wait")?;
+    let worker = compact.require("worker")?;
+    let summary = worker.label().unwrap_or_default();
+    ensure!(
+        summary.contains("#1 Implement · client/api") && summary.contains("#2 Check · server/api"),
+        "Ambiguous running projects: {summary}"
+    );
+    ensure!(
+        compact
+            .require("show-queue-row")?
+            .label()
+            .unwrap_or_default()
+            .contains("#3 waiting · Claude usage limit")
+    );
+    compact.click("show-queue-row")?;
+    compact.require(("task", 3_u64))?;
+    compact.key("enter")?;
+    compact.require("back")?;
+    compact.key("escape")?;
+    compact.reach("question")?;
+    ensure!(
+        compact
+            .require("question")?
+            .label()
+            .unwrap_or_default()
+            .contains("client/api")
+    );
+    compact.reach("held")?;
+    compact.click("held")?;
+    compact.reach(("task", 4_u64))?;
+    let held = compact.require(("task", 4_u64))?;
+    ensure!(held.label().unwrap_or_default().contains("client/api"));
+    let before = held.bounds();
+    compact.click(("task", 4_u64))?;
+    compact.require("back")?;
+    delayed["claude"]["usage"] = pair["claude"]["usage"].clone();
+    fs::write(&file, serde_json::to_vec(&delayed)?)?;
+    compact.key("escape")?;
+    ensure!(compact.require(("task", 4_u64))?.bounds() == before);
+    compact.key("enter")?;
+    compact.require("back")?;
+    compact.key("escape")?;
+    compact.reach("current")?;
+    compact.click("current")?;
+    compact.reach("show-queue-row")?;
+    ensure!(
+        compact
+            .require("show-queue-row")?
+            .label()
+            .unwrap_or_default()
+            .contains("#5 waiting · After #4 (held)"),
+        "The shortcut must follow the remaining dependency after capacity returns"
+    );
+    for (id, expected) in [
+        (1_u64, "Running. client/api. Implement"),
+        (2, "Running. server/api. Check"),
+        (3, "Queued. orchard. Claude"),
+        (5, "After #4 (held)"),
+    ] {
+        compact.reach(("task", id))?;
+        let row = compact.require(("task", id))?;
+        ensure!(
+            row.label().unwrap_or_default().contains(expected),
+            "Unexpected queue row {id}: {:?}",
+            row.label()
+        );
+    }
     pair["paused"] = true.into();
     render(&pair, Mode::Pausing, "parallel-pausing")?;
     sample["active"] = serde_json::Value::Null;
