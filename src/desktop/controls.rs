@@ -1,4 +1,7 @@
-use super::{Act, Panel};
+use super::{
+    Act, Panel,
+    brick::{self, Finish},
+};
 use gpui::{
     Context, Div, ElementId, Entity, Focusable, FontWeight, SharedString, Svg, div, prelude::*, px,
     rgb, svg,
@@ -8,54 +11,36 @@ use gpui_base::{
     input::{IndentInline, InputState, OutdentInline, TextareaState},
 };
 
-// Pale baseplate, dark enamel and moulded controls. Reserve the hot colours for status.
-pub const PAPER: u32 = 0xf4f4ec;
-pub const WHITE: u32 = 0xfffefa;
-pub const INK: u32 = 0x142844;
-pub const MUTED: u32 = 0x4c5f75;
-pub const LINE: u32 = 0xd5dce3;
-pub const FIELD: u32 = 0x73859e;
-pub const TINT: u32 = 0xdeefe9;
-pub const TEAL: u32 = 0x006250;
-pub const ACCENT: u32 = 0xffce48;
-pub const AMBER: u32 = 0x843800;
-pub const WARM: u32 = 0xffedbb;
-pub const RED: u32 = 0x9e2825;
-pub const WARN: u32 = 0xffe8e2;
-pub const NIGHT: u32 = 0x142849;
-pub const MIST: u32 = 0xd4e4ff;
-pub const MINT: u32 = 0x74e4ca;
-pub const RUST: u32 = 0xb53d23;
-pub const FOCUS: u32 = 0x174da2;
+// Wada 167 and 296. Slate casing, ecru wall and cream reading surface.
+pub const PAPER: u32 = 0xf3ebd2;
+pub const WHITE: u32 = 0xfcf8ec;
+pub const INK: u32 = 0x253338;
+pub const MUTED: u32 = 0x66513b;
+pub const LINE: u32 = 0xccc0a4;
+pub const FIELD: u32 = 0x8c806b;
+pub const TINT: u32 = 0xdce7dc;
+pub const TEAL: u32 = 0x26574d;
+pub const ACCENT: u32 = 0xe6be8a;
+pub const AMBER: u32 = 0x76431e;
+pub const WARM: u32 = 0xf0debc;
+pub const RED: u32 = 0x8a3d33;
+pub const WARN: u32 = 0xf5dfd1;
+pub const NIGHT: u32 = 0x34454c;
+pub const SCHEDULE_HOVER: u32 = 0x3e555b;
+pub const CLOSED_HOURS: u32 = 0x56676d;
+pub const PREVIEW_CLOSED_HOURS: u32 = 0xe0d5b8;
+pub const MIST: u32 = 0xe8e4d8;
+pub const MINT: u32 = 0xb4cdc2;
+pub const RUST: u32 = 0x864332;
+pub const FOCUS: u32 = 0x064f6e;
 
-pub const BLUE: u32 = 0x1658ba;
-pub const BLUE_EDGE: u32 = 0x0c3889;
-pub const HONEY: u32 = 0xc87a0e;
+pub const BLUE: u32 = 0x3b5964;
+pub const BLUE_EDGE: u32 = 0x243f48;
 
 // Paint the lip below the face. Pressing a control changes the relief, never
 // the layout or the size of its hit target.
 pub fn lip(ink: u32, depth: f32) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow::new(px(0.), px(depth), rgb(ink).into())]
-}
-
-// Studs live in the reserved space above the active tab. They are decorative,
-// have no focus handles, and never displace the control's name.
-fn tab_studs() -> Div {
-    row()
-        .absolute()
-        .top(px(-5.))
-        .left(gpui::relative(0.5))
-        .ml(px(-15.))
-        .gap(px(8.))
-        .children((0..2).map(|_| {
-            div()
-                .w(px(11.))
-                .h(px(5.))
-                .rounded_t(px(2.))
-                .bg(rgb(0xf7a923))
-                .border_t_2()
-                .border_color(rgb(0xffdf72))
-        }))
 }
 
 pub fn col() -> Div {
@@ -143,33 +128,26 @@ pub fn button(
         .styles(|s| s.disabled(|s| s.opacity(0.58).cursor_default()))
         .on_click(cx.listener(move |p, _, w, cx| p.act(act, w, cx)))
 }
+/// GPUI suppresses a disabled button's own interaction styles. Its decorative
+/// child also needs to stop observing the active group.
+pub(super) trait KeyState {
+    fn disabled_when(self, disabled: bool) -> Self;
+}
+impl KeyState for Button {
+    fn disabled_when(self, disabled: bool) -> Self {
+        self.disabled(disabled)
+            .when(disabled, |b| b.group("inactive-key"))
+    }
+}
+
 pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Panel>) -> Button {
-    button(id, name, act, cx)
-        .min_h(px(40.))
-        .px(px(15.))
-        .bg(rgb(BLUE))
-        .shadow(lip(BLUE_EDGE, 3.))
-        .text_color(rgb(WHITE))
-        .font_weight(FontWeight::SEMIBOLD)
-        .hover(|s| s.bg(rgb(0x104ba8)))
-        .active(|s| s.bg(rgb(BLUE_EDGE)).shadow(lip(BLUE_EDGE, 1.)))
-        .focus_visible(|s| {
-            s.bg(rgb(BLUE_EDGE))
-                .border_color(rgb(ACCENT))
-                .text_color(rgb(WHITE))
-        })
-        .child(name)
+    brick::key(button(id, name, act, cx).px(px(16.)), Finish::Sage, false).child(name)
 }
 pub fn secondary(id: &'static str, name: &'static str, act: Act, cx: &Context<Panel>) -> Button {
-    button(id, name, act, cx)
-        .bg(rgb(WHITE))
-        .border_color(rgb(FIELD))
-        .shadow(lip(0x98a9bd, 2.))
-        .active(|s| s.shadow(lip(FIELD, 0.)))
-        .child(name)
+    brick::key(button(id, name, act, cx).px(px(14.)), Finish::Cream, false).child(name)
 }
-// Selected controls also need explicit AccessKit state. Button::selected
-// only affects styles. Use toggle state for choices and expanded for detail.
+// Only the face changes shape. The original button retains its selected state,
+// accessible label, click target and keyboard shortcut.
 pub fn nav(
     id: &'static str,
     name: &'static str,
@@ -179,29 +157,18 @@ pub fn nav(
     act: Act,
     cx: &Context<Panel>,
 ) -> Button {
-    let ink = if active { INK } else { MUTED };
-    button(id, name, act, cx)
+    let finish = if active { Finish::Joined } else { Finish::Tab };
+    brick::key(button(id, name, act, cx), finish, false)
         .selected(active)
         .aria_toggled(active.into())
-        .min_h(px(36.))
-        .px(px(if compact { 6. } else { 12. }))
-        .gap(px(7.))
+        .flex_1()
+        .min_w_0()
+        .px(px(if compact { 9. } else { 13. }))
+        .gap(px(6.))
         .text_size(px(if compact { 13. } else { 14. }))
-        .text_color(rgb(ink))
-        .when(active, |s| {
-            s.bg(rgb(ACCENT))
-                .text_color(rgb(INK))
-                .shadow(lip(HONEY, 3.))
-                .font_weight(FontWeight::BOLD)
-                .hover(|s| s.bg(rgb(0xffd85f)))
-                .active(|s| s.bg(rgb(0xf6b634)).shadow(lip(HONEY, 1.)))
-                .focus_visible(|s| s.border_color(rgb(FOCUS)))
-                .child(tab_studs())
-        })
-        .when(!compact, |s| s.child(icon(path, 17., ink)))
+        .when(!compact, |s| s.child(icon(path, 15., finish.colors()[4])))
         .child(name)
 }
-
 pub fn choice(
     id: &'static str,
     name: &'static str,
@@ -209,18 +176,15 @@ pub fn choice(
     act: Act,
     cx: &Context<Panel>,
 ) -> Button {
-    button(id, name, act, cx)
+    let finish = if active {
+        Finish::Active
+    } else {
+        Finish::Cream
+    };
+    brick::key(button(id, name, act, cx), finish, true)
         .selected(active)
         .aria_toggled(active.into())
-        .border_color(rgb(if active { TEAL } else { FIELD }))
-        .bg(rgb(if active { TINT } else { WHITE }))
-        .shadow(lip(if active { TEAL } else { 0xa4b2c3 }, 2.))
-        .active(|s| s.shadow(lip(FIELD, 0.)))
-        .when(active, |s| {
-            s.text_color(rgb(TEAL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(icon(CHECK, 15., TEAL))
-        })
+        .when(active, |s| s.child(icon(CHECK, 14., PAPER)))
         .child(name)
 }
 
@@ -337,10 +301,50 @@ mod tests {
     }
 
     #[test]
+    fn schedule_spans_and_markers_have_graphical_contrast() {
+        // The dark strip carries marks. Their outline separates them from open hours.
+        for (a, b) in [
+            (MINT, CLOSED_HOURS),
+            (TEAL, PREVIEW_CLOSED_HOURS),
+            (ACCENT, CLOSED_HOURS),
+            (WHITE, CLOSED_HOURS),
+            (NIGHT, MINT),
+        ] {
+            let ratio = contrast(a, b);
+            assert!(ratio >= 3., "{a:06x} against {b:06x}: {ratio}");
+        }
+    }
+
+    #[test]
     fn focus_borders_contrast_with_brick_faces() {
         for (border, face) in [(FOCUS, ACCENT), (ACCENT, BLUE_EDGE), (ACCENT, FOCUS)] {
             let ratio = contrast(border, face);
             assert!(ratio >= 3., "{border:06x} on {face:06x}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn the_two_focus_rings_cover_light_and_dark_materials() {
+        use Finish::*;
+        assert!(contrast(FOCUS, WHITE) >= 3.);
+        for finish in [Cream, Honey, Sage, Clay, Active, Tab, Joined] {
+            let [_, face, foot, _, _] = finish.colors();
+            for color in [face, foot] {
+                let ratio = contrast(FOCUS, color).max(contrast(WHITE, color));
+                assert!(ratio >= 3., "focus ring on {color:06x}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_across_the_entire_button_travel() {
+        use Finish::*;
+        for material in [Cream, Honey, Sage, Clay, Active, Tab, Joined] {
+            let [_, face, foot, _, ink] = material.colors();
+            for color in [face, foot] {
+                let ratio = contrast(ink, color);
+                assert!(ratio >= 4.5, "{ink:06x} on {color:06x}: {ratio}");
+            }
         }
     }
 
@@ -358,6 +362,7 @@ mod tests {
             (RED, WARN),
             (RUST, PAPER),
             (ACCENT, NIGHT),
+            (ACCENT, SCHEDULE_HOVER),
             (MIST, NIGHT),
         ] {
             let ratio = contrast(ink, face);

@@ -276,15 +276,14 @@ impl Panel {
         } else {
             "Set up Try"
         };
-        let play = button(id, copy, action(target), cx)
-            .min_h(px(40.))
-            .bg(rgb(ACCENT))
-            .text_color(rgb(INK))
-            .disabled(configured && self.review_ui.running())
-            .hover(|s| s.bg(rgb(0xffbf8b)))
-            .active(|s| s.bg(rgb(0xee9959)))
-            .child(icon(PLAY, 16., INK))
-            .child(bold(copy, 15., INK));
+        let play = super::brick::key(
+            button(id, copy, action(target), cx),
+            super::brick::Finish::Honey,
+            false,
+        )
+        .disabled_when(configured && self.review_ui.running())
+        .child(icon(PLAY, 16., INK))
+        .child(bold(copy, 15., INK));
         let caption = if !configured {
             "Choose how to open it"
         } else if self.review_ui.running_task() == Some(t.id) {
@@ -463,7 +462,8 @@ impl Panel {
                         .justify_between()
                         .child(secondary("report", "Needs a fix", action(Edit), cx))
                         .child(
-                            primary("accept", "Accept", action(Accept), cx).disabled(done != count),
+                            primary("accept", "Accept", action(Accept), cx)
+                                .disabled_when(done != count),
                         ),
                 )
                 .child(small(if done == count {
@@ -612,7 +612,7 @@ impl Panel {
                 )
                 .child(
                     primary("queue-fix", "Queue fix", action(Confirm(p.revision)), cx)
-                        .disabled(changed),
+                        .disabled_when(changed),
                 ),
         )
     }

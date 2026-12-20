@@ -1,5 +1,6 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
+mod brick;
 mod controls;
 mod factory;
 mod forms;

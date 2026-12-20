@@ -108,34 +108,18 @@ impl Panel {
         };
         let compact = width < 745.;
         let changed = self.screen == Screen::Add && self.implementer != self.state.implementer;
-        let pad = if width < 530. {
-            14.
-        } else if width < 920. {
-            22.
-        } else {
-            32.
-        };
+        let width = super::panels::form_width(self.screen, width);
+        let pad = super::panels::page_pad(width);
         let mut content = col()
             .w_full()
-            .max_w(px(
-                if matches!(
-                    self.screen,
-                    Screen::Repository | Screen::Feedback | Screen::Launcher
-                ) {
-                    838.
-                } else {
-                    1100.
-                },
-            ))
+            .max_w(px(width))
             .gap(px(9.))
             .px(px(pad))
-            .py(px(if compact { 10. } else { 14. }));
-        let cancel = button("back", "Cancel", Act::CancelForm, cx)
-            .px(px(9.))
-            .child("Cancel");
+            .py(px(if compact { 8. } else { 12. }));
+        let cancel = secondary("back", "Cancel", Act::CancelForm, cx);
         let buttons = row().gap(px(8.)).flex_none().child(cancel).child(
             primary("save", title, Act::Save, cx)
-                .disabled(changed)
+                .disabled_when(changed)
                 .aria_keyshortcuts("Meta+Enter")
                 .when(!compact, |s| s.child(label("⌘↩", 13., WHITE))),
         );
@@ -196,7 +180,7 @@ impl Panel {
         }
         col()
             .flex_none()
-            .bg(rgb(if changed { WARM } else { WHITE }))
+            .bg(rgb(if changed { WARM } else { PAPER }))
             .items_center()
             .child(line())
             .child(content)
@@ -450,7 +434,7 @@ impl Panel {
             "Failure hints off"
         });
         col()
-            .gap(px(15.))
+            .gap(px(13.))
             .child(heading("Connect repository"))
             .child(warning)
             .child(folder)

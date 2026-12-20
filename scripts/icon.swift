@@ -21,8 +21,8 @@ for points in [16, 32, 128, 256, 512] {
         let background = NSBezierPath(
             roundedRect: NSRect(x: 98, y: 98, width: 828, height: 828),
             xRadius: 193, yRadius: 193)
-        NSGradient(starting: NSColor(srgbRed: 0.15, green: 0.28, blue: 0.46, alpha: 1),
-                   ending: NSColor(srgbRed: 0.055, green: 0.11, blue: 0.21, alpha: 1))!
+        NSGradient(starting: NSColor(srgbRed: 0.294, green: 0.361, blue: 0.388, alpha: 1),
+                   ending: NSColor(srgbRed: 0.149, green: 0.204, blue: 0.227, alpha: 1))!
             .draw(in: background, angle: -70)
         NSGraphicsContext.current?.imageInterpolation = .high
         let margin: CGFloat = pixels <= 32 ? 118 : 155

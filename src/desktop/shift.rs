@@ -74,9 +74,9 @@ fn strip(
     dark: bool,
 ) -> Div {
     let (off, on, ink, dim, stroke) = if dark {
-        (0x405779, MINT, WHITE, MIST, NIGHT)
+        (CLOSED_HOURS, MINT, WHITE, MIST, NIGHT)
     } else {
-        (0xd8dee4, TEAL, INK, MUTED, PAPER)
+        (PREVIEW_CLOSED_HOURS, TEAL, INK, MUTED, PAPER)
     };
     let mut bar = div().relative().w_full().h(px(14.)).bg(rgb(off));
     if let Some(schedule) = schedule {
@@ -92,25 +92,6 @@ fn strip(
         }
     } else {
         bar = bar.bg(rgb(on));
-    }
-    // One low-relief stud per hour. Exact boundaries and the reset marks
-    // are drawn last, above the studs, even for fractional-hour schedules.
-    for i in 0..24 {
-        bar = bar.child(
-            div()
-                .absolute()
-                .left(relative((i as f32 + 0.5) / 24.))
-                .ml(px(-2.))
-                .top(px(4.))
-                .size(px(4.))
-                .rounded_full()
-                .bg(gpui::rgba(0xffffff38))
-                .shadow(vec![gpui::BoxShadow::new(
-                    px(0.),
-                    px(1.),
-                    gpui::rgba(0x0e294633).into(),
-                )]),
-        );
     }
     for i in 1..24 {
         bar = bar.child(
@@ -278,7 +259,13 @@ impl Panel {
         }
     }
 
-    fn timeline(&self, view: &Overview, at: i64, cx: &Context<Self>) -> gpui_base::Button {
+    fn timeline(
+        &self,
+        view: &Overview,
+        at: i64,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> gpui_base::Button {
         let schedule = self.state.schedule.as_ref();
         let mut marks = Vec::new();
         let mut resets = Vec::new();
@@ -370,14 +357,14 @@ impl Panel {
         button("edit-schedule", description, Act::Go(Screen::Settings), cx)
             .w_full()
             .px(px(7.))
-            .py(px(6.))
-            .hover(|s| s.bg(rgb(0x203b64)))
-            .active(|s| s.bg(rgb(0x2a4978)))
+            .py(px(if compact { 4. } else { 6. }))
+            .hover(|s| s.bg(rgb(SCHEDULE_HOVER)))
+            .active(|s| s.bg(rgb(0x20383c)))
             .focus_visible(|s| s.bg(rgb(NIGHT)).border_color(rgb(ACCENT)))
             .child(
                 col()
                     .flex_1()
-                    .gap(px(7.))
+                    .gap(px(if compact { 4. } else { 7. }))
                     .child(
                         row()
                             .justify_between()
@@ -389,7 +376,9 @@ impl Panel {
                                     .child(icon(NEXT, 13., MIST)),
                             ),
                     )
-                    .child(strip(&self.hours, schedule, at, &marks, true))
+                    .when(!compact, |s| {
+                        s.child(strip(&self.hours, schedule, at, &marks, true))
+                    })
                     .when(!marks.is_empty(), |s| s.child(legend)),
             )
     }
@@ -404,7 +393,7 @@ impl Panel {
                 .replace(" tasks queued", " queued")
                 .replace("1 task queued", "1 queued");
         }
-        let show_art = width >= 845. || (stacked && width >= 335.);
+        let show_art = width >= 845. || (stacked && width >= 465.);
         let art = if stacked {
             104.
         } else {
@@ -427,31 +416,37 @@ impl Panel {
                 } else {
                     secondary("remeasure", "Check usage", Act::Refresh(Some(p)), cx)
                 }
-                .disabled(self.measuring(p)),
+                .disabled_when(self.measuring(p)),
             )
         } else {
             None
         };
+        // The compact header already identifies the state. Keep
+        // the counts and recipient in the card, and leave room for an answer.
+        let concise = width < 465. && matches!(view.mode, Mode::Paused | Mode::Attention);
         let state = col()
             .flex_1()
             .gap(px(4.))
-            .child(display_title(
-                title.clone(),
-                if stacked { 21. } else { 26. },
-                WHITE,
-            ))
-            .child(label(
-                detail.clone(),
-                if stacked { 13. } else { 14. },
-                if time_critical { ACCENT } else { MIST },
-            ))
+            .when(concise, |s| s.child(bold(detail.clone(), 14., WHITE)))
+            .when(!concise, |s| {
+                s.child(display_title(
+                    title.clone(),
+                    if stacked { 21. } else { 26. },
+                    WHITE,
+                ))
+                .child(label(
+                    detail.clone(),
+                    if stacked { 13. } else { 14. },
+                    if time_critical { ACCENT } else { MIST },
+                ))
+            })
             .when_some(recovery, |s, b| s.child(row().pt(px(5.)).child(b)));
         let status = row()
             .flex_1()
             .gap(px(if stacked { 6. } else { 12. }))
             .when(show_art, |s| s.child(print::workshop(art, view.mode)))
             .child(
-                col().flex_1().when(!show_art, |s| s.pl(px(10.))).child(
+                col().flex_1().when(!show_art, |s| s.pl(px(8.))).child(
                     state
                         .id("worker")
                         .role(Role::Status)
@@ -464,7 +459,7 @@ impl Panel {
                 .px(px(9.))
                 .py(px(5.))
                 .child(status)
-                .child(self.timeline(&view, at, cx))
+                .child(self.timeline(&view, at, width < 465. && !self.state.tasks.is_empty(), cx))
         } else {
             row()
                 .gap(px(20.))
@@ -474,7 +469,7 @@ impl Panel {
                 .child(
                     col()
                         .w(px((width * 0.37).min(430.)))
-                        .child(self.timeline(&view, at, cx)),
+                        .child(self.timeline(&view, at, false, cx)),
                 )
         };
         col()
@@ -483,7 +478,14 @@ impl Panel {
             .child(self.usage_bar(width, cx))
     }
 
-    fn usage_summary(&self, provider: Provider, width: f32, cx: &Context<Self>) -> Div {
+    fn usage_summary(
+        &self,
+        provider: Provider,
+        width: f32,
+        at: i64,
+        separate_limit: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let quota = self.state.quota(provider);
         let name = provider.label();
         let id = if provider == Provider::Claude {
@@ -510,7 +512,6 @@ impl Panel {
             .gap_y(px(3.));
         let mut crossed = false;
         let mut checked = "No reading".to_string();
-        let at = now();
         if let Some(usage) = &quota.usage
             && !usage.windows.is_empty()
         {
@@ -560,23 +561,33 @@ impl Panel {
             .w_full()
             .justify_between()
             .px(px(if compact { 3. } else { 7. }))
-            .py(px(5.))
+            .py(px(if width < 350. { 3. } else { 5. }))
             .gap(px(6.))
             .selected(expanded)
             .aria_expanded(expanded)
             .when(expanded, |s| s.bg(rgb(TINT)));
-        let arrow = icon(if expanded { UP } else { DOWN }, 14., TEAL);
-        let provider = bold(name, 14., INK).flex_none();
+        let arrow = icon(
+            if expanded { UP } else { DOWN },
+            if width < 140. { 12. } else { 14. },
+            TEAL,
+        );
+        let provider = bold(name, if width < 140. { 13. } else { 14. }, INK).flex_none();
         let age = label(checked, 12., MUTED);
         let toggle = if compact {
             // Keep both providers and the first task visible together, even
             // at the smallest Mac window. Every actual reading stays named.
-            let headline = row()
-                .justify_between()
-                .gap(px(4.))
-                .child(provider)
-                .child(limit)
-                .child(arrow);
+            let headline = if separate_limit {
+                col()
+                    .child(row().justify_between().child(provider).child(arrow))
+                    .child(limit)
+            } else {
+                row()
+                    .justify_between()
+                    .gap(px(if width < 140. { 2. } else { 4. }))
+                    .child(provider)
+                    .child(limit)
+                    .child(arrow)
+            };
             toggle.child(
                 col()
                     .flex_1()
@@ -604,16 +615,31 @@ impl Panel {
         } else {
             inner
         };
+        // A limit warning can occupy a second line. Give both providers
+        // the same arrangement so their names and readings line up.
+        let at = now();
+        let separate_limit = dual
+            && available < 170.
+            && [Provider::Claude, Provider::Codex].into_iter().any(|p| {
+                let quota = self.state.quota(p);
+                quota.usage.as_ref().is_some_and(|u| {
+                    u.windows
+                        .iter()
+                        .any(|m| m.used >= quota.limit && m.resets_at.is_none_or(|end| end > at))
+                })
+            });
         let reading = |provider| {
             col()
                 .flex_1()
-                .child(self.usage_summary(provider, available, cx))
+                .child(self.usage_summary(provider, available, at, separate_limit, cx))
         };
-        let mut readings = row().gap(px(inset));
+        let mut readings = row().items_start().gap(px(inset));
         if dual {
-            readings = readings
-                .child(reading(Provider::Claude))
-                .child(hairline().h(px(if available < 400. { 48. } else { 20. })));
+            readings = readings.child(reading(Provider::Claude)).child(
+                hairline()
+                    .self_center()
+                    .h(px(if available < 400. { 48. } else { 20. })),
+            );
         }
         readings = readings.child(reading(Provider::Codex));
         let mut result = col()
@@ -623,7 +649,7 @@ impl Panel {
             .border_t_0()
             .border_color(rgb(LINE))
             .px(px(inset))
-            .py(px(5.))
+            .py(px(if width < 465. { 1. } else { 5. }))
             .child(readings);
         if let Some(p) = self.usage
             && (dual || p == Provider::Codex)
@@ -712,7 +738,7 @@ impl Panel {
                 )
                 .accessibility_label(format!("Check {name} usage"))
                 .child(icon(REFRESH, 15., TEAL))
-                .disabled(busy),
+                .disabled_when(busy),
             ),
         )
     }

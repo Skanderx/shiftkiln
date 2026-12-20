@@ -190,9 +190,14 @@ impl Screen {
                 let item =
                     test_support::find(w, &[], &id).unwrap_or_else(|| panic!("Missing {id:?}"));
                 let b = item.bounds();
-                if b.top() < px(56.) {
+                // Use the actual scroll viewport. The housing, tabs and pinned
+                // form footer can all hide the centre of a partially visible key.
+                let page = test_support::find(w, &[], &"main".into())
+                    .expect("Missing scroll viewport")
+                    .bounds();
+                if b.top() < page.top() {
                     104.
-                } else if b.bottom() > w.viewport_size().height - px(6.) || !item.visible() {
+                } else if b.bottom() > page.bottom() || !item.visible() {
                     -104.
                 } else {
                     0.
@@ -303,6 +308,97 @@ XCTAssertEqual(preview.angle, 30)
         "Check action should queue the snapshot without resuming the worker"
     );
     Ok(())
+}
+
+fn rows_line_up(ui: &mut Screen) -> Result<()> {
+    for row in [
+        &["queue", "activity", "settings"][..],
+        &["current", "held", "finished", "new-task"][..],
+    ] {
+        let first = ui.require(row[0])?.bounds();
+        let mut last = first;
+        for &id in &row[1..] {
+            let b = ui.require(id)?.bounds();
+            ensure!(
+                b.top() == first.top() && b.bottom() == first.bottom(),
+                "{id} wrapped or changed height: {first:?} {b:?}"
+            );
+            ensure!(
+                b.left() - last.right() >= px(5.),
+                "Crowded neighbours before {id}"
+            );
+            last = b;
+        }
+    }
+    Ok(())
+}
+
+// Compare regions inside the same button at rest and on press.
+// Its bevel, face and attached side move within a fixed click target.
+fn press_brick(ui: &mut Screen, id: &'static str, frame: &str) -> Result<()> {
+    let target = ui.require(id)?;
+    let disabled = target.disabled() == Some(true);
+    let b = target.bounds();
+    let position = b.center();
+    let rest = ui.app.capture_screenshot(ui.window)?;
+    ui.app.update_window(ui.window, |_, w, cx| {
+        w.dispatch_event(
+            MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        )
+    })?;
+    ui.shot(frame)?;
+    ensure!(
+        ui.require(id)?.bounds() == b,
+        "{id} shifted its hit box on press"
+    );
+    let held = ui.app.capture_screenshot(ui.window)?;
+    ensure!(rest.dimensions() == held.dimensions());
+    let scale = ui.app.update_window(ui.window, |_, w, _| {
+        rest.width() as f32 / f32::from(w.viewport_size().width)
+    })?;
+    let device = |p: gpui::Pixels| (f32::from(p) * scale).round() as u32;
+    let changed = |from, to| {
+        (device(from)..device(to).min(rest.height())).any(|y| {
+            (device(b.left())..device(b.right()).min(rest.width()))
+                .any(|x| rest.get_pixel(x, y) != held.get_pixel(x, y))
+        })
+    };
+    if disabled {
+        ensure!(!changed(b.top(), b.bottom()), "{id} moved when disabled");
+    } else {
+        ensure!(
+            changed(b.top(), b.top() + px(6.)),
+            "{id} bevel stayed still"
+        );
+        ensure!(
+            changed(b.top() + px(6.), b.bottom() - px(5.)),
+            "{id} face stayed still"
+        );
+        ensure!(
+            changed(b.bottom() - px(5.), b.bottom()),
+            "{id} side stayed still"
+        );
+    }
+    ui.app.update_window(ui.window, |_, w, cx| {
+        w.dispatch_event(
+            MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        )
+    })?;
+    ui.draw()
 }
 
 fn main() -> Result<()> {
@@ -666,6 +762,8 @@ fn main() -> Result<()> {
         ui.require("save")?.disabled() == Some(true),
         "Provider change must disable submission"
     );
+    press_brick(&mut ui, "save", "brick-disabled")?;
+    ensure!(ui.require("save")?.disabled() == Some(true));
     ui.click("adopt-implementer")?;
     ui.key("cmd-enter")?;
     if store.read()?.tasks.len() != 7 {
@@ -689,6 +787,13 @@ fn main() -> Result<()> {
     ensure!(store.read()?.task(1)?.status == shiftkiln::Status::Cancelled);
     let mut small = Screen::new(&store, 396., 520., &out)?;
     small.shot("compact")?;
+    press_brick(&mut small, "new-task", "brick-push-button")?;
+    small.require("save")?;
+    small.key("escape")?;
+    small.require("new-task")?;
+    press_brick(&mut small, "activity", "brick-push-tab")?;
+    ensure!(small.require("activity")?.checked() == Some(true));
+    small.key("cmd-1")?;
     small.click("activity")?;
     small.shot("compact-activity")?;
     small.click("settings")?;
@@ -763,10 +868,15 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         };
         let mut ui = Screen::new(store, width as f32, height, out)?;
         ui.shot(&format!("queue-{width}"))?;
+        rows_line_up(&mut ui)?;
         let first = ui.require("question")?.bounds();
         ensure!(
             first.bottom() <= px(height),
             "Answer clipped at width {width}: {first:?}"
+        );
+        ensure!(
+            first.bottom() <= ui.require("main")?.bounds().bottom(),
+            "Answer extends outside the scroll viewport at width {width}"
         );
         ui.require("pause")?;
         ui.require("new-task")?;
@@ -859,6 +969,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     for width in [320, 396, 840, 1072] {
         let mut ui = Screen::new(store, width as f32, 682., out)?;
         ui.shot(&format!("stress-{width}"))?;
+        rows_line_up(&mut ui)?;
         ui.click("usage-claude")?;
         ui.shot(&format!("resets-{width}"))?;
         ui.key("escape")?;
@@ -940,7 +1051,11 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     sample["schedule"] = serde_json::Value::Null;
     sample["tasks"][0]["phase"] = "implement".into();
     sample["active"] = json!({"id":1,"phase":"implement","since":now()-25,"probing":true});
-    render(&sample, Mode::Running, "preflight")?;
+    let mut preflight = render(&sample, Mode::Running, "preflight")?;
+    preflight.click("usage-claude")?;
+    ensure!(preflight.require("refresh-claude")?.disabled() == Some(true));
+    press_brick(&mut preflight, "refresh-claude", "brick-busy")?;
+    ensure!(preflight.require("refresh-claude")?.disabled() == Some(true));
     sample["active"]["probing"] = false.into();
     sample["active"]["deadline_at"] = (now() + 170).into();
     render(&sample, Mode::Running, "deadline")?;
