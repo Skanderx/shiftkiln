@@ -692,3 +692,48 @@ fn claude_replay_uses_its_pinned_specialist_after_settings_change_and_waits_for_
     assert!(review.contains("Consider the smallest window"));
     assert!(!review.contains("Respect the chosen keyboard shortcut"));
 }
+
+#[test]
+fn audit_tracks_approval_and_cancelled_correction_without_a_worker() {
+    let f = Fixture::new();
+    workflow(&f);
+    f.ok(&[
+        "add",
+        "PRIVATE gate",
+        "--route",
+        "ui",
+        "--step",
+        "PRIVATE step",
+    ]);
+    f.ok(&["add", "PRIVATE dependent", "--after", "1"]);
+    f.edit_state(|s| {
+        let parent = &mut s["tasks"][0];
+        parent["phase"] = "commit".into();
+        parent["status"] = "done".into();
+        parent["commit"] = "1234567890abcdef1234567890abcdef12345678".into();
+    });
+    let rows = f.ok(&["audit"]);
+    assert_eq!(rows["findings"][0]["reason"], "approval");
+    assert_eq!(rows["findings"][0]["related"], 1);
+    f.ok(&[
+        "review",
+        "1",
+        "draft",
+        "--step",
+        "1",
+        "--note",
+        "PRIVATE correction",
+    ]);
+    let revision = f.ok(&["review", "1", "preview"])["revision"].to_string();
+    f.ok(&["review", "1", "queue-fix", &revision]);
+    f.ok(&["cancel", "3"]);
+    let report = f.ok(&["audit"]);
+    assert!(!report.to_string().contains("PRIVATE"));
+    let rows = report["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["task"], 2);
+    assert_eq!(rows[0]["related"], 3);
+    assert_eq!(rows[0]["class"], "wait");
+    assert_eq!(rows[0]["reason"], "cancelled_dependency");
+    assert!(f.calls().is_empty());
+}

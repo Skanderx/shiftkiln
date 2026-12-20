@@ -695,29 +695,26 @@ impl State {
         let busy = self.task(active.id).ok()?;
         let ready =
             |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
-        // Finish a second draft before opening a third worktree. Work waiting
-        // on its provider doesn't reserve the spare slot.
-        let other = self
-            .tasks
-            .iter()
-            .filter(ready)
-            .find(|t| t.phase != Phase::Prepare)
-            .or_else(|| {
-                self.tasks
-                    .iter()
-                    .filter(ready)
-                    .find(|t| t.required_provider() != busy.provider())
-            })?;
-        if busy.provider().is_some() && busy.provider() == other.required_provider() {
-            return None;
-        }
         let checking =
             |phase| matches!(phase, Phase::QuickCheck | Phase::Check | Phase::Integration);
         let git = |phase| matches!(phase, Phase::Prepare | Phase::Commit);
-        if checking(busy.phase) && checking(other.phase) || git(busy.phase) && git(other.phase) {
-            return None;
+        let compatible = |other: &&Task| {
+            !(busy.provider().is_some() && busy.provider() == other.required_provider()
+                || checking(busy.phase) && checking(other.phase)
+                || git(busy.phase) && git(other.phase))
+        };
+        // Even a conflicting ready draft prevents opening a third worktree.
+        let mut candidates = self.tasks.iter().filter(ready);
+        let mut prepared = candidates
+            .clone()
+            .filter(|t| t.phase != Phase::Prepare)
+            .peekable();
+        if prepared.peek().is_some() {
+            prepared.find(compatible)
+        } else {
+            candidates.find(compatible)
         }
-        Some(other.id)
+        .map(|t| t.id)
     }
     pub fn overview(&self, online: bool, at: i64) -> Overview {
         let next = self.select(at);

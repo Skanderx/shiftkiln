@@ -1,42 +1,57 @@
-//! Small screen prints. Each ink is a single GPUI mask, cached at the display
-//! scale. No external fonts, image downloads or continuously animated surfaces.
+//! The workshop is a full-colour, local vector scene. Render it just once at
+//! twice its largest layout size. The small status plates remain tintable.
 use super::*;
-use gpui::{Div, svg};
+use gpui::{Div, RenderImage, SvgRenderer, img, svg};
+use std::sync::LazyLock;
 
-// A kiln and sawtooth workshop in the hills. The same plate is used for the
-// frontispiece, the small queue panorama and the end-of-shift view.
+pub(super) fn raster(bytes: &[u8], scale: f32) -> Option<Arc<RenderImage>> {
+    SvgRenderer::new(Arc::new(()))
+        .render_single_frame(bytes, scale)
+        .ok()
+}
+
+static WORKSHOP: LazyLock<Option<Arc<RenderImage>>> =
+    LazyLock::new(|| raster(include_bytes!("../../assets/kiln-blocks.svg"), 1.));
+static MARK: LazyLock<Option<Arc<RenderImage>>> =
+    LazyLock::new(|| raster(include_bytes!("../../assets/mark.svg"), 0.125));
+
+pub(super) fn mark(size: f32) -> Div {
+    div()
+        .size(px(size))
+        .flex_none()
+        .when_some(MARK.as_ref(), |s, image| {
+            s.child(img(image.clone()).size_full())
+        })
+}
+
 pub(super) fn workshop(width: f32, mode: Mode) -> Div {
-    let firing = matches!(mode, Mode::Running | Mode::Pausing);
-    let sky = if matches!(mode, Mode::Scheduled | Mode::Limited | Mode::Offline) {
-        (0xaedace, include_str!("../../assets/kiln-moon.svg"))
-    } else {
-        (ACCENT, include_str!("../../assets/kiln-sun.svg"))
-    };
     let height = width * 0.56;
-    let plates = [
-        (0x618780, include_str!("../../assets/kiln-sky.svg")),
-        sky,
-        (0x42716b, include_str!("../../assets/kiln-hills.svg")),
-        (NIGHT, include_str!("../../assets/kiln-workshop.svg")),
-        (
-            if firing { 0xffc469 } else { MIST },
-            include_str!("../../assets/kiln-light.svg"),
-        ),
-    ];
+    let lit = matches!(mode, Mode::Running | Mode::Pausing);
+    let resting = matches!(mode, Mode::Scheduled | Mode::Limited | Mode::Offline);
     div()
         .relative()
         .flex_none()
         .w(px(width))
         .h(px(height))
-        .children(plates.into_iter().map(|(ink, plate)| {
-            div().absolute().inset_0().child(
-                svg()
-                    .data(plate.as_bytes())
-                    .w(px(width))
-                    .h(px(height))
-                    .text_color(rgb(ink)),
+        .when_some(WORKSHOP.as_ref(), |s, scene| {
+            s.child(img(scene.clone()).w_full().h_full())
+        })
+        .when(lit || resting, |s| {
+            let (data, ink) = if lit {
+                (include_str!("../../assets/kiln-light.svg"), ACCENT)
+            } else {
+                (include_str!("../../assets/kiln-moon.svg"), MIST)
+            };
+            s.child(
+                div().absolute().inset_0().child(
+                    svg()
+                        .data(data.as_bytes())
+                        .w(px(width))
+                        .h(px(height))
+                        .text_color(rgb(ink)),
+                ),
             )
-        }))
+        })
 }
 
 // A pyrometric cone leans as the *configured* limit approaches. The percentage
@@ -59,4 +74,24 @@ pub(super) fn cone(used: u8, limit: u8, ink: u32) -> gpui::Svg {
         .w(px(16.))
         .h(px(18.))
         .text_color(rgb(ink))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workshop_rasterizes_with_visible_studs_and_a_transparent_background() {
+        assert!(MARK.is_some(), "App icon must render");
+        let scene = WORKSHOP
+            .as_ref()
+            .expect("Bundled workshop illustration must render");
+        let pixels = scene.as_bytes(0).unwrap();
+        assert_eq!(pixels.len(), 1000 * 560 * 4);
+        let alpha = |x: usize, y: usize| pixels[(y * 1000 + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0);
+        // These samples sit above the blue lintel and in the hot firebox.
+        assert_eq!(alpha(378, 166), 255);
+        assert_eq!(alpha(436, 420), 255);
+    }
 }

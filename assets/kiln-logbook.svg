@@ -1,11 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 134">
-  <!-- An open bindery ledger. Its empty ruling is decorative. -->
-  <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M21 105h34m148 0h36M36 113h18m152 0h18M97 123h66" opacity=".4"/>
-    <path d="M128 113C102 101 84 102 54 108l15-74c18-6 44-3 59 5 18-9 41-10 63-5l15 74c-29-7-51-6-78 5Z"/>
-    <path d="M128 39v74m0-66c-16-8-39-11-59-5m59 5c17-8 43-10 64-5M65 44l-7 1-14 70c32-6 55-7 80 3h9c25-10 49-10 83-3l-16-70-6-1" stroke-width="3"/>
-    <path d="M80 56q18-2 34 4m-36 9q19-2 37 4M76 82q20-2 38 4m28-26q18-5 33-4m-33 17q6-2 13-3m-13 16q7-2 12-2" opacity=".36"/>
-    <path d="m163 88 4-14 47-55q5-6 11-1t0 11l-49 55-13 4Zm5-14 8 9m30-54 11 10M48 35v-16m-7 8h14m-23 26v-8m-4 4h8m194 29V65m-6 7h12M115 16h26m-17-7h26" />
+  <!-- An assembly book with an exploded view of two pieces. -->
+  <g fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16 107h28m168 0h28M33 116h16m160 0h17M98 126h62" opacity=".4"/>
+    <path d="M129 111c-26-9-49-10-77-4l13-79c20-5 45-3 64 4 21-7 44-9 66-4l13 79c-26-6-52-5-79 4ZM129 32v79"/>
+    <path d="m62 35-8 2-14 79c30-6 58-8 84 3h10c26-11 50-10 86-3l-14-79-8-2" stroke-width="3.5"/>
+    <path d="M76 46h34v14H76Zm0 0 8-5h34l-8 5m0 14 8-5V41M82 41v-4h9v4m8 0v-4h9v4"/>
+    <path d="M72 80h34v14H72Zm0 0 8-5h34l-8 5m0 14 8-5V75M78 75v-4h9v4m8 0v-4h9v4"/>
+    <path stroke-dasharray="2 4" d="M76 63v11m34-11v9"/>
+    <path d="m143 48 4 4 8-10m-12 24 4 4 8-10m-12 25 4 4 8-10" stroke-width="3.5"/>
+    <path d="M163 47h19m-19 18h22m-22 19h15M32 44V29m-7 8h14m181 35V58m-6 7h12M113 13h22m-12-7h23" opacity=".55"/>
   </g>
-  <path fill="currentColor" d="M89 32h10l-2 23-5-6-6 5zm76 54 2-8 6 5zm44-59 8-9q3-4 7 0t0 9l-6 8zm-96 83q14 3 26 0l-7 7h-7Z"/>
 </svg>

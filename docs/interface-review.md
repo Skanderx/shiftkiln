@@ -42,6 +42,8 @@ B takes more layout work and reserves less width for long titles during inspecti
 
 ![Queue with a paused shift, work hours, two provider readings and a question above three tasks](queue.png)
 
+The [slate controls](../src/desktop/brick.rs) sit over a [staggered ecru wall](../assets/wall.svg). Courses are 48 points high. Four brick lengths tile across the window. Each button keeps a fixed hit area while the face moves. Tabs sit six points apart, and the selected tab meets the reading surface. The palette draws on Sanzo Wada’s color combinations 167 and 296.
+
 ### Native screens
 
 | Start a shift | Set up the worker | Monitor and respond |
@@ -58,7 +60,7 @@ The toolbar keeps Pause available while work is enabled. First launch has one ma
 
 - **Queue and task detail.** A question or held step opens directly from Queue. Held still lists all exceptions. A blank retry repeats the held step. Typing a multiline reply changes the button to **Send and restart**. Cancellation requires confirmation. At 920 points and above the source list stays beside the task. Below that, Back returns to the source list.
 - **Agent replies.** A question puts the decision and answer field first. A request for verification offers **Check existing edits** above the formatted report. The offline exercise verifies that the action stays visible at 320 and 850 points, copying preserves the Markdown and checking edits leaves a paused queue paused.
-- **Activity.** The [new view](activity.png) groups consecutive steps, keeps chronological order and divides recorded time among providers, checks and other work. When no steps exist, the next action depends on whether a project or task exists.
+- **Activity.** The [activity log](activity.png) keeps the selected attempt in view as new events arrive. Failed checks, later repairs and the time spent on each attempt remain distinct. When no steps exist, the next action depends on whether a project or task exists.
 - **Settings and Connect repository.** Usage limits have live comparisons against the last unexpired readings. The working-hours preview shares the worker’s clock rules. Cancelling a connection returns to the originating section. Reloading after a conflicting edit protects unsaved values. Repository trust, check permissions and optional failure hints appear before saving.
 - **New task.** The selected project is visible with its path and commands one selection away. Building on a task is optional. The footer keeps the recipients and submission action visible. If the default implementer changes, the existing recipient check still blocks submission until the draft uses the new default or the original default is restored.
 
@@ -71,8 +73,8 @@ The toolbar keeps Pause available while work is enabled. First launch has one ma
 | Accessibility | [Controls](../src/desktop/controls.rs), [navigation](../src/desktop/mod.rs), focus restoration, Tab and Shift-Tab, Return, Escape, keyboard shortcuts, named buttons, target bounds and AccessKit state | 1 original plus 1 found during verification, both resolved |
 | Layout | [Queue and split view](../src/desktop/panels.rs), [forms](../src/desktop/forms.rs), 396 × 454 minimum, both sides of the 920-point transition and narrower stress cases | 2 resolved |
 | Writing | [Forms](../src/desktop/forms.rs) and [activity and recovery](../src/desktop/ledger.rs), including partial token reports, check privacy, restart and cancellation | 1 resolved |
-| Typography | System text, Georgia titles and Menlo numerals in [shared styles](../src/desktop/controls.rs). Long list values open into wrapping detail. The smallest labels are 12 points. | Clear |
-| Colors | Measured [palette](../src/desktop/controls.rs) pairs. Ink on paper 13.86∶1, muted text on paper 5.98∶1, pale text on the dark banner 8.96∶1, white on teal 7.34∶1, focus on white 6.11∶1 and field edges on white 3.82∶1. | Clear |
+| Typography | System text, Avenir Next titles and Menlo numerals in [shared styles](../src/desktop/controls.rs). Long list values open into wrapping detail. The smallest labels are 12 points. | Clear |
+| Colors | Measured [palette](../src/desktop/controls.rs) pairs. Ink on paper 10.95∶1, muted text on paper 6.28∶1, pale text on the dark banner 7.86∶1, white on teal 7.75∶1, focus on white 8.41∶1 and field edges on white 3.65∶1. | Clear |
 | UI | [Illustrations](../src/desktop/print.rs), [schedule and usage](../src/desktop/shift.rs), list selection, prerequisite links, history, pagination and recovery | 1 resolved |
 | Motion | Static vector artwork and direct state changes. Scroll bounce is disabled. No looping animation or timed content reveal. | Clear |
 
@@ -80,15 +82,15 @@ All five original findings were addressed. During verification a separate access
 
 ## Verification
 
-- `scripts/check` passed on macOS. Formatting, Clippy with warnings denied, three offline simulator tests, 36 unit tests, 57 integration tests and the desktop and CLI binaries passed. The separate CLI-only run of `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` passed 32 unit and 57 integration tests. These suites overlap.
-- Build with `cargo build --locked --features ui-tests --example verify-ui`, then run `target/debug/examples/verify-ui target/screens --sweep`. With a custom Cargo target directory, use its `debug/examples` directory. The equivalent one-command run is in [Develop](../README.md#develop). The native Metal exercise passed with 149 captures at 14 window widths. The count represents scenes captured during interaction sequences.
-- The main Queue and detail pass sampled 320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280 and 1440 points. Additional scenes covered 640, 840 and 1072. The two narrowest widths deliberately go below the Mac window minimum. Every captured button had a name, a target at least 24 points on each axis and horizontal bounds inside the window within one point. The first question action fit vertically throughout the main width pass.
+- `scripts/check` passed on macOS for version 0.7.0 with formatting, Clippy, three offline simulator tests, 49 unit tests and 88 integration tests. The separate CLI-only configuration passed 33 unit tests and the same 88 integration tests.
+- Build with `cargo build --locked --features ui-tests --example verify-ui`, then run `target/debug/examples/verify-ui target/screens --sweep`. With a custom Cargo target directory, use its `debug/examples` directory. The equivalent one-command run is in [Develop](../README.md#develop). The native Metal exercise passed with 187 captures at 16 window widths. The count represents scenes captured during interaction sequences.
+- The main Queue and detail pass sampled 320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280 and 1440 points. Additional scenes covered 640, 840, 850, 1040 and 1072. The two narrowest widths deliberately go below the Mac window minimum. Every captured button had a name, a target at least 24 points on each axis and horizontal bounds inside the window within one point. The first question action fit vertically throughout the main width pass.
 - On a fresh queue, open Activity, start a connection, go back and register a temporary checkout. Submit an incomplete form, toggle hint sharing and complete the connection by keyboard. Switch the implementer while drafting. Submission remains disabled until the new recipient is confirmed. A concurrent edit to an unrelated preference survives saving. A conflicting change leaves the stored hours intact and exposes Reload settings.
 - Open a held question in one selection. Type a multiline answer. Try to navigate, keep editing, then explicitly discard. Test an actual retry, a cancelled task with two-step confirmation, opening a prerequisite and going back, and closing with unsaved work. In a queue of 52 tasks and 10 repositories, load more, inspect tasks 52 and 51 and press Escape. The original row returned to the same coordinates.
 - Inspect work outside scheduled hours, quota waits, active and pausing workers, a blocked provider, an imminent deadline, a failed check and closing the app. The fixture uses an isolated worker lease. Only the empty close exercise starts an idle worker. Real queue data and live provider calls are excluded. Tests cover overnight hours, spring and autumn clock changes, stale readings and incomplete token totals.
 
 - At 320, 396, 920 and 1280 points, inspect a real temporary task commit, check and accept it, restart, report a failed step, edit and discard the draft. At 1100 points, prefill an iOS launch command, use `/bin/pwd` to verify the actual launch directory, attach an image from the test clipboard, reject a changed implementer, confirm an edited draft and reuse the guide on an independent task. Failure and Stop use harmless local programs. The fixture never starts Simulator.
-- A separate manual smoke test used a disposable SwiftUI project and a new iPhone 17 simulator. The launched screen showed the task revision. Both Git checkouts stayed clean. The temporary simulator was removed.
+- An earlier manual smoke test used a disposable SwiftUI project and a new iPhone 17 simulator. The launched screen showed the task revision. Both Git checkouts stayed clean. The temporary simulator was removed.
 
 **Project workflows.** Run `verify-ui` with `--factory-only` to open a synthetic repository, review and activate its definition, preview a case and queue it while paused. The exercise checks that the preview creates no tasks, submits a separate task with the selected gate and opens the recorded trial at 320 points. The full sweep includes this path.
 

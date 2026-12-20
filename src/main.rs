@@ -1,3 +1,5 @@
+#[path = "cli/audit.rs"]
+mod audit;
 #[path = "cli/factory.rs"]
 mod factory_cli;
 use anyhow::{Context, Result, ensure};
@@ -106,6 +108,8 @@ enum Action {
     },
     /// Show the worker, queue, schedule and last measured usage.
     Status,
+    /// Inspect a single redacted queue snapshot without starting work.
+    Audit,
     /// Summarize recent steps, repairs and reported tokens. Optionally filter by task.
     Stats { id: Option<u64> },
     /// List tasks in queue order, including held and finished tasks.
@@ -489,7 +493,12 @@ fn watch_signals() -> Result<()> {
 }
 
 fn execute(cli: Cli) -> Result<()> {
-    let store = Store::open(cli.home)?;
+    let auditing = matches!(cli.command, Some(Action::Audit));
+    let store = if auditing {
+        Store::inspect(cli.home).map_err(|_| anyhow::anyhow!("audit_unavailable"))?
+    } else {
+        Store::open(cli.home)?
+    };
     let j = cli.json;
     match cli.command.unwrap_or(Action::Status) {
         Action::Factory { action } => factory(&store, action, j),
@@ -587,6 +596,7 @@ fn execute(cli: Cli) -> Result<()> {
             store.set_parallel(mode == "on")?;
             status(&store, j)
         }
+        Action::Audit => audit::run(&store, j).map_err(|_| anyhow::anyhow!("audit_unavailable")),
         Action::Status => status(&store, j),
         Action::Stats { id } => {
             let s = store.read()?;

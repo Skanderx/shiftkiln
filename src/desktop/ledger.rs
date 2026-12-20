@@ -136,6 +136,8 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
         "Committed".into()
     } else if t.status == Status::Cancelled {
         format!("Cancelled during {}", t.phase.label())
+    } else if t.status == Status::Held {
+        format!("Held  ·  Step {index} of {total}  ·  {}", t.phase.label())
     } else {
         format!("{}  ·  Step {index} of {total}", t.phase.label())
     };
@@ -416,8 +418,17 @@ impl Panel {
                 );
         }
         let empty = self.form.retry.read(cx).value().trim().is_empty();
-        let copy = if empty {
-            "Retry this step"
+        let copy = if empty && t.needs_input() {
+            "Retry without answer"
+        } else if empty {
+            match t.phase {
+                Phase::Check => "Retry full check",
+                Phase::QuickCheck => "Retry quick check",
+                Phase::Implement => "Retry implementation",
+                Phase::Review => "Retry review",
+                Phase::Integration => "Retry integration",
+                _ => "Retry this step",
+            }
         } else if t.needs_input() {
             "Send and restart"
         } else {
@@ -439,19 +450,25 @@ impl Panel {
                 t.status == Status::Held && (!t.can_check_edits() || self.retry_note),
                 |s| s.child(primary("retry", copy, Act::Retry(id), cx)),
             )
-            .when(t.blocker.is_some() && !t.needs_input() && empty, |s| {
-                let title = if self.retry_note {
-                    "Hide note"
-                } else if t.can_check_edits() {
-                    "Give Claude instructions"
-                } else {
-                    "Add a note"
-                };
-                s.child(
-                    secondary("retry-note", title, Act::RetryNote, cx)
-                        .aria_expanded(self.retry_note),
-                )
-            })
+            .when(
+                t.status == Status::Held
+                    && t.phase != Phase::Integration
+                    && !t.needs_input()
+                    && empty,
+                |s| {
+                    let title = if self.retry_note {
+                        "Hide note"
+                    } else if t.can_check_edits() {
+                        "Add instructions"
+                    } else {
+                        "Add a note"
+                    };
+                    s.child(
+                        secondary("retry-note", title, Act::RetryNote, cx)
+                            .aria_expanded(self.retry_note),
+                    )
+                },
+            )
             .child(
                 button("cancel", "Cancel task", Act::Cancel(id), cx)
                     .text_color(rgb(RED))
@@ -462,23 +479,28 @@ impl Panel {
     fn held(&self, t: &Task, cx: &Context<Self>) -> Div {
         let mut held = col().gap(px(10.));
         let mut report = None;
+        let mut findings = None;
         if let Some(b) = &t.blocker {
             let provider = b.provider.label();
             let (heading, glyph, instruction) = if t.needs_input() {
                 let (question, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
                 report = Some((provider, context.trim()));
                 (
-                    format!("{provider} needs your decision"),
+                    format!("{provider} asks"),
                     ANSWER,
                     replies::markdown("agent-question", question),
                 )
             } else if t.can_check_edits() {
                 report = Some((provider, b.message()));
                 (
-                    "Claude stopped before testing".into(),
+                    "Claude stopped before checks".into(),
                     ALERT,
                     label(
-                        "No reply needed. Claude edits files. Shiftkiln runs the checks, then sends passing changes to Codex for review.",
+                        if self.retry_note {
+                            "Retry returns to Claude. Clear and hide the note to check existing edits instead."
+                        } else {
+                            "Check the current edits without restarting Claude. Codex reviews them if checks pass."
+                        },
                         15.,
                         INK,
                     ),
@@ -487,14 +509,12 @@ impl Panel {
                 let (issue, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
                 report = Some((provider, context.trim()));
                 (
-                    format!("{provider} hit a technical problem"),
+                    format!("{provider} · Technical problem"),
                     ALERT,
                     col()
                         .gap(px(5.))
                         .child(replies::markdown("technical-issue", issue))
-                        .child(small(
-                            "Retry this step once the issue is resolved. No reply is required.",
-                        )),
+                        .child(small("Fix the problem, then retry. No answer needed.")),
                 )
             };
             held = held.child(
@@ -507,41 +527,86 @@ impl Panel {
                         row()
                             .gap(px(8.))
                             .child(icon(glyph, 17., AMBER))
-                            .child(bold(heading, 15., AMBER)),
+                            .child(bold(heading, 15., AMBER).flex_1()),
                     )
                     .child(instruction),
             );
         } else {
-            held = held.child(if t.note.is_empty() {
-                label("Inspect this step before retrying.", 14., RED)
-            } else if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
-                col()
-                    .gap(px(6.))
-                    .child(bold("Repair limit reached", 15., RED))
-                    .child(replies::markdown("findings", &t.feedback))
+            // Revision holds reset the task to Implement. The event retains
+            // the step that requested changes until history rolls over.
+            let last = self.state.events.iter().rev().find(|e| e.id == t.id);
+            let limit = last.filter(|e| matches!(e.outcome, StepOutcome::RevisionLimit));
+            if limit.is_some()
+                || (!t.feedback.is_empty()
+                    && t.note.strip_prefix("Revision limit reached. ") == Some(t.feedback.as_str()))
+            {
+                let reason = limit.map_or_else(
+                    || "Revision limit reached".to_owned(),
+                    |e| format!("{} · Revision limit reached", e.phase.label()),
+                );
+                // Match the Previous findings prompt in harness.rs without
+                // shortening the report displayed below the actions.
+                let limited = t.feedback.chars().nth(2400).is_some();
+                let consequence = match (self.retry_note, limited) {
+                    (true, true) => {
+                        "A note replaces the findings. Leave it blank to reuse only the first 2,400 characters."
+                    }
+                    (true, false) => "A note replaces the findings. Leave it blank to reuse them.",
+                    (false, true) => {
+                        "The implementer gets only the first 2,400 characters of the findings. Retry keeps the edits and reruns checks after implementation."
+                    }
+                    (false, false) => {
+                        "Retry keeps the edits. The implementer gets another attempt with the findings below, followed by fresh checks."
+                    }
+                };
+                held = held.child(bold(reason, 15., RED)).child(
+                    label(consequence, 14., INK)
+                        .id("revision-guidance")
+                        .role(gpui::Role::Status)
+                        .aria_label(consequence)
+                        .test_support(),
+                );
+                findings = Some(t.feedback.as_str());
+            } else if t.note.is_empty() {
+                held = held.child(label("Inspect this step before retrying.", 14., RED));
             } else {
-                label(t.note.clone(), 14., RED)
-            });
+                held = held.child(label(t.note.clone(), 14., RED));
+            }
         }
         if t.phase == Phase::Integration {
-            held = held.child(small("Retry to check this combined commit again. To use a different commit, cancel and requeue the task."));
-        } else if t.needs_input() || t.blocker.is_none() || self.retry_note {
+            held = held.child(small(
+                "Retry checks the same combined commit. To change it, cancel and requeue the task.",
+            ));
+        } else if t.needs_input() || self.retry_note {
             let (field, instructions) = if t.needs_input() {
                 (
                     "Your answer",
-                    "Your answer goes to both agents and restarts implementation and checks.",
+                    if t.implementer == crate::Provider::Claude {
+                        "Claude and Codex receive your answer. Implementation and checks restart."
+                    } else {
+                        "Codex receives your answer for implementation and review. Checks restart."
+                    },
                 )
             } else {
                 (
                     "Retry note (optional)",
-                    "A note restarts implementation and checks. Leave it blank to retry only this step.",
+                    if t.implementer == crate::Provider::Claude {
+                        "A note replaces prior guidance for Claude and Codex and restarts implementation and checks. Leave blank to retry this step."
+                    } else {
+                        "A note replaces prior guidance for Codex and restarts implementation and checks. Leave blank to retry this step."
+                    },
                 )
             };
             held = held
                 .child(area(field, &self.form.retry, cx))
                 .child(small(instructions));
+        } else if !t.base.is_empty() && !t.can_check_edits() && findings.is_none() {
+            held = held.child(small("Retry keeps the edits and queues this step again."));
         }
         held.child(self.task_actions(t, cx))
+            .when_some(findings, |s, text| {
+                s.child(replies::markdown("findings", text))
+            })
             .when_some(
                 report.filter(|(_, text)| !text.is_empty()),
                 |s, (provider, text)| {
@@ -615,11 +680,16 @@ impl Panel {
         } else {
             t.status_label(active)
         };
+        let recovering = t.status == Status::Held && !active;
         body = body.child(
             col()
                 .gap(px(6.))
                 .child(eyebrow(
-                    format!("#{id}  ·  {state}  ·  {}", t.project.name()),
+                    if recovering {
+                        format!("#{id}  ·  {state}  ·  {}", t.phase.label())
+                    } else {
+                        format!("#{id}  ·  {state}  ·  {}", t.project.name())
+                    },
                     if t.status == Status::Held {
                         AMBER
                     } else {
@@ -627,11 +697,15 @@ impl Panel {
                     },
                 ))
                 .child(if width < 480. {
-                    bold(t.title.clone(), 22., INK).font_family("Georgia")
+                    display_title(t.title.clone(), 22., INK)
                 } else {
                     heading(t.title.clone())
                 })
-                .child(small(if t.status == Status::Done {
+                .child(small(if recovering && !t.base.is_empty() {
+                    format!("{}  ·  {}", t.project.name(), t.branch())
+                } else if recovering {
+                    t.project.name()
+                } else if t.status == Status::Done {
                     format!(
                         "{} implemented  ·  Checks passed  ·  Codex approved",
                         t.implementer.label()
@@ -640,6 +714,9 @@ impl Panel {
                     format!("{} implements  ·  Codex reviews", t.implementer.label())
                 })),
         );
+        if recovering {
+            body = body.gap(px(9.)).child(self.held(t, cx));
+        }
         if t.factory.is_some()
             || !t.also_after.is_empty()
             || self
@@ -653,9 +730,6 @@ impl Panel {
             body = body
                 .child(self.human_panel(t, commit, width, cx))
                 .child(line());
-        }
-        if t.status == Status::Held && !active {
-            body = body.child(self.held(t, cx));
         }
         if active
             && self.online

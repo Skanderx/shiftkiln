@@ -7,6 +7,8 @@ use gpui::Div;
 #[derive(Clone, Copy)]
 pub(super) enum FactoryAct {
     Open(usize),
+    Reload,
+    SwitchVersion,
     Inspect(usize),
     Import,
     Disable,
@@ -39,6 +41,7 @@ struct Page {
     root: PathBuf,
     previous: String,
     definition: Option<Factory>,
+    alternate: Option<Factory>,
     problem: Option<String>,
     inspect: Option<usize>,
     removing: bool,
@@ -63,7 +66,15 @@ impl Page {
             }
             Err(error) => (current.cloned(), Some(format!("{error:#}"))),
         };
+        let alternate = current
+            .filter(|active| {
+                definition
+                    .as_ref()
+                    .is_some_and(|f| f.fingerprint != active.fingerprint)
+            })
+            .cloned();
         Self {
+            alternate,
             root,
             previous,
             definition,
@@ -77,6 +88,35 @@ impl Page {
 
 fn action(a: FactoryAct) -> Act {
     Act::Factory(a)
+}
+
+fn workflow_roles(route: &crate::Route, default: Provider) -> Div {
+    let provider = route.implementer.unwrap_or(default);
+    col()
+        .gap(px(3.))
+        .child(hint(format!(
+            "Implementer · {} ({})",
+            route.implement_worker,
+            provider.label()
+        )))
+        .child(hint(format!(
+            "Reviewer · {} ({})",
+            route.review_worker,
+            route.reviewer.label()
+        )))
+        .when(provider != default, |s| {
+            s.child(label(
+                format!(
+                    "Select {} in Settings to use this workflow.",
+                    provider.label()
+                ),
+                14.,
+                AMBER,
+            ))
+        })
+        .when_some(route.gate.as_ref(), |s, q| {
+            s.child(label(format!("Owner approval · {q}"), 14., AMBER))
+        })
 }
 
 impl Panel {
@@ -136,7 +176,17 @@ impl Panel {
                     .context("Open the project factory first.")?;
                 let root = &page.root;
                 match a {
-                    Disable => page.removing = true,
+                    Reload => {
+                        let state = self.store.read()?;
+                        *page = Page::open(root.clone(), state.factories.get(root));
+                    }
+                    SwitchVersion if page.alternate.is_some() => {
+                        std::mem::swap(&mut page.definition, &mut page.alternate);
+                        page.inspect = None;
+                        page.preview = None;
+                        page.removing = false;
+                    }
+                    Disable if page.active() => page.removing = true,
                     ConfirmDisable if page.removing => {
                         self.store.set_factory(root, None, Some(&page.previous))?;
                         self.pop(w, cx);
@@ -154,23 +204,25 @@ impl Panel {
                             Some(i)
                         }
                     }
-                    Import => {
+                    Import if !page.active() => {
                         let reviewed = page
                             .definition
                             .as_ref()
                             .context("Review the definition first.")?;
-                        let file = Factory::load(&root.join(".shiftkiln"))?;
+                        let file = Factory::load(&root.join(".shiftkiln"))
+                            .context("Check the project files, then choose Reload files.")?;
                         ensure!(
                             file.fingerprint == reviewed.fingerprint,
-                            "Files changed. Reopen this page before enabling the factory."
+                            "Files changed. Choose Reload files and review the new version."
                         );
                         self.store
                             .set_factory(root, Some(file), Some(&page.previous))?;
                         page.previous = reviewed.fingerprint.clone();
+                        page.alternate = None;
                         page.inspect = None;
                         self.notice=Some("Factory enabled for new tasks. Existing tasks keep their instructions.".into());
                     }
-                    Plan(i) => {
+                    Plan(i) if page.active() => {
                         let f = page
                             .definition
                             .as_ref()
@@ -184,8 +236,9 @@ impl Panel {
                         let plan = self.store.plan_replay(root, id, Some(&v.name), None)?;
                         ensure!(
                             plan.fingerprint == page.previous,
-                            "Reopen the updated factory."
+                            "The active factory changed. Choose Reload files."
                         );
+                        page.inspect = None;
                         page.preview = Some(plan);
                     }
                     Pick(i) => {
@@ -199,15 +252,17 @@ impl Panel {
                         )?;
                         ensure!(
                             one.fingerprint == plan.fingerprint,
-                            "Reopen the updated factory."
+                            "The active factory changed. Choose Reload files."
                         );
                         page.preview = Some(one);
                     }
                     Queue => {
-                        let plan = page.preview.as_ref().context("Preview a suite first.")?;
+                        let plan = page.preview.take().context("Preview a suite first.")?;
                         let run = format!("desktop-{}", jiff::Timestamp::now().as_millisecond());
-                        let ids = self.store.queue_replay(plan, &run)?;
-                        page.preview = None;
+                        let ids = self
+                            .store
+                            .queue_replay(&plan, &run)
+                            .context("Check the active version and preview the replay again.")?;
                         self.filter = Filter::Current;
                         self.go(Screen::Queue, w, cx);
                         self.notice = Some(format!(
@@ -218,7 +273,8 @@ impl Panel {
                     }
                     _ => anyhow::bail!("Reopen the factory to make this change."),
                 }
-                if !matches!(a, Inspect(_)) {
+                if self.screen == Screen::Factory && !matches!(a, Inspect(_)) {
+                    w.focus(&self.focus, cx);
                     self.scroll.set_offset(point(px(0.), px(0.)));
                 }
             }
@@ -291,27 +347,49 @@ impl Panel {
         let Some(page) = &self.factory_ui.page else {
             return col().child(hint("Reopen this factory from Settings."));
         };
-        if let (Some(preview), Some(f)) = (&page.preview, &page.definition) {
+        let current = self.state.factories.get(&page.root);
+        let stale = current.map_or("", |f| f.fingerprint.as_str()) != page.previous;
+        if !stale && let (Some(preview), Some(f)) = (&page.preview, &page.definition) {
             return self.replay_preview(preview, f, cx);
         }
+        let nested = self.factory_ui.nested();
+        let back = if nested {
+            "Back to factory"
+        } else {
+            "Back to Settings"
+        };
         let mut body = col().gap(px(16.)).child(
-            row().child(
-                button("back", "Back to Settings", Act::Home, cx)
-                    .px(px(0.))
-                    .child(icon(BACK, 14., TEAL))
-                    .child("Settings"),
-            ),
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button("back", back, Act::Home, cx)
+                        .px(px(0.))
+                        .child(icon(BACK, 14., TEAL))
+                        .child(if nested { "Factory" } else { "Settings" }),
+                )
+                .child(secondary(
+                    "reload-factory",
+                    "Reload files",
+                    action(Reload),
+                    cx,
+                )),
         );
+        if stale {
+            return body.child(section("Active factory changed")).child(hint(
+                "Choose Reload files to compare the latest versions before continuing.",
+            ));
+        }
         let title = page
             .definition
             .as_ref()
             .map_or("Project workflow", |f| &f.name);
         let status = if page.active() {
             "ACTIVE"
-        } else if page.previous.is_empty() {
-            "PREVIEW"
+        } else if page.definition.is_none() {
+            "UNAVAILABLE"
         } else {
-            "NEW VERSION"
+            "LOCAL PREVIEW"
         };
         let mut header = col()
             .gap(px(8.))
@@ -319,7 +397,7 @@ impl Panel {
             .rounded(px(12.))
             .p(px(18.))
             .child(eyebrow(format!("OPEN FACTORY   /   {status}"), MINT))
-            .child(bold(title.to_owned(), 24., WHITE).font_family("Georgia"));
+            .child(display_title(title.to_owned(), 24., WHITE));
         if let Some(f) = &page.definition {
             header = header.child(label(
                 format!(
@@ -334,7 +412,48 @@ impl Panel {
         }
         body = body.child(header);
         if let Some(problem) = &page.problem {
-            body = body.child(label(problem.clone(), 14., AMBER));
+            body = body.child(
+                col()
+                    .gap(px(4.))
+                    .child(bold(
+                        if page.active() {
+                            "Local files unavailable · active version retained"
+                        } else {
+                            "No active factory"
+                        },
+                        15.,
+                        AMBER,
+                    ))
+                    .child(hint(problem.clone()))
+                    .child(hint("Check .shiftkiln and choose Reload files.")),
+            );
+        } else if !page.removing
+            && let Some(other) = &page.alternate
+        {
+            let version = other.fingerprint.get(..10).unwrap_or("unknown");
+            let (status, switch) = if page.active() {
+                (
+                    format!("Local edits · {version} · Inactive"),
+                    "View local edits",
+                )
+            } else {
+                (
+                    format!("New tasks still use active version {version}"),
+                    "View active version",
+                )
+            };
+            body = body.child(col().gap(px(6.)).child(bold(status, 14., AMBER)).child(
+                row().child(secondary(
+                    "switch-factory",
+                    switch,
+                    action(SwitchVersion),
+                    cx,
+                )),
+            ));
+        } else if !page.active() {
+            body = body.child(hint(
+                "No active factory. Inspect the local instructions before activating them.",
+            ));
         }
         if page.removing {
             return body
@@ -362,17 +481,6 @@ impl Panel {
         let Some(f) = page.definition.as_ref() else {
             return body;
         };
-        if !page.active() {
-            let warning = "Review the instructions below. New tasks can send them to your selected provider and to OpenAI for review. Your checks and usage limits stay local.";
-            body = body
-                .child(label(warning, 14., AMBER))
-                .child(row().child(primary(
-                    "import-factory",
-                    "Use this factory",
-                    action(Import),
-                    cx,
-                )));
-        }
         body = body.child(section("Workflows"));
         for (i, r) in f.routes.iter().enumerate() {
             let open = page.inspect == Some(i);
@@ -390,34 +498,40 @@ impl Panel {
                     .justify_start()
                     .px(px(2.))
                     .child(icon(if open { UP } else { DOWN }, 14., TEAL))
-                    .child(bold(r.name.clone(), 15., INK).flex_1().truncate())
-                    .child(small(
-                        r.implementer.map_or("Owner default", Provider::label),
-                    )),
+                    .child(bold(r.name.clone(), 15., INK).flex_1().truncate()),
                 )
-                .child(small(format!(
-                    "{} → checks → {} · Codex",
-                    r.implement_worker, r.review_worker
-                )));
-            if let Some(q) = &r.gate {
-                item = item.child(label(format!("Owner approval · {q}"), 14., AMBER));
-            }
+                .child(workflow_roles(r, self.state.implementer));
             if open {
                 item = item
-                    .child(bold("Implementation", 14., INK))
+                    .child(bold(format!("{} · Implementation", r.name), 14., INK))
                     .child(hint(r.implementation.clone()))
                     .child(bold("Independent review", 14., INK))
                     .child(hint(r.review.clone()));
             }
             body = body.child(item).child(line());
         }
+        if !page.active() {
+            let warning = "New tasks can send these instructions to the selected provider and to OpenAI for review. Existing tasks keep their instructions. Checks and usage limits stay local.";
+            body = body.child(
+                col()
+                    .gap(px(8.))
+                    .child(section("Activate for new tasks"))
+                    .child(label(warning, 14., AMBER))
+                    .child(row().child(primary(
+                        "import-factory",
+                        "Use this factory",
+                        action(Import),
+                        cx,
+                    ))),
+            );
+        }
         if !f.suites.is_empty() {
             body = body
                 .child(section("Benchmarks"))
                 .child(hint(if page.active() {
-                    "Preview a replay from its original commit. Only queueing starts new work."
+                    "Preview locally without using a model. Queued replays use your subscription."
                 } else {
-                    "Enable this factory to preview its cases."
+                    "Replay previews use the active version only."
                 }));
             let mut i = 0;
             for (id, suite) in &f.suites {
@@ -462,6 +576,20 @@ impl Panel {
                 );
             }
         }
+        body = body.child(
+            col()
+                .gap(px(4.))
+                .child(bold("Factory fingerprint", 14., INK))
+                .child(mono(
+                    f.fingerprint
+                        .as_bytes()
+                        .chunks(16)
+                        .map(String::from_utf8_lossy)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    TEAL,
+                )),
+        );
         let mut recent = self
             .state
             .tasks
@@ -500,7 +628,7 @@ impl Panel {
                 );
             }
         }
-        if !page.previous.is_empty() {
+        if page.active() {
             body = body.child(
                 row().child(
                     button("disable-factory", "Disable factory", action(Disable), cx)
@@ -523,30 +651,43 @@ impl Panel {
         };
         let back = button("back-factory", "Back to factory", action(Back), cx)
             .child(icon(BACK, 14., TEAL))
-            .child("Factory");
+            .child("Back to factory");
         let version = plan.fingerprint.get(..10).unwrap_or("unknown");
         let checks = plan.checks.get(..10).unwrap_or("unknown");
-        let mut body = col().gap(px(16.))
+        let branches =
+            "Each case gets a new branch at the saved commit. Your checks and usage limits apply.";
+        let mut body = col()
+            .gap(px(16.))
             .child(row().child(back))
-            .child(heading("Preview replay"))
-            .child(bold(format!("{}  /  {}",plan.suite,plan.variant),16.,INK))
-            .child(hint("Each case gets a new branch at the saved commit. Your checks and usage limits apply."))
-            .child(small(format!("Factory {version}  ·  Checks {checks}")));
+            .child(heading("Replay preview"))
+            .child(bold(
+                format!("{}  /  {}", plan.suite, plan.variant),
+                16.,
+                INK,
+            ))
+            .child(bold("Local preview · Nothing queued", 14., TEAL))
+            .child(hint(branches))
+            .child(small(format!(
+                "Active factory {version}  ·  Checks {checks}"
+            )));
         for (i, t) in plan.tasks.iter().enumerate() {
             body = body.child(line()).child(
                 col()
                     .gap(px(5.))
                     .child(bold(t.title.clone(), 16., INK))
                     .child(mono(
-                        format!("{}  ·  {}", t.base.get(..10).unwrap_or("unknown"), t.route),
+                        format!(
+                            "Workflow {}  ·  {}",
+                            t.route,
+                            t.base.get(..10).unwrap_or("unknown")
+                        ),
                         TEAL,
                     ))
+                    .when_some(f.routes.iter().find(|r| r.name == t.route), |s, r| {
+                        s.child(workflow_roles(r, plan.implementer))
+                    })
                     .when(t.requires_acceptance, |s| {
-                        s.child(label(
-                            "Approval required before dependent work.",
-                            14.,
-                            AMBER,
-                        ))
+                        s.child(hint("Approval required before dependent work."))
                     })
                     .when(count > 1, |s| {
                         s.child(
@@ -589,9 +730,30 @@ impl Panel {
         } else {
             "Codex implements and reviews separately. Case text and project context may go to OpenAI."
         };
-        body.child(line())
-            .child(label(recipients, 14., AMBER))
-            .child(row().child(primary("queue-replay", title, action(Queue), cx)))
+        body.child(line()).child(
+            col()
+                .gap(px(8.))
+                .child(section("Running this replay uses your subscription"))
+                .child(hint(format!(
+                    "{} · {} · {count} {}",
+                    plan.suite,
+                    plan.variant,
+                    if count == 1 { "case" } else { "cases" }
+                )))
+                .child(label(recipients, 14., AMBER))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(secondary(
+                            "cancel-replay",
+                            "Back to factory",
+                            action(Back),
+                            cx,
+                        ))
+                        .child(primary("queue-replay", title, action(Queue), cx)),
+                ),
+        )
     }
 
     pub(super) fn workflow_detail(&self, t: &Task, cx: &Context<Self>) -> Div {

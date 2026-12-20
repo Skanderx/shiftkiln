@@ -2076,6 +2076,45 @@ fn plan_distinguishes_independent_git_bases_from_required_predecessors() {
 }
 
 #[test]
+fn parallel_selection_prefers_the_oldest_compatible_prepared_task() {
+    use shiftkiln::{Active, Phase::*};
+
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["add", "second fixture task"]);
+    f.ok(&["add", "third fixture task"]);
+    f.ok(&["parallel", "on"]);
+    let mut state = Store::open(Some(f.home.clone())).unwrap().read().unwrap();
+
+    // Exercise the public scheduling policy on a snapshot without racing a worker.
+    for (busy, older, newer, expected) in [
+        (Implement, Implement, QuickCheck, Some(3)),
+        (Check, QuickCheck, Implement, Some(3)),
+        (Commit, Commit, QuickCheck, Some(3)),
+        (Implement, QuickCheck, Commit, Some(2)),
+        (Implement, Implement, Implement, None),
+        (QuickCheck, Check, Prepare, None),
+        (QuickCheck, Prepare, Implement, Some(3)),
+    ] {
+        state.active = Some(Active {
+            id: 1,
+            phase: busy,
+            since: 1,
+            probing: false,
+            deadline_at: None,
+        });
+        state.tasks[0].phase = busy;
+        state.tasks[1].phase = older;
+        state.tasks[2].phase = newer;
+        assert_eq!(
+            state.next_step(1),
+            expected,
+            "{busy:?}, {older:?}, {newer:?}"
+        );
+    }
+}
+
+#[test]
 fn parallel_work_overlaps_an_independent_check_without_starting_two_suites() {
     let f = Fixture::new();
     f.ok(&["implementer", "claude"]);
@@ -2280,3 +2319,6 @@ fn parallel_limit_at_admission_preserves_the_other_branch_and_its_provider() {
 
 #[path = "queue/factory.rs"]
 mod factory_tests;
+
+#[path = "queue/audit.rs"]
+mod audit_tests;
