@@ -920,6 +920,10 @@ impl Render for Panel {
         if self.pending.is_some() {
             return app.child(self.discard_prompt(width, cx));
         }
+        // A refresh can dismiss the dialog outside an input action.
+        if let Some(handle) = self.return_focus.take() {
+            w.focus(&handle, cx);
+        }
         let content = self.content(width, cx);
         if width >= 920.
             && let Some(anchor) = self.reveal.take()

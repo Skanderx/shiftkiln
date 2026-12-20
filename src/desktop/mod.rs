@@ -458,22 +458,39 @@ impl Panel {
                     matches!(result, Measurement::Checking)
                         || self.state.quota(*provider).usage == s.quota(*provider).usage
                 });
-                if self.origin() == Screen::Activity
-                    && let Some(row) = self.selected_row
-                    && self.state.events != s.events
-                {
-                    self.selected_row = ledger::retained_row(&self.state.events, &s.events, row);
-                    if let Some(index) = self.selected_row {
-                        self.per_page = self.per_page.max(index + 1);
-                        self.reveal =
-                            Some(gpui::ScrollAnchor::for_handle(self.left_scroll.clone()));
-                    } else if let Some(root) = self.history.first_mut() {
-                        root.focus = None;
+                if self.origin() == Screen::Activity && self.state.events != s.events {
+                    let retained = |row| ledger::retained_row(&self.state.events, &s.events, row);
+                    if let Some(row) = self.selected_row {
+                        self.selected_row = retained(row);
+                        if let Some(index) = self.selected_row {
+                            self.per_page = self.per_page.max(index + 1);
+                            self.reveal =
+                                Some(gpui::ScrollAnchor::for_handle(self.left_scroll.clone()));
+                        } else if let Some(root) = self.history.first_mut() {
+                            root.focus = None;
+                        }
+                    }
+                    // The discard dialog points at a different attempt from the
+                    // open detail. Both indices belong to the old event list.
+                    if let Some(Act::Inspect(id, row)) = self.pending {
+                        self.pending = retained(row).map(|index| Act::Inspect(id, index));
+                        if self.pending.is_none() {
+                            self.notice = Some(
+                                "That step is no longer in Activity. Your draft is unchanged."
+                                    .into(),
+                            );
+                        }
                     }
                 }
                 self.state = s;
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                // Without a current history we cannot verify the destination.
+                if matches!(self.pending, Some(Act::Inspect(..))) {
+                    self.pending = None;
+                }
+                self.error = Some(format!("{e:#}"));
+            }
         }
         self.online = self.store.online().unwrap_or(false);
     }
@@ -554,7 +571,11 @@ impl Panel {
         self.pending = Some(cmd);
         // An input or a list row has a persistent handle. A navigation
         // button is rebuilt after the guard, so it cannot own restored focus.
-        self.return_focus = self.form.focused(w, cx);
+        self.return_focus = Some(
+            self.form
+                .focused(w, cx)
+                .unwrap_or_else(|| self.focus.clone()),
+        );
         w.focus(&self.keep_focus, cx);
         cx.notify();
     }
@@ -903,6 +924,15 @@ impl Panel {
         if self.closing {
             return;
         }
+        // A click can beat the next refresh. Never discard the draft for a
+        // destination that has already fallen out of the bounded history.
+        if matches!(cmd, Act::Discard) && matches!(self.pending, Some(Act::Inspect(..))) {
+            self.read();
+            if self.pending.is_none() {
+                cx.notify();
+                return;
+            }
+        }
         let cmd = if let Some(target) = self.pending {
             match cmd {
                 Act::Stay | Act::Home => {
@@ -1019,6 +1049,7 @@ impl Panel {
                 let opening = !matches!(self.screen, Screen::Detail(_));
                 let scrolled = self.scroll.offset().y < px(0.);
                 self.selected_row = Some(index);
+                self.per_page = self.per_page.max(index + 1);
                 if opening {
                     self.go(screen, w, cx);
                     if scrolled || index > 3 {

@@ -749,6 +749,71 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn verify_pending_inspection(
+    store: &Store,
+    mixed: &serde_json::Value,
+    next: &serde_json::Value,
+    out: &Path,
+) -> Result<()> {
+    // Hold the worker lease ourselves. Only the real window refresh timer runs.
+    let idle = Store::open(Some(store.home().join("activity-refresh")))?;
+    let _lease = shiftkiln::Worker::acquire(idle.clone())?;
+    let mut ui = Screen::open(&idle, 1072., 1200., out, true)?;
+    let file = idle.home().join("queue.json");
+    let mut state = mixed.clone();
+    let refresh = |ui: &mut Screen, state: &serde_json::Value| -> Result<()> {
+        fs::write(&file, serde_json::to_vec(state)?)?;
+        ui.app.advance_clock(std::time::Duration::from_secs(1));
+        ui.draw()
+    };
+    ui.draw()?;
+    refresh(&mut ui, &state)?;
+    ui.key("cmd-2")?;
+    ui.click(("event", 1_usize))?;
+    ui.require("retry")?;
+    ui.insert("Keep this answer.")?;
+    ui.click(("event", 3_usize))?;
+    ui.require("discard")?;
+    state["events"].as_array_mut().unwrap().push(next.clone());
+    refresh(&mut ui, &state)?;
+    ui.click("discard")?;
+    let step = ui.require("activity-selected-step")?;
+    let name = step.label().unwrap_or_default();
+    ensure!(
+        name.contains("#5") && name.contains("Failed · repair requested · 850 ms"),
+        "Discard opened the wrong Activity step: {name}"
+    );
+    ensure!(ui.require(("event", 4_usize))?.expanded() == Some(true));
+
+    // Expiry cancels navigation, including when Discard beats the next tick.
+    for before_tick in [false, true] {
+        if !before_tick {
+            ui.click(("event", 2_usize))?;
+            ui.insert("Do not lose this answer.")?;
+        } else {
+            refresh(&mut ui, &state)?;
+        }
+        ui.click(("event", 4_usize))?;
+        ui.require("discard")?;
+        let mut expired = state.clone();
+        expired["events"] = json!(vec![next; shiftkiln::HISTORY_LIMIT]);
+        if before_tick {
+            fs::write(&file, serde_json::to_vec(&expired)?)?;
+            ui.click("discard")?;
+        } else {
+            refresh(&mut ui, &expired)?;
+        }
+        ui.absent("discard")?;
+        ensure!(
+            ui.require("retry")?.label() == Some("Send and restart"),
+            "An expired attempt discarded the answer"
+        );
+    }
+    ui.click("retry")?;
+    ensure!(idle.read()?.task(4)?.guidance == "Do not lose this answer.");
+    Ok(())
+}
+
 // Opt-in because capturing every Metal frame is more expensive than dispatch.
 fn verify_activity(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     let mut mixed = fixture.clone();
@@ -758,6 +823,7 @@ fn verify_activity(store: &Store, fixture: &serde_json::Value, out: &Path) -> Re
     mixed["events"][2]["at"] = events[2]["at"].clone();
     mixed["events"][0]["seconds"] = 0.into();
     mixed["events"][0]["elapsed_ms"] = 850.into();
+    verify_pending_inspection(store, &mixed, &events[4], out)?;
     fs::write(store.home().join("queue.json"), serde_json::to_vec(&mixed)?)?;
     let mut ui = Screen::new(store, 1072., 900., out)?;
     ui.draw()?;
