@@ -1057,6 +1057,7 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ui.click("finished")?;
     ui.click(("task", 1_u64))?;
     ui.click("setup-try")?;
+    ui.reach("example-ios")?;
     ui.click("example-ios")?;
     ui.shot("try-setup")?;
     ui.key("cmd-enter")?;
@@ -1065,14 +1066,41 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
         trial_state.projects[0].try_command.as_deref() == Some("try-ios Paperfold \"iPhone 17\"")
     );
     ui.shot("try")?;
+    let log = store.logs(1).join("try.log");
     ui.click("edit-try")?;
+    ui.scroll(-2000.)?;
+    ui.click("example-web")?;
+    ui.key("cmd-z")?;
+    ui.key("escape")?; // Undo restored the saved command, so no discard prompt.
+    ui.click("edit-try")?;
+    ui.key("tab")?; // Clear command
+    ui.key("tab")?; // iOS Simulator
+    ui.key("tab")?; // Static page
+    ui.key("enter")?;
+    ui.insert(" preview.html")?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.projects[0].try_command.as_deref() == Some("open index.html preview.html")
+    );
+    ui.click("edit-try")?;
+    ui.insert(" |")?;
+    ui.key("cmd-enter")?;
+    ui.require("dismiss")?;
+    ensure!(
+        store.read()?.projects[0].try_command.as_deref() == Some("open index.html preview.html")
+    );
+    ui.click("clear-command")?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.projects[0].try_command.is_none());
+    ui.absent("stop-try")?;
+    ensure!(!log.exists(), "Try setup launched a command");
+    ui.click("setup-try")?;
     ui.key("cmd-a")?;
     ui.insert("/bin/pwd")?;
     ui.key("cmd-enter")?;
     ensure!(store.read()?.projects[0].try_command.as_deref() == Some("/bin/pwd"));
     ui.require("try")?;
     ui.click("try")?;
-    let log = store.logs(1).join("try.log");
     for _ in 0..250 {
         ui.draw()?;
         if log.is_file() {
@@ -1201,6 +1229,21 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
         small.click(("task", 1_u64))?;
         small.shot(&format!("try-{width}"))?;
         small.require("try")?;
+        if width <= 396 {
+            small.click("edit-try")?;
+            small.scroll(-2000.)?;
+            small.click("example-rust")?;
+            small.insert(" -- --preview fixtures/long-project-name/preview-document.txt")?;
+            small.shot(&format!("try-setup-{width}"))?;
+            small.require("clear-command")?;
+            small.key("escape")?;
+            small.key("cmd-enter")?;
+            small.click("discard")?;
+            small.click("edit-try")?;
+            small.key("cmd-enter")?;
+            ensure!(store.read()?.projects[0].try_command == trial_state.projects[0].try_command);
+            small.absent("stop-try")?;
+        }
         for n in 1..=2_u64 {
             small.reach(("guide-step", n))?;
             small.click(("guide-step", n))?;

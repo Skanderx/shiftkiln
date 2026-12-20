@@ -25,6 +25,19 @@ impl Panel {
         let Some(project) = &self.review_ui.launcher else {
             return col();
         };
+        let command = self.form.launcher.read(cx).value();
+        let stale = self.state.projects.iter().any(|current| {
+            current.root == project.root && current.try_command != project.try_command
+        });
+        let status = match (project.try_command.as_deref(), command.trim()) {
+            _ if stale => "The saved command changed. Cancel and reopen Try setup.",
+            (None, "") => "Try is off. Type or choose an example.",
+            (Some(_), "") => "Field cleared. Save to turn Try off.",
+            (Some(saved), draft) if saved == draft && saved == command.as_str() => {
+                "Saved. Clear and save to turn Try off."
+            }
+            _ => "Unsaved. Saving won’t run this command.",
+        };
         let warning = col()
             .bg(rgb(WARM))
             .rounded(px(8.))
@@ -32,7 +45,7 @@ impl Panel {
             .gap(px(3.))
             .child(bold("Only use a command you trust", 14., AMBER))
             .child(label(
-                "It runs with your permissions and can execute code changed by the agent.",
+                "Try runs with your permissions and can execute code changed by the agent.",
                 14.,
                 AMBER,
             ));
@@ -44,7 +57,7 @@ impl Panel {
             .map(|(i, (id, name, cmd))| {
                 button(
                     *id,
-                    format!("Use {name} example. {cmd}"),
+                    format!("Use {name} example. Fill Try command with {cmd}"),
                     action(Example(i)),
                     cx,
                 )
@@ -56,24 +69,56 @@ impl Panel {
                     col()
                         .flex_1()
                         .gap(px(2.))
-                        .child(bold(*name, 14., INK))
+                        .child(bold(format!("Use {name} example"), 14., INK))
                         .child(mono(cmd.clone(), TEAL)),
                 )
                 .child(icon(UP, 15., TEAL))
             });
-        col().gap(px(15.))
-            .child(heading("Set up Try"))
-            .child(col().gap(px(4.))
-                .child(section(project.name()))
-                .child(small(project.root.display().to_string())))
-            .child(hint("Shiftkiln verifies the finished commit, then runs your command in the task folder when you click Try."))
+        let editor = col()
+            .gap(px(6.))
+            .child(field("Try command", &self.form.launcher, cx))
+            .child(
+                hint(status)
+                    .id("try-command-status")
+                    .role(Role::Status)
+                    .aria_label(status),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        secondary("clear-command", "Clear command", action(ClearCommand), cx)
+                            .disabled(command.is_empty()),
+                    )
+                    .child(small("⌘Z to undo")),
+            );
+        let repository = col()
+            .gap(px(4.))
+            .child(bold("Project repository", 14., INK))
+            .child(mono(project.root.display().to_string(), MUTED))
+            .child(hint("When you choose Try, Shiftkiln verifies the finished commit and runs the command in the task folder."));
+        let choices = col()
+            .gap(px(6.))
+            .child(section("Examples"))
+            .child(hint("An example replaces the field without running it. Edit it before saving or cancel to discard changes."))
+            .children(examples)
+            .child(small("For iOS, check the Xcode scheme and simulator name or UDID. Try will install the app on that simulator."));
+        col()
+            .gap(px(12.))
+            .child(
+                col()
+                    .gap(px(3.))
+                    .child(heading("Set up Try"))
+                    .child(section(project.name())),
+            )
+            .child(editor)
             .child(warning)
-            .child(field("Try command", &self.form.launcher,cx))
-            .child(small("Use one executable with arguments, or a trusted script. Leave blank to turn Try off."))
-            .child(line())
-            .child(section("Fill from an example"))
-            .child(col().gap(px(5.)).children(examples))
-            .child(small("For iOS, check the Xcode scheme and simulator name or UDID. Try will install the app on that simulator."))
+            .child(repository)
+            .child(small(
+                "Use one program with arguments or a trusted script. Saving never runs it.",
+            ))
+            .child(choices)
     }
 
     pub(super) fn guide_options(&self, cx: &Context<Self>) -> Div {
