@@ -23,6 +23,8 @@ pub const WARM: u32 = 0xffe9ce;
 pub const RED: u32 = 0x982e24;
 pub const WARN: u32 = 0xffe7e0;
 pub const NIGHT: u32 = 0x163839;
+pub const CLOSED_HOURS: u32 = 0x56676d;
+pub const PREVIEW_CLOSED_HOURS: u32 = 0xd9d9cc;
 pub const MIST: u32 = 0xc8ded5;
 pub const MINT: u32 = 0x8ee0c1;
 pub const RUST: u32 = 0xae410e;
@@ -276,4 +278,41 @@ pub fn mark(d: f32, ink: u32) -> Svg {
         .size(px(d))
         .flex_none()
         .text_color(rgb(ink))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(value: u32) -> f32 {
+        let channel = |shift: u32| {
+            let v = ((value >> shift) & 255) as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(ink: u32, face: u32) -> f32 {
+        let (a, b) = (luminance(ink), luminance(face));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn schedule_spans_and_markers_have_graphical_contrast() {
+        // The dark strip carries marks. Their outline separates them from open hours.
+        for (a, b) in [
+            (MINT, CLOSED_HOURS),
+            (TEAL, PREVIEW_CLOSED_HOURS),
+            (ACCENT, CLOSED_HOURS),
+            (WHITE, CLOSED_HOURS),
+            (NIGHT, MINT),
+        ] {
+            let ratio = contrast(a, b);
+            assert!(ratio >= 3., "{a:06x} against {b:06x}: {ratio}");
+        }
+    }
 }

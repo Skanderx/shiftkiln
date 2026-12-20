@@ -74,9 +74,9 @@ fn strip(
     dark: bool,
 ) -> Div {
     let (off, on, ink, dim, stroke) = if dark {
-        (0x446060, MINT, WHITE, MIST, NIGHT)
+        (CLOSED_HOURS, MINT, WHITE, MIST, NIGHT)
     } else {
-        (0xd9d9cc, TEAL, INK, MUTED, PAPER)
+        (PREVIEW_CLOSED_HOURS, TEAL, INK, MUTED, PAPER)
     };
     let mut bar = div().relative().w_full().h(px(14.)).bg(rgb(off));
     if let Some(schedule) = schedule {
