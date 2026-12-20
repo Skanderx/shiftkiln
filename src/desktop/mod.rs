@@ -306,6 +306,8 @@ struct Panel {
     review_ui: ReviewUi,
     factory_ui: FactoryUi,
     custom: bool,
+    folder_picker: Option<gpui::Task<()>>,
+    suggested_check: bool,
     share_hints: bool,
     settings_start: Preferences,
     implementer: Provider,
@@ -362,6 +364,8 @@ impl Panel {
             review_ui: ReviewUi::default(),
             factory_ui: FactoryUi::default(),
             custom: false,
+            folder_picker: None,
+            suggested_check: false,
             share_hints: false,
             settings_start: State::default().preferences(),
             implementer: Provider::Codex,
@@ -382,6 +386,28 @@ impl Panel {
             displayed_minute: now().div_euclid(60),
             hours: Default::default(),
         };
+        // Only user edits emit Change. A suggested full check belongs to one
+        // folder, while an explicitly entered command belongs to the draft.
+        cx.subscribe(&app.form.check, |p, _, event: &input::InputEvent, _| {
+            if matches!(event, input::InputEvent::Change) {
+                p.suggested_check = false;
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &app.form.path,
+            w,
+            |p, _, event: &input::InputEvent, w, cx| {
+                if matches!(event, input::InputEvent::Change) {
+                    if p.suggested_check {
+                        p.form.check.update(cx, |s, cx| s.set_value("", w, cx));
+                        p.suggested_check = false;
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         // The hours preview and retry label depend on the current edit.
         for field in [
             &app.form.start,
@@ -688,6 +714,8 @@ impl Panel {
             self.form.problem.update(cx, |s, cx| s.set_value("", w, cx));
         }
         if self.screen == Screen::Repository {
+            self.folder_picker = None;
+            self.suggested_check = false;
             self.share_hints = false;
             for f in [
                 &self.form.path,
@@ -765,39 +793,38 @@ impl Panel {
             multiple: false,
             prompt: Some("Choose repository".into()),
         });
-        cx.spawn_in(w, async move |this, cx| {
+        // Drop the receiver on exit or another Browse to ignore late replies.
+        self.folder_picker = Some(cx.spawn_in(w, async move |this, cx| {
             let path = choose.await;
             let _ = this.update_in(cx, |p, w, cx| {
+                if p.screen != Screen::Repository || p.pending.is_some() || p.closing {
+                    return;
+                }
                 match path {
                     Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                        if p.screen != Screen::Repository {
-                            return;
-                        }
                         let folder = &paths[0];
-                        let changed =
-                            p.form.path.read(cx).value().as_str() != folder.to_string_lossy();
-                        if changed {
-                            p.form.quick.update(cx, |s, cx| s.set_value("", w, cx));
-                            p.form.launcher.update(cx, |s, cx| s.set_value("", w, cx));
-                        }
                         p.form
                             .path
                             .update(cx, |s, cx| s.set_value(folder.display().to_string(), w, cx));
-                        if changed || p.form.check.read(cx).value().is_empty() {
+                        if p.suggested_check || p.form.check.read(cx).value().is_empty() {
                             let guess = check_suggestion(folder);
+                            p.suggested_check = !guess.is_empty();
                             p.form.check.update(cx, |s, cx| s.set_value(guess, w, cx));
                         }
+                        p.form.check.update(cx, |s, cx| s.focus(w, cx));
                     }
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => return,
                     _ => {
-                        p.error =
-                            Some("Could not open the folder picker. Enter the path instead.".into())
+                        p.error = Some(
+                            "Could not open the folder picker. Enter the path instead.".into(),
+                        );
+                        p.form.path.update(cx, |s, cx| s.focus(w, cx));
+                        p.scroll.set_offset(point(px(0.), px(0.)));
                     }
                 }
                 cx.notify()
             });
-        })
-        .detach()
+        }));
     }
 
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -1240,4 +1267,79 @@ fn check_suggestion(path: &Path) -> &'static str {
     .into_iter()
     .find_map(|(file, cmd)| path.join(file).is_file().then_some(cmd))
     .unwrap_or("")
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui::test]
+fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let rust = tmp.path().join("rust");
+    let node = tmp.path().join("node");
+    for (folder, marker) in [(&rust, "Cargo.toml"), (&node, "package.json")] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join(marker), "").unwrap();
+    }
+    let store = Store::open(Some(tmp.path().join("queue"))).unwrap();
+    cx.update(init);
+    let mut editor = None;
+    let (_root, cx) = cx.add_window_view(|w, cx| {
+        let panel = cx.new(|cx| Panel::new(store.clone(), false, w, cx));
+        editor = Some(panel.clone());
+        Root::new(panel, w, cx)
+    });
+    let panel = editor.unwrap();
+    cx.update(|w, cx| panel.update(cx, |p, cx| p.go(Screen::Repository, w, cx)));
+    let browse = |cx: &mut gpui::VisualTestContext, folder: Option<&Path>| {
+        cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Browse, w, cx)));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| folder.map(|path| vec![path.to_owned()]));
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| p.form.check.read(cx).value())
+    };
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    assert_eq!(browse(cx, None), "cargo test");
+    assert_eq!(browse(cx, Some(&node)), "npm test");
+    assert_eq!(browse(cx, Some(tmp.path())), "");
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+
+    let edit = |cx: &mut gpui::VisualTestContext, field: &Entity<InputState>, value: &str| {
+        cx.update(|w, cx| field.update(cx, |s, cx| s.replace_all(value.to_owned(), w, cx)));
+        cx.run_until_parked();
+    };
+    let (path, check, quick, launcher) = panel.read_with(cx, |p, _| {
+        (
+            p.form.path.clone(),
+            p.form.check.clone(),
+            p.form.quick.clone(),
+            p.form.launcher.clone(),
+        )
+    });
+    edit(cx, &path, node.to_str().unwrap());
+    assert!(check.read_with(cx, |s, _| s.value().is_empty()));
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    edit(cx, &quick, "cargo fmt --check");
+    edit(cx, &launcher, "open index.html");
+    edit(cx, &check, "./verify");
+    assert_eq!(browse(cx, Some(&node)), "./verify");
+    // A typed value matching the original guess is still an explicit choice.
+    edit(cx, &check, "npm test");
+    assert_eq!(browse(cx, Some(&rust)), "npm test");
+    assert_eq!(quick.read_with(cx, |s, _| s.value()), "cargo fmt --check");
+    assert_eq!(launcher.read_with(cx, |s, _| s.value()), "open index.html");
+
+    // A late reply from an abandoned draft must not populate its replacement.
+    cx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            p.act(Act::Browse, w, cx);
+            p.act(Act::CancelForm, w, cx);
+            p.act(Act::Discard, w, cx);
+            p.go(Screen::Repository, w, cx);
+        });
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![node.clone()]));
+    cx.run_until_parked();
+    assert!(path.read_with(cx, |s, _| s.value().is_empty()));
+    assert!(check.read_with(cx, |s, _| s.value().is_empty()));
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    assert!(store.read().unwrap().projects.is_empty());
 }
