@@ -1238,7 +1238,7 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     let yaml = dir.join("factory.yaml");
     let flow=fs::read_to_string(&yaml)?.replace("    to: implement","    to:\n      - {stage: edit, when: route is design}\n      - {stage: implement, when: otherwise}");
     fs::write(
-        yaml,
+        &yaml,
         format!(
             "{flow}{}",
             r#"    edit:
@@ -1280,12 +1280,53 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     ui.click(("factory", 0usize))?;
     ui.shot("factory-preview")?;
     ensure!(store.read()?.factories.is_empty());
+    let original = fs::read_to_string(&yaml)?;
+    let edited = original.replace("Check the composition", "Check spacing");
+    fs::write(&yaml, &edited)?;
+    ui.reach("import-factory")?;
+    ui.click("import-factory")?;
+    ensure!(
+        store.read()?.factories.is_empty(),
+        "Applied unreviewed edits"
+    );
+    fs::write(&yaml, &original)?;
+    ui.click("reload-factory")?;
+    ui.reach("import-factory")?;
     ui.click("import-factory")?;
     ensure!(store.read()?.factories.len() == 1 && store.read()?.paused);
     ui.shot("factory")?;
+    let active = store.factory(repo)?.fingerprint;
+    fs::write(&yaml, &edited)?;
+    ui.click("reload-factory")?;
+    ui.shot("factory-local-edits")?;
+    ui.absent("disable-factory")?;
+    ui.click(("inspect-route", 1usize))?;
+    ui.key("escape")?;
+    ui.click("switch-factory")?;
+    ui.reach(("plan-replay", 0usize))?;
+    ui.click(("plan-replay", 0usize))?;
+    ui.reach("cancel-replay")?;
+    ui.click("cancel-replay")?;
+    ui.absent("queue-replay")?;
+    ensure!(store.read()?.tasks.is_empty() && store.factory(repo)?.fingerprint == active);
+    ui.click("switch-factory")?;
+    fs::remove_file(&yaml)?;
+    ui.click("reload-factory")?;
+    ui.shot("factory-missing")?;
+    ui.absent("import-factory")?;
+    ui.absent("switch-factory")?;
+    ensure!(store.factory(repo)?.fingerprint == active);
+    fs::write(&yaml, &original)?;
+    ui.click("reload-factory")?;
+    ui.reach(("plan-replay", 0usize))?;
     ui.click(("plan-replay", 0usize))?;
     ensure!(store.read()?.tasks.is_empty());
     ui.shot("factory-replay")?;
+    ui.key("escape")?;
+    ensure!(store.read()?.tasks.is_empty() && store.factory(repo)?.fingerprint == active);
+    ui.reach(("plan-replay", 0usize))?;
+    ui.click(("plan-replay", 0usize))?;
+    ui.reach("queue-replay")?;
     ui.click("queue-replay")?;
     ensure!(store.read()?.task(1)?.benchmark.is_some() && store.read()?.paused);
     ui.key("cmd-n")?;
@@ -1298,6 +1339,17 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     ui.click(("route", 1usize))?;
     ui.key("cmd-enter")?;
     ensure!(store.read()?.task(2)?.acceptance_gate().is_some());
+    let mut compact = Screen::new(&store, 396., 454., out)?;
+    compact.click("settings")?;
+    compact.reach(("factory", 0usize))?;
+    compact.click(("factory", 0usize))?;
+    compact.reach(("plan-replay", 0usize))?;
+    compact.click(("plan-replay", 0usize))?;
+    compact.reach("cancel-replay")?;
+    compact.shot("factory-consent-396")?;
+    compact.click("cancel-replay")?;
+    compact.absent("queue-replay")?;
+    ensure!(store.read()?.tasks.len() == 2 && store.factory(repo)?.fingerprint == active);
     let mut narrow = Screen::new(&store, 320., 640., out)?;
     narrow.click("settings")?;
     narrow.scroll(-4000.)?;
