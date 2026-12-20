@@ -205,6 +205,20 @@ impl Screen {
         }
         anyhow::bail!("Failed to reach {id:?}")
     }
+    fn tab_to_setting(&mut self, name: &str) -> Result<()> {
+        for _ in 0..24 {
+            self.key("tab")?;
+            if self.app.update_window(self.window, |_, w, _| {
+                test_support::snapshots(w)
+                    .iter()
+                    .any(|item| item.label() == Some(name) && item.focused() == Some(true))
+            })? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Could not tab to {name}")
+    }
+
     fn key(&mut self, k: &str) -> Result<()> {
         self.app.update_window(self.window, |_, w, cx| {
             // GPUI activates a focused button on key-up. Text input runs
@@ -408,9 +422,35 @@ fn main() -> Result<()> {
                 && ui.require("implement-codex")?.checked() == Some(false),
             "Implementer choice missing toggle state"
         );
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("76")?;
+        ui.tab_to_setting("Start time")?;
+        ui.key("cmd-a")?;
+        ui.insert("25:00")?;
+        ui.key("tab")?;
+        ui.click("save")?;
+        ui.shot("settings-invalid-hours")?;
+        let unchanged = store.read()?;
+        ensure!(
+            unchanged.schedule.is_none() && unchanged.claude.limit == 80,
+            "Invalid hours saved part of the draft"
+        );
+        // Save must focus the start field so a correction needs no extra navigation.
+        ui.key("cmd-a")?;
+        ui.insert("21:30")?;
+        ui.shot("settings-overnight")?;
         store.set_limit(72)?;
         ui.key("cmd-enter")?;
-        ensure!(store.read()?.schedule.is_some(), "Schedule was not saved");
+        let corrected = store.read()?;
+        ensure!(
+            corrected.schedule == Some("21:30-07:00".parse()?),
+            "Corrected overnight hours were not saved"
+        );
+        ensure!(
+            corrected.claude.limit == 76,
+            "Correction lost the Claude edit"
+        );
         ensure!(
             store.read()?.parallel,
             "Parallel task setting was not saved"
@@ -426,11 +466,18 @@ fn main() -> Result<()> {
         store.set_limit(85)?;
         ui.click("settings")?;
         ui.click("always")?;
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("60")?;
         store.set_schedule(Some("09:00-13:00".parse()?))?;
         ui.key("cmd-enter")?;
         ensure!(
             store.read()?.schedule.unwrap().start == "09:00",
             "Conflicting settings were overwritten"
+        );
+        ensure!(
+            store.read()?.claude.limit == 76,
+            "Conflict saved part of the draft"
         );
         ui.shot("settings-conflict")?;
         ui.require("dismiss")?;
@@ -438,7 +485,12 @@ fn main() -> Result<()> {
         ui.require("stay")?;
         ui.click("discard")?;
         ui.absent("reload")?;
+        ensure!(
+            ui.require("hours")?.checked() == Some(true),
+            "Reload did not restore saved hours"
+        );
         ui.key("escape")?;
+        store.set_provider_limit(Provider::Claude, 80)?;
         store.set_schedule(Some("22:00-07:00".parse()?))?;
     }
     {
@@ -782,6 +834,29 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
             ui.key("cmd-,")?;
             ui.shot(&format!("settings-{width}"))?;
             ui.require("save")?;
+            if width == 320 || width == 396 {
+                ui.tab_to_setting("End time")?;
+                ui.key("cmd-a")?;
+                ui.insert("22:00")?; // Same as the start.
+                ui.scroll(1950.)?;
+                ui.click("save")?;
+                ui.shot(&format!("settings-error-{width}"))?;
+                let save = ui.require("save")?.bounds();
+                ensure!(
+                    ui.app.update_window(ui.window, |_, w, _| {
+                        test_support::snapshots(w).iter().any(|item| {
+                            item.label() == Some("End time")
+                                && item.focused() == Some(true)
+                                && item.visible()
+                                && item.bounds().bottom() < save.top()
+                        })
+                    })?,
+                    "End time did not return to view at {width}"
+                );
+                ui.key("cmd-a")?;
+                ui.insert("07:00")?;
+                ui.require("save")?;
+            }
             ui.scroll(-1950.)?;
             ui.shot(&format!("schedule-{width}"))?;
             let section = ui.require("settings-repo")?.bounds();

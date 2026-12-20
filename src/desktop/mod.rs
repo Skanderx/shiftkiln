@@ -308,6 +308,7 @@ struct Panel {
     custom: bool,
     share_hints: bool,
     settings_start: Preferences,
+    settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
     parallel: bool,
     measurements: HashMap<Provider, Measurement>,
@@ -364,6 +365,7 @@ impl Panel {
             custom: false,
             share_hints: false,
             settings_start: State::default().preferences(),
+            settings_validation: None,
             implementer: Provider::Codex,
             parallel: false,
             measurements: HashMap::new(),
@@ -659,6 +661,7 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.settings_validation = None;
                 self.parallel = self.state.parallel;
                 self.implementer = self.state.implementer;
                 self.custom = self.state.schedule.is_some();
@@ -752,31 +755,18 @@ impl Panel {
         match self.screen {
             Screen::Launcher | Screen::Feedback => self.save_review(w, cx)?,
             Screen::Settings => {
-                let percent = |field, name: &str| {
-                    value(field)
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|v| (1..=100).contains(v))
-                        .with_context(|| format!("Enter a whole number from 1 to 100 for {name}."))
+                let edited = match self.settings_draft(cx) {
+                    Ok(edited) => edited,
+                    Err(field) => {
+                        // Reveal the inline correction after the field has been laid out.
+                        field.update(cx, |s, cx| s.focus(w, cx));
+                        let anchor = gpui::ScrollAnchor::for_handle(self.scroll.clone());
+                        self.settings_validation = Some((field, anchor.clone()));
+                        w.on_next_frame(move |w, cx| anchor.scroll_to(w, cx));
+                        return Ok(());
+                    }
                 };
-                let times = if self.custom {
-                    let daily = format!("{}-{}", value(&self.form.start), value(&self.form.end));
-                    Some(daily.parse().map_err(|_|anyhow::anyhow!(
-                        "Use different start and end times in 24-hour format, or choose All hours."
-                    ))?)
-                } else {
-                    None
-                };
-                self.store.configure(
-                    &self.settings_start,
-                    Preferences {
-                        implementer: self.implementer,
-                        parallel: self.parallel,
-                        codex_limit: percent(&self.form.codex_limit, "Codex")?,
-                        claude_limit: percent(&self.form.claude_limit, "Claude")?,
-                        schedule: times,
-                    },
-                )?;
+                self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
                 self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
             }

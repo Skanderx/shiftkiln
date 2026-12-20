@@ -51,6 +51,16 @@ fn connected_project(
     active: Option<&crate::Factory>,
     cx: &Context<Panel>,
 ) -> Div {
+    let launch = if p.try_command.is_some() {
+        "Edit Try command"
+    } else {
+        "Set up Try"
+    };
+    let factory = if active.is_some() {
+        "View factory"
+    } else {
+        "Review factory"
+    };
     repo_summary(p)
         .when_some(p.try_command.as_ref(), |s, cmd| {
             s.child(small(format!("Try · {cmd}")))
@@ -58,38 +68,30 @@ fn connected_project(
         .child(
             row()
                 .flex_wrap()
-                .gap(px(14.))
+                .gap(px(10.))
                 .child(
                     button(
                         ("configure-try", index),
-                        format!("Set Try command for {}", p.name()),
+                        format!("{launch} for {}", p.name()),
                         Act::Review(ReviewAct::Configure(index)),
                         cx,
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
                     .child(icon(PLAY, 14., TEAL))
-                    .child(if p.try_command.is_some() {
-                        "Edit Try command"
-                    } else {
-                        "Set up Try"
-                    }),
+                    .child(launch),
                 )
                 .child(
                     button(
                         ("factory", index),
-                        format!("Open factory for {}", p.name()),
+                        format!("{factory} for {}", p.name()),
                         Act::Factory(FactoryAct::Open(index)),
                         cx,
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
                     .child(icon(BRANCH, 14., TEAL))
-                    .child(if active.is_some() {
-                        "View factory"
-                    } else {
-                        "Review factory"
-                    }),
+                    .child(factory),
                 ),
         )
         .when_some(active, |s, f| {
@@ -202,34 +204,99 @@ impl Panel {
             .child(content)
     }
 
-    fn limit_field(&self, provider: Provider, cx: &Context<Self>) -> Div {
-        let (name, input) = if provider == Provider::Claude {
-            ("Claude (%)", &self.form.claude_limit)
-        } else {
-            ("Codex (%)", &self.form.codex_limit)
-        };
-        let limit = input
+    fn draft_limit(input: &Entity<InputState>, cx: &App) -> Option<u8> {
+        input
             .read(cx)
             .value()
             .trim()
             .parse::<u8>()
             .ok()
-            .filter(|n| (1..=100).contains(n));
-        let peak = self.state.quota(provider).usage.as_ref().and_then(|u| {
+            .filter(|n| (1..=100).contains(n))
+    }
+
+    fn draft_hours(
+        &self,
+        cx: &App,
+    ) -> Result<Option<Schedule>, (&Entity<InputState>, &'static str)> {
+        if !self.custom {
+            return Ok(None);
+        }
+        let start = self.form.start.read(cx).value();
+        let end = self.form.end.read(cx).value();
+        let (start, end) = (start.trim(), end.trim());
+        // Schedule remains authoritative. Only diagnose the field on failure.
+        format!("{start}-{end}")
+            .parse::<Schedule>()
+            .map(Some)
+            .map_err(|_| {
+                if start.len() != 5 || jiff::civil::Time::strptime("%H:%M", start).is_err() {
+                    (&self.form.start, "Enter a start time from 00:00 to 23:59.")
+                } else if start == end {
+                    (
+                        &self.form.end,
+                        "Choose a different end time or select All hours.",
+                    )
+                } else {
+                    (&self.form.end, "Enter an end time from 00:00 to 23:59.")
+                }
+            })
+    }
+
+    pub(super) fn settings_draft(&self, cx: &App) -> Result<Preferences, Entity<InputState>> {
+        let limit =
+            |input: &Entity<InputState>| Self::draft_limit(input, cx).ok_or_else(|| input.clone());
+        Ok(Preferences {
+            implementer: self.implementer,
+            parallel: self.parallel,
+            claude_limit: limit(&self.form.claude_limit)?,
+            codex_limit: limit(&self.form.codex_limit)?,
+            schedule: self.draft_hours(cx).map_err(|(field, _)| field.clone())?,
+        })
+    }
+
+    fn settings_field(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let anchor = self
+            .settings_validation
+            .as_ref()
+            .and_then(|(field, anchor)| (field == input).then(|| anchor.clone()));
+        field(name, input, cx).id(id).anchor_scroll(anchor)
+    }
+
+    fn limit_field(&self, provider: Provider, cx: &Context<Self>) -> Div {
+        let (name, id, input) = match provider {
+            Provider::Claude => ("Claude (%)", "claude-limit", &self.form.claude_limit),
+            Provider::Codex => ("Codex (%)", "codex-limit", &self.form.codex_limit),
+        };
+        let limit = Self::draft_limit(input, cx);
+        let quota = self.state.quota(provider);
+        let saved = quota.limit;
+        let peak = quota.usage.as_ref().and_then(|u| {
             u.windows
                 .iter()
                 .filter(|m| m.resets_at.is_none_or(|t| t > now()))
                 .map(|m| m.used)
                 .max()
         });
-        let body = col().flex_1().gap(px(6.)).child(field(name, input, cx));
+        let body = col()
+            .flex_1()
+            .gap(px(6.))
+            .child(self.settings_field(id, name, input, cx))
+            .when(limit != Some(saved), |s| {
+                s.child(bold(format!("Saved · {saved}%"), 13., INK))
+            });
         match (limit, peak) {
             (Some(limit), Some(used)) => {
                 let ink = if used >= limit { AMBER } else { TEAL };
                 let text = if used >= limit {
-                    format!("{used}% · limit hit")
+                    format!("{used}% peak · at or above {limit}%")
                 } else {
-                    format!("{used}% peak")
+                    format!("{used}% peak · below {limit}%")
                 };
                 body.child(
                     row()
@@ -238,16 +305,34 @@ impl Panel {
                         .child(label(text, 13., ink)),
                 )
             }
-            (None, _) => body.child(label("Enter 1 to 100", 13., RED)),
-            _ => body,
+            (None, _) => body.child(
+                label("Enter a whole number from 1 to 100.", 13., RED)
+                    .id(format!("{id}-error"))
+                    .role(Role::Alert)
+                    .aria_label(format!(
+                        "{} limit. Enter a whole number from 1 to 100.",
+                        provider.label()
+                    )),
+            ),
+            _ => body.child(small("No current reading")),
         }
     }
 
     pub(super) fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
-        let policy = "A provider waits when any window reaches its limit. Calls already running can go over. The worker checks again after reset.";
+        let policy = "Each provider waits when any usage window reaches its limit. Running calls can go over. After a reset, the worker needs a fresh reading.";
+        let saved = self.state.preferences();
+        let saved_hours = saved
+            .schedule
+            .as_ref()
+            .map_or_else(|| "All hours".to_owned(), Schedule::label);
+        let slots = if saved.parallel {
+            "Up to two tasks"
+        } else {
+            "One task at a time"
+        };
         let left = col()
             .gap(px(if width < 430. { 8. } else { 12. }))
-            .child(section_title("01", "Who implements new tasks?"))
+            .child(section_title("01", "Implementer for new tasks"))
             .child(
                 row()
                     .flex_wrap()
@@ -268,15 +353,17 @@ impl Panel {
                     )),
             )
             .child(hint(
-                "Codex reviews every change. Queued tasks keep their implementer.",
+                "Queued tasks keep their implementer. Codex reviews changes.",
             ))
-            .child(bold("Independent tasks", 14., INK))
+            .child(line())
+            .child(section_title("02", "Independent tasks"))
             .child(row().flex_wrap().gap(px(8.))
                 .child(choice("serial-tasks", "One at a time", !self.parallel, Act::Parallel(false), cx))
                 .child(choice("parallel-tasks", "Up to two", self.parallel, Act::Parallel(true), cx)))
-            .child(hint("Each task has its own Git branch. An agent can work while another branch runs checks. Each provider handles one call at a time."))
+            .child(hint("Two tasks can overlap on separate branches. Checks run one at a time. Each provider handles one call at a time."))
             .child(line())
-            .child(section_title("02", "Usage limits"))
+            .child(section_title("03", "Usage limits"))
+            .child(hint("Set each limit from 1 to 100%. Peak shows the highest reading in unexpired windows."))
             .child(
                 row()
                     .items_start()
@@ -286,25 +373,13 @@ impl Panel {
                     .child(self.limit_field(Provider::Codex, cx)),
             )
             .child(hint(policy));
-        let range = if self.custom {
-            format!(
-                "{}-{}",
-                self.form.start.read(cx).value().trim(),
-                self.form.end.read(cx).value().trim()
-            )
-            .parse::<Schedule>()
-            .ok()
-        } else {
-            None
-        };
-        let guidance = if self.custom {
-            "Use local 24-hour time. Overnight shifts are supported. Keep the app or worker running and your Mac awake."
-        } else {
-            "Keep the app or worker running and your Mac awake. Steps in progress can finish after hours."
-        };
+        let range = self.draft_hours(cx);
         let right = col()
             .gap(px(12.))
-            .child(section_title("03", "Work hours"))
+            .child(section_title("04", "Daily hours"))
+            .child(hint(
+                "Use local 24-hour time. Steps can start during these hours and finish later.",
+            ))
             .child(
                 row()
                     .flex_wrap()
@@ -330,26 +405,72 @@ impl Panel {
                         .items_start()
                         .gap(px(12.))
                         .max_w(px(420.))
-                        .child(field("Start time", &self.form.start, cx))
-                        .child(field("End time", &self.form.end, cx)),
+                        .child(self.settings_field(
+                            "settings-start",
+                            "Start time",
+                            &self.form.start,
+                            cx,
+                        ))
+                        .child(self.settings_field("settings-end", "End time", &self.form.end, cx)),
                 )
             })
-            .child(if self.custom && range.is_none() {
-                label(
-                    "Use different start and end times, like 22:00 and 07:00.",
-                    14.,
-                    RED,
-                )
-            } else {
-                shift::preview(&self.hours, range.as_ref())
+            .when(range.as_ref().ok() != Some(&saved.schedule), |s| {
+                s.child(bold(format!("Saved · {saved_hours}"), 13., INK))
             })
-            .child(hint(guidance));
-        let changed = self.settings_start != self.state.preferences() && self.error.is_none();
+            .child(match range {
+                Err((_, message)) => col().child(
+                    label(message, 14., RED)
+                        .id("hours-error")
+                        .role(Role::Alert)
+                        .aria_label(message),
+                ),
+                Ok(schedule) => {
+                    let overnight = schedule.as_ref().is_some_and(|r| r.start > r.end);
+                    let preview = if overnight {
+                        "Overnight · ends the next day"
+                    } else {
+                        "Hours preview"
+                    };
+                    col()
+                        .gap(px(6.))
+                        .when(overnight || schedule != saved.schedule, |s| {
+                            s.child(bold(preview, 14., INK))
+                        })
+                        .child(shift::preview(&self.hours, schedule.as_ref()))
+                }
+            })
+            .child(hint("Keep your Mac awake and the app or worker running."));
+        let changed = self.settings_start != saved && self.error.is_none();
+        let title = row()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(heading("Settings"))
+            .when(self.dirty(cx), |s| {
+                s.child(
+                    bold("Unsaved changes", 14., AMBER)
+                        .id("settings-dirty")
+                        .role(Role::Status)
+                        .aria_label("Unsaved changes"),
+                )
+            });
+        let summary = col()
+            .gap(px(6.))
+            .child(title)
+            .child(bold(format!("Saved · {saved_hours} · {slots}"), 14., INK))
+            .child(hint(format!(
+                "{} for new tasks · Claude limit {}% · Codex limit {}%",
+                saved.implementer.label(),
+                saved.claude_limit,
+                saved.codex_limit
+            )))
+            .child(hint(
+                "Hours, limits and task slots also apply to queued work once saved.",
+            ));
         col()
             .gap(px(if width < 430. { 14. } else { 22. }))
-            .child(heading("Settings"))
+            .child(summary)
             .when(changed, |s| {
-                let why = "Settings changed elsewhere. Saving keeps outside changes to fields you didn’t edit.";
+                let why = "Settings changed elsewhere. Save keeps changes to fields you left alone. Reload discards your edits.";
                 let note = label(why, 14., AMBER)
                     .id("changed-settings")
                     .role(Role::Status)
