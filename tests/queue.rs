@@ -225,6 +225,40 @@ fn missing_quota_wrong_login_and_both_thresholds_fail_closed() {
 }
 
 #[test]
+fn retry_usage_rechecks_the_workers_profile_before_resuming_review() {
+    let f = Fixture::new();
+    f.ready("wait_review");
+    let checked = f.once();
+    assert_eq!(checked["task"]["phase"], "review");
+    f.set("used", "12");
+    f.ok(&["usage"]);
+
+    // The app inherited a different profile after a restart. A healthy
+    // measurement in a terminal cannot vouch for the worker's own login.
+    f.set("plan", "business");
+    let blocked = f.ok(&["run", "--once"]);
+    let reason = blocked["providers"]["codex"]["blocker"].as_str().unwrap();
+    assert!(reason.contains("CODEX_HOME"), "{reason}");
+    assert!(!reason.contains(f.home.to_str().unwrap()));
+    assert!(!reason.contains("business"));
+    f.set("plan", "plus");
+    f.ok(&["usage"]);
+    assert_eq!(f.ok(&["status"])["worker"]["mode"], "blocked");
+    let calls = f.calls();
+
+    f.set("plan", "business");
+    f.ok(&["retry-usage", "--provider", "codex"]);
+    assert_eq!(f.calls(), calls);
+    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "blocked");
+    assert_eq!(f.calls(), format!("{calls}usage\n"));
+
+    f.set("plan", "plus");
+    f.ok(&["retry-usage", "--provider", "codex"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+    assert_eq!(f.calls(), format!("{calls}usage\nusage\nreview\n"));
+}
+
+#[test]
 fn reviewed_tree_is_checked_again_after_a_wait() {
     let f = Fixture::new();
     f.ready("wait_review");
@@ -252,6 +286,7 @@ fn recovers_after_reset_and_skips_completed_checks() {
     let t = f.once();
     assert_eq!(t["task"]["phase"], "review");
     let calls = f.calls();
+    f.ok(&["retry-usage", "--provider", "codex"]);
     f.once();
     assert_eq!(f.calls(), calls);
     // Move only the recorded clock past reset to avoid a real five-hour wait.
@@ -1095,7 +1130,7 @@ fn retrying_one_usage_check_preserves_pause_and_other_provider_failures() {
         s["blocker"] = "Codex unavailable".into();
         s["claude"]["blocker"] = "Claude unavailable".into();
     });
-    store.retry_usage(shiftkiln::Provider::Claude).unwrap();
+    f.ok(&["retry-usage", "--provider", "claude"]);
     let state = store.read().unwrap();
     assert!(state.paused);
     assert!(state.claude.blocker.is_none());

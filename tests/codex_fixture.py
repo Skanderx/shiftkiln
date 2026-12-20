@@ -33,11 +33,11 @@ if sys.argv[1] == "app-server":
         if method == "initialize":
             result = {"userAgent":"codex"}
         elif method == "initialized":
-            send({"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"}})
+            send({"method":"account/updated","params":{"authMode":"chatgpt","planType":setting("plan","plus")}})
             continue
         elif method == "account/read":
             assert request["params"]["refreshToken"] is False
-            result = {"requiresOpenaiAuth":True,"account":{"type":setting("account","chatgpt"),"planType":"plus"}}
+            result = {"requiresOpenaiAuth":True,"account":{"type":setting("account","chatgpt"),"planType":setting("plan","plus")}}
         elif method == "account/rateLimits/read":
             if setting("pause_at") == "usage":
                 wait_for_test()

@@ -118,7 +118,12 @@ fn account(
         auth["requiresOpenaiAuth"] == true
             && auth["account"]["type"] == "chatgpt"
             && matches!(plan, "go" | "plus" | "pro" | "prolite" | "promax"),
-        "Sign in to Codex with a personal ChatGPT subscription using `codex login`"
+        "Codex needs a personal ChatGPT subscription. {}",
+        if std::env::var_os("CODEX_HOME").is_some() {
+            "CODEX_HOME is set. Check that Shiftkiln and your terminal use the same profile"
+        } else {
+            "Check the default Codex profile with `codex login status`"
+        }
     );
     let report = request(&mut input, 3, "account/rateLimits/read", Value::Null)?;
     ensure!(

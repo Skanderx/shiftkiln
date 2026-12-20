@@ -144,6 +144,11 @@ enum Action {
         #[arg(long, value_enum, default_value = "codex")]
         provider: Provider,
     },
+    /// Let the worker recheck a blocked provider. Keep pauses, limits and the other provider intact.
+    RetryUsage {
+        #[arg(long, value_enum)]
+        provider: Provider,
+    },
     /// Requeue held work. A new note requests a fresh implementation and checks.
     Retry {
         id: u64,
@@ -876,6 +881,10 @@ fn execute(cli: Cli) -> Result<()> {
                 &json!({"provider":provider,"checked_at":u.checked_at,"windows":u.windows}),
                 usage_text(&store.read()?, provider),
             )
+        }
+        Action::RetryUsage { provider } => {
+            store.retry_usage(provider)?;
+            status(&store, j)
         }
         Action::Retry { id, note, checks } => {
             let t = if checks {
