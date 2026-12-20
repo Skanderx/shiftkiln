@@ -442,6 +442,55 @@ fn main() -> Result<()> {
         store.set_schedule(Some("22:00-07:00".parse()?))?;
     }
     {
+        let store = Store::open(Some(tmp.path().join("connect-recovery")))?;
+        let mut ui = Screen::new(&store, 1072., 900., &out)?;
+        ui.draw()?;
+        ui.click("first-project")?;
+        ui.insert(&repository.display().to_string())?;
+        ui.key("tab")?; // Browse
+        ui.key("tab")?; // Full check
+        ui.insert("cargo test && cargo build")?;
+        ui.key("tab")?;
+        ui.insert("cargo fmt --check")?;
+        ui.key("tab")?;
+        ui.insert("open index.html")?;
+        ui.click("share-hints")?;
+        ui.key("cmd-enter")?;
+        ui.require("dismiss")?;
+        ensure!(
+            store.read()?.projects.is_empty(),
+            "Invalid check registered a repository"
+        );
+        ensure!(
+            ui.require("share-hints")?.checked() == Some(true),
+            "Failed connection lost hint consent"
+        );
+        ui.click("share-hints")?;
+        ensure!(
+            ui.require("share-hints")?.checked() == Some(false),
+            "Could not turn off hint sharing after a failed connection"
+        );
+        ui.click("share-hints")?;
+        ui.key("cmd-enter")?; // Revalidate and return focus to the full check.
+        ui.require("dismiss")?;
+        ui.key("escape")?;
+        ui.require("discard")?;
+        ui.key("escape")?; // Keep editing the invalid full check.
+        ui.key("cmd-a")?;
+        ui.insert("cargo test")?;
+        ui.key("cmd-enter")?;
+        let projects = store.read()?.projects;
+        ensure!(
+            projects.len() == 1
+                && projects[0].root == repository.canonicalize()?
+                && projects[0].check == "cargo test"
+                && projects[0].quick.as_deref() == Some("cargo fmt --check")
+                && projects[0].try_command.as_deref() == Some("open index.html")
+                && projects[0].share_check_hints,
+            "Correcting the full check lost the folder, commands or hint preference"
+        );
+    }
+    {
         let mut ui = Screen::new(&store, 1072., 736., &out)?;
         ui.draw()?;
         ui.click("first-project")?;
@@ -793,6 +842,14 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
                 ui.require("settings-repo")?.bounds() == section,
                 "Cancel lost the repository section at {width}"
             );
+            if width <= 396 {
+                ui.click("settings-repo")?;
+                ui.insert("/Projects/Orchard/Development/Shared components/experimental-accessibility-and-keyboard-navigation/desktop-client")?;
+                ui.shot(&format!("repository-path-{width}"))?;
+                ui.click("back")?;
+                ui.click("discard")?;
+                ui.require("settings-repo")?;
+            }
             ui.click("settings-repo")?;
             ui.key("cmd-,")?;
             ui.require("settings-repo")?;

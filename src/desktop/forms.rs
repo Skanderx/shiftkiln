@@ -391,8 +391,8 @@ impl Panel {
     }
 
     pub(super) fn connect(&self, width: f32, cx: &Context<Self>) -> Div {
-        let trust = "Checks and Try run on your Mac with your permissions. They can execute code changed by the agent.";
-        let hints = "A failed check can share up to 1 KiB from SHIFTKILN_HINT_FILE with the implementer. Keep secrets out of this file.";
+        let trust = "Checks and Try run with your permissions and can execute agent-edited code.";
+        let hints = "If enabled, a failed check can send up to 1 KiB from SHIFTKILN_HINT_FILE to the implementer. Keep secrets out of this file.";
         let warning = row()
             .items_start()
             .gap(px(10.))
@@ -404,34 +404,79 @@ impl Panel {
                 col()
                     .flex_1()
                     .gap(px(3.))
-                    .child(bold("Connect only projects you trust", 14., AMBER))
+                    .child(bold("Choose a repository you trust", 14., AMBER))
                     .child(label(trust, 14., AMBER)),
             );
         let path = row()
             .items_end()
             .gap(px(9.))
-            .child(field("Repository folder", &self.form.path, cx))
+            .child(field("Repository folder (required)", &self.form.path, cx))
             .child(
                 secondary("browse", "Browse…", Act::Browse, cx)
                     .min_h(px(42.))
                     .when(width >= 500., |s| s.child(icon(FOLDER, 15., TEAL))),
             );
-        let folder = col().gap(px(6.)).child(path).child(small(
-            "Choose a Git checkout with at least one commit. Tasks start from committed files.",
-        ));
-        let check = field("Check command", &self.form.check, cx);
-        let quick = field("Quick check (optional)", &self.form.quick, cx);
+        let entered = self.form.path.read(cx).value();
+        let folder = col()
+            .gap(px(5.))
+            .child(path)
+            .when(!entered.is_empty(), |s| s.child(label(entered, 14., INK)))
+            .child(small(
+                "Choose a Git checkout with at least one commit. Tasks start from committed files.",
+            ));
+        // Measure after the path and feedback banner have wrapped. Only reveal
+        // on a focus or validation request so manual scrolling stays possible.
+        let reveal = self.reveal_command.take();
+        let command = |name: &'static str, input: &Entity<InputState>| {
+            let id = input.entity_id();
+            let group = col().gap(px(5.)).child(field(name, input, cx)).when(
+                self.invalid_command == Some(id),
+                |s| {
+                    s.when_some(self.error.clone(), |s, error| {
+                        s.child(label(error, 14., RED).debug_selector(|| "command-error".into()))
+                    })
+                },
+            );
+            let scroll = self.scroll.clone();
+            let anchor =
+                (reveal == Some(id)).then(|| gpui::ScrollAnchor::for_handle(scroll.clone()));
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(group.id(name).anchor_scroll(anchor.clone()))
+                .when_some(anchor, |s, anchor| {
+                    s.on_children_prepainted(move |children, w, cx| {
+                        let viewport = scroll.bounds();
+                        let bounds = children[0];
+                        if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
+                            anchor.scroll_to(w, cx);
+                            w.on_next_frame(|w, _| w.refresh());
+                        }
+                    })
+                })
+        };
+        let check = command("Full check (required)", &self.form.check);
+        let quick = command("Quick check (optional)", &self.form.quick);
         let checks = if width >= 620. {
             row().gap(px(16.)).child(check).child(quick)
         } else {
             col().gap(px(15.)).child(check).child(quick)
         };
-        let checks = col().gap(px(6.)).child(checks).child(small(
-            "The quick check runs first. Use one command per field or a script for several steps.",
-        ));
-        let launcher = col().gap(px(6.))
-            .child(field("Try command (optional)", &self.form.launcher, cx))
-            .child(small("Runs in the finished task’s folder only when you choose Try. You can add it later."));
+        let checks = col()
+            .gap(px(6.))
+            .child(checks)
+            .when(self.suggested_check, |s| {
+                s.child(bold("Review the suggested full check for this folder.", 14., INK))
+            })
+            .child(small(
+                "Quick check runs first if set. Use one command per field or a trusted script for multiple steps.",
+            ));
+        let launcher = col()
+            .gap(px(6.))
+            .child(command("Try command (optional)", &self.form.launcher))
+            .child(small(
+                "Runs in the finished task’s folder only when you choose Try during review.",
+            ));
         let share = button(
             "share-hints",
             "Share failure hints with the implementer",
@@ -445,12 +490,12 @@ impl Panel {
             s.bg(rgb(TINT)).child(icon(CHECK, 15., TEAL))
         })
         .child(if self.share_hints {
-            "Failure hints on"
+            "Share failure hints · On"
         } else {
-            "Failure hints off"
+            "Share failure hints · Off"
         });
         col()
-            .gap(px(15.))
+            .gap(px(13.))
             .child(heading("Connect repository"))
             .child(warning)
             .child(folder)
@@ -458,13 +503,21 @@ impl Panel {
             .child(launcher)
             .child(line())
             .child(
-                row()
-                    .gap(px(12.))
-                    .flex_wrap()
-                    .child(share)
-                    .child(hint("Check logs stay local.")),
+                col()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .flex_wrap()
+                            .child(share)
+                            .child(hint("Check logs stay local.")),
+                    )
+                    .child(label(
+                        hints,
+                        13.,
+                        if self.share_hints { AMBER } else { MUTED },
+                    )),
             )
-            .when(self.share_hints, |s| s.child(label(hints, 14., AMBER)))
     }
 
     fn selected_repository(&self, cx: &Context<Self>) -> Div {
