@@ -5,14 +5,14 @@ use serde::{Deserialize, Serialize};
 
 pub const HISTORY_LIMIT: usize = 256;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Tokens {
     /// All input tokens including cache reads and writes, counted once.
     pub input: u64,
     pub output: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StepOutcome {
     #[default]
@@ -27,7 +27,7 @@ pub enum StepOutcome {
     Interrupted,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Event {
     pub at: i64,
     pub id: u64,

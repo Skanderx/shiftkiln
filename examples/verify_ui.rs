@@ -750,10 +750,131 @@ fn main() -> Result<()> {
 }
 
 // Opt-in because capturing every Metal frame is more expensive than dispatch.
+fn verify_activity(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
+    let mut mixed = fixture.clone();
+    let events = &fixture["events"];
+    // A repair and another task's unreported session finish between quick checks.
+    mixed["events"] = json!([events[1], events[2], events[7], events[3]]);
+    mixed["events"][2]["at"] = events[2]["at"].clone();
+    mixed["events"][0]["seconds"] = 0.into();
+    mixed["events"][0]["elapsed_ms"] = 850.into();
+    fs::write(store.home().join("queue.json"), serde_json::to_vec(&mixed)?)?;
+    let mut ui = Screen::new(store, 1072., 900., out)?;
+    ui.draw()?;
+    ui.key("cmd-2")?;
+    ui.shot("activity-interleaved")?;
+    for (i, (task, outcome)) in [
+        ("#5", "Passed on retry"),
+        ("#4", "Tokens not reported"),
+        ("#5", "7,140 in"),
+        ("#5", "Failed · repair requested. 850 ms"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.key("down")?;
+        let row = ui.require(("event", i))?;
+        let name = row.label().unwrap_or_default();
+        ensure!(
+            name.contains(task) && name.contains(outcome),
+            "Unexpected Activity row {i}: {name}"
+        );
+    }
+    let failed = ("event", 3_usize);
+    let before = ui.require(failed)?;
+    ui.key("enter")?;
+    ensure!(ui.require("back")?.label() == Some("Back to Activity"));
+    ensure!(ui.require(failed)?.expanded() == Some(true));
+    let step = ui.require("activity-selected-step")?;
+    let label = step.label().unwrap_or_default();
+    ensure!(
+        label.contains("#5") && label.contains("Failed · repair requested · 850 ms"),
+        "Wrong failed attempt in detail: {label}"
+    );
+    ui.key("escape")?;
+    let after = ui.require(failed)?;
+    ensure!(
+        after.expanded() == Some(false)
+            && before.label() == after.label()
+            && before.bounds() == after.bounds()
+    );
+    ui.key("up")?;
+    ui.key("enter")?;
+    ensure!(
+        ui.require(("event", 2_usize))?.expanded() == Some(true),
+        "Back lost the failed check's keyboard position"
+    );
+    ui.scroll(-1500.)?;
+    ui.click(("event", 0_usize))?;
+    let retry = ui.require("activity-selected-step")?;
+    let label = retry.label().unwrap_or_default();
+    ensure!(
+        label.contains("#5") && label.contains("Passed on retry · 24s"),
+        "Wrong retry in detail: {label}"
+    );
+    ui.click("back")?;
+    ui.absent("activity-selected-step")?;
+    // Keep a specific attempt selected when the history advances during inspection.
+    // No live worker. Cmd-R still reads the changed fixture after handling the action.
+    let file = store.home().join("queue.json");
+    let mut refreshed = Screen::new(store, 1072., 1200., out)?;
+    refreshed.draw()?;
+    refreshed.key("cmd-2")?;
+    refreshed.click(failed)?;
+    let failure = refreshed.require("activity-selected-step")?;
+    let mut history = mixed["events"].as_array().unwrap().clone();
+    history.push(events[4].clone());
+    mixed["events"] = json!(history);
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("cmd-r")?;
+    let current = refreshed.require("activity-selected-step")?;
+    refreshed.shot("activity-refreshed")?;
+    ensure!(
+        failure.label() == current.label(),
+        "Refresh changed the inspected step from {:?} to {:?}",
+        failure.label(),
+        current.label()
+    );
+    let moved = ("event", 4_usize);
+    ensure!(refreshed.require(moved)?.expanded() == Some(true));
+    refreshed.key("escape")?;
+    refreshed.key("enter")?;
+    ensure!(
+        refreshed.require(moved)?.expanded() == Some(true),
+        "Back lost focus after refresh"
+    );
+    // Escape itself must pick up a pending append, without Cmd-R or a tick.
+    mixed["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(events[4].clone());
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("escape")?;
+    refreshed.key("enter")?;
+    ensure!(
+        refreshed.require(("event", 5_usize))?.expanded() == Some(true)
+            && refreshed.require("activity-selected-step")?.label() == failure.label(),
+        "Escape before refresh reopened a different attempt"
+    );
+    // Fill the retained log with fresh events. The expired selection must disappear.
+    let mut later = Vec::new();
+    for i in 0..shiftkiln::HISTORY_LIMIT {
+        let mut next = events[4].clone();
+        next["at"] = (now() + i as i64).into();
+        later.push(next);
+    }
+    mixed["events"] = json!(later);
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("cmd-r")?;
+    refreshed.absent("activity-selected-step")?;
+    Ok(())
+}
+
 // 320 and 390 exercise smaller layouts than the Mac window manager permits.
 fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     let file = store.home().join("queue.json");
     verify_states(store, fixture, out)?;
+    verify_activity(store, fixture, out)?;
     fs::write(&file, serde_json::to_vec(fixture)?)?;
     for width in [320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280, 1440] {
         let height = match width {

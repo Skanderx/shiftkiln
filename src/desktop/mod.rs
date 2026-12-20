@@ -458,6 +458,19 @@ impl Panel {
                     matches!(result, Measurement::Checking)
                         || self.state.quota(*provider).usage == s.quota(*provider).usage
                 });
+                if self.origin() == Screen::Activity
+                    && let Some(row) = self.selected_row
+                    && self.state.events != s.events
+                {
+                    self.selected_row = ledger::retained_row(&self.state.events, &s.events, row);
+                    if let Some(index) = self.selected_row {
+                        self.per_page = self.per_page.max(index + 1);
+                        self.reveal =
+                            Some(gpui::ScrollAnchor::for_handle(self.left_scroll.clone()));
+                    } else if let Some(root) = self.history.first_mut() {
+                        root.focus = None;
+                    }
+                }
                 self.state = s;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -562,7 +575,26 @@ impl Panel {
     }
 
     fn pop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(previous) = self.history.pop() {
+        // Escape can beat the next refresh. Remap before popping the Activity
+        // origin and clearing the selected attempt in enter.
+        if self.selected_row.is_some()
+            && self
+                .history
+                .last()
+                .is_some_and(|page| page.screen == Screen::Activity)
+        {
+            self.read();
+        }
+        if let Some(mut previous) = self.history.pop() {
+            if previous.screen == Screen::Activity
+                && let Some(row) = self.selected_row
+            {
+                // A burst of events can move the row beyond the last render.
+                while self.list_focus.len() <= row {
+                    self.list_focus.push(cx.focus_handle());
+                }
+                previous.focus = Some(self.list_focus[row].clone());
+            }
             self.enter(previous.screen, w, cx);
             self.scroll = previous.scroll;
             if let Some(focus) = previous.focus {
