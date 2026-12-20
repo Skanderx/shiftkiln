@@ -629,7 +629,7 @@ impl Panel {
             .child(self.task_list(width, cx))
     }
 
-    fn flash(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn flash(&self, cx: &Context<Self>) -> Option<Div> {
         if self.screen == Screen::Add && self.implementer != self.state.implementer {
             return None;
         }
@@ -644,6 +644,7 @@ impl Panel {
         };
         Some(
             row()
+                .debug_selector(|| "validation-message".into())
                 .px(px(12.))
                 .py(px(6.))
                 .rounded(px(7.))
@@ -869,7 +870,9 @@ impl Panel {
             .gap(px(14.))
             .px(px(pad))
             .py(px(pad.min(24.)))
-            .when_some(self.flash(cx), |s, flash| s.child(flash))
+            .when(self.repository_error.is_none(), |s| {
+                s.children(self.flash(cx))
+            })
             .child(body);
         center.child(
             col()
@@ -925,6 +928,7 @@ impl Render for Panel {
             w.focus(&handle, cx);
         }
         let content = self.content(width, cx);
+        self.reveal_input = None;
         if width >= 920.
             && let Some(anchor) = self.reveal.take()
         {

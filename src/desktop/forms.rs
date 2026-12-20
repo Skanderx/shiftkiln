@@ -407,6 +407,37 @@ impl Panel {
                     .child(bold("Connect only projects you trust", 14., AMBER))
                     .child(label(trust, 14., AMBER)),
             );
+        // Measure after wrapping. Reveal once so manual scrolling stays possible.
+        let group = |input: &Entity<InputState>, content: Div| {
+            let id = input.entity_id();
+            let scroll = self.scroll.clone();
+            let anchor = (self.reveal_input == Some(id))
+                .then(|| gpui::ScrollAnchor::for_handle(scroll.clone()));
+            let body = col()
+                .gap(px(6.))
+                .child(content)
+                .when(self.repository_error == Some(id), |s| {
+                    s.children(self.flash(cx))
+                })
+                .id(("repository-input", id))
+                .anchor_scroll(anchor.clone());
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(body)
+                .when_some(anchor, |s, anchor| {
+                    s.on_children_prepainted(move |children, w, cx| {
+                        let view = scroll.bounds();
+                        let bounds = children[0];
+                        if bounds.top() < view.top() || bounds.bottom() > view.bottom() {
+                            anchor.scroll_to(w, cx);
+                            w.on_next_frame(|w, _| w.refresh());
+                        }
+                    })
+                })
+        };
+        let command =
+            |name: &'static str, input: &Entity<InputState>| group(input, field(name, input, cx));
         let path = row()
             .items_end()
             .gap(px(9.))
@@ -416,11 +447,14 @@ impl Panel {
                     .min_h(px(42.))
                     .when(width >= 500., |s| s.child(icon(FOLDER, 15., TEAL))),
             );
-        let folder = col().gap(px(6.)).child(path).child(small(
-            "Choose a Git checkout with at least one commit. Tasks start from committed files.",
-        ));
-        let check = field("Check command", &self.form.check, cx);
-        let quick = field("Quick check (optional)", &self.form.quick, cx);
+        let folder = col()
+            .gap(px(6.))
+            .child(group(&self.form.path, path))
+            .child(small(
+                "Choose a Git checkout with at least one commit. Tasks start from committed files.",
+            ));
+        let check = command("Check command", &self.form.check);
+        let quick = command("Quick check (optional)", &self.form.quick);
         let checks = if width >= 620. {
             row().gap(px(16.)).child(check).child(quick)
         } else {
@@ -430,7 +464,7 @@ impl Panel {
             "The quick check runs first. Use one command per field or a script for several steps.",
         ));
         let launcher = col().gap(px(6.))
-            .child(field("Try command (optional)", &self.form.launcher, cx))
+            .child(command("Try command (optional)", &self.form.launcher))
             .child(small("Runs in the finished task’s folder only when you choose Try. You can add it later."));
         let share = button(
             "share-hints",

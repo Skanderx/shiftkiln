@@ -308,6 +308,8 @@ struct Panel {
     custom: bool,
     folder_picker: Option<gpui::Task<()>>,
     suggested_check: bool,
+    reveal_input: Option<gpui::EntityId>,
+    repository_error: Option<gpui::EntityId>,
     share_hints: bool,
     settings_start: Preferences,
     implementer: Provider,
@@ -366,6 +368,8 @@ impl Panel {
             custom: false,
             folder_picker: None,
             suggested_check: false,
+            reveal_input: None,
+            repository_error: None,
             share_hints: false,
             settings_start: State::default().preferences(),
             implementer: Provider::Codex,
@@ -388,17 +392,40 @@ impl Panel {
         };
         // Only user edits emit Change. A suggested full check belongs to one
         // folder, while an explicitly entered command belongs to the draft.
-        cx.subscribe(&app.form.check, |p, _, event: &input::InputEvent, _| {
-            if matches!(event, input::InputEvent::Change) {
-                p.suggested_check = false;
-            }
-        })
-        .detach();
+        for field in [&app.form.check, &app.form.quick, &app.form.launcher] {
+            cx.subscribe(field, |p, field, event: &input::InputEvent, cx| {
+                if p.screen != Screen::Repository {
+                    return;
+                }
+                let id = field.entity_id();
+                match event {
+                    input::InputEvent::Focus => p.reveal_input = Some(id),
+                    input::InputEvent::Change => {
+                        if id == p.form.check.entity_id() {
+                            p.suggested_check = false;
+                        }
+                        if p.repository_error != Some(id) {
+                            return;
+                        }
+                        p.repository_error = None;
+                        p.error = None;
+                        p.reveal_input = Some(id);
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            })
+            .detach();
+        }
         cx.subscribe_in(
             &app.form.path,
             w,
             |p, _, event: &input::InputEvent, w, cx| {
                 if matches!(event, input::InputEvent::Change) {
+                    if p.repository_error == Some(p.form.path.entity_id()) {
+                        p.repository_error = None;
+                        p.error = None;
+                    }
                     if p.suggested_check {
                         p.form.check.update(cx, |s, cx| s.set_value("", w, cx));
                         p.suggested_check = false;
@@ -715,6 +742,8 @@ impl Panel {
         }
         if self.screen == Screen::Repository {
             self.folder_picker = None;
+            self.reveal_input = None;
+            self.repository_error = None;
             self.suggested_check = false;
             self.share_hints = false;
             for f in [
@@ -811,6 +840,7 @@ impl Panel {
                             p.suggested_check = !guess.is_empty();
                             p.form.check.update(cx, |s, cx| s.set_value(guess, w, cx));
                         }
+                        p.reveal_input = Some(p.form.check.entity_id());
                         p.form.check.update(cx, |s, cx| s.focus(w, cx));
                     }
                     Ok(Ok(_)) => return,
@@ -862,25 +892,51 @@ impl Panel {
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
-                ensure!(!path.is_empty(), "Choose a local Git repository.");
-                ensure!(
-                    !value(&self.form.check).is_empty(),
-                    "Enter the command that checks this repository."
-                );
+                let check = value(&self.form.check);
                 let quick = value(&self.form.quick);
                 let cmd = value(&self.form.launcher);
-                let project = self.store.register_project(
-                    Path::new(&path),
-                    &value(&self.form.check),
-                    (!quick.is_empty()).then_some(&quick),
-                    self.share_hints,
-                    (!cmd.is_empty()).then_some(&cmd),
-                )?;
+                let mut correct = |field: &Entity<InputState>| {
+                    self.repository_error = Some(field.entity_id());
+                    self.reveal_input = self.repository_error;
+                    field.update(cx, |s, cx| s.focus(w, cx));
+                };
+                if path.is_empty() {
+                    correct(&self.form.path);
+                    anyhow::bail!("Choose a local Git repository.");
+                }
+                if check.is_empty() {
+                    correct(&self.form.check);
+                    anyhow::bail!("Enter the command that checks this repository.");
+                }
+                let project = self
+                    .store
+                    .register_project(
+                        Path::new(&path),
+                        &check,
+                        (!quick.is_empty()).then_some(&quick),
+                        self.share_hints,
+                        (!cmd.is_empty()).then_some(&cmd),
+                    )
+                    .inspect_err(|_| {
+                        // Match registration's validation order, only on failure.
+                        let field = if !cmd.is_empty() && crate::launch::validate(&cmd).is_err() {
+                            &self.form.launcher
+                        } else if crate::check::checked_args(&check, None).is_err() {
+                            &self.form.check
+                        } else if !quick.is_empty()
+                            && crate::check::checked_args(&quick, None).is_err()
+                        {
+                            &self.form.quick
+                        } else {
+                            &self.form.path
+                        };
+                        correct(field);
+                    })?;
                 self.project = Some(project.root);
                 self.read();
                 self.go(Screen::Add, w, cx);
                 self.notice = Some(if !quick.is_empty() && project.quick.is_none() {
-                    "Quick and full checks match. Running the full check once.".into()
+                    "Checks match. Only the full check is configured.".into()
                 } else {
                     "Repository connected. Add a task.".into()
                 });
@@ -1001,11 +1057,14 @@ impl Panel {
             cmd
         };
         self.error = None;
+        self.repository_error = None;
         self.review_ui.failed_launch = None;
         self.notice = None;
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            if self.repository_error.is_none() {
+                self.scroll.set_offset(point(px(0.), px(0.)));
+            }
         }
         self.read();
         cx.notify();
@@ -1272,8 +1331,11 @@ fn check_suggestion(path: &Path) -> &'static str {
 #[cfg(all(test, feature = "ui-tests"))]
 #[gpui::test]
 fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContext) {
+    use gpui::Focusable;
     let tmp = tempfile::tempdir().unwrap();
-    let rust = tmp.path().join("rust");
+    let rust = tmp
+        .path()
+        .join("a long path to the rust repository used by this fixture");
     let node = tmp.path().join("node");
     for (folder, marker) in [(&rust, "Cargo.toml"), (&node, "package.json")] {
         std::fs::create_dir(folder).unwrap();
@@ -1282,13 +1344,45 @@ fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContex
     let store = Store::open(Some(tmp.path().join("queue"))).unwrap();
     cx.update(init);
     let mut editor = None;
-    let (_root, cx) = cx.add_window_view(|w, cx| {
+    let window = cx.open_window(gpui::size(px(320.), px(454.)), |w, cx| {
         let panel = cx.new(|cx| Panel::new(store.clone(), false, w, cx));
         editor = Some(panel.clone());
         Root::new(panel, w, cx)
     });
     let panel = editor.unwrap();
+    let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
     cx.update(|w, cx| panel.update(cx, |p, cx| p.go(Screen::Repository, w, cx)));
+    let visible = |cx: &mut gpui::VisualTestContext, field: &Entity<InputState>, error: bool| {
+        for _ in 0..3 {
+            cx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|w, cx| {
+            let view = panel.read(cx).scroll.bounds();
+            let input = field.read(cx);
+            let bounds = input.input_bounds();
+            assert!(field.focus_handle(cx).is_focused(w));
+            assert!(
+                bounds.size.height > px(0.)
+                    && bounds.top() >= view.top()
+                    && bounds.bottom() <= view.bottom(),
+                "Focused field {bounds:?} outside {view:?}"
+            );
+        });
+        if error {
+            let alert = cx
+                .debug_bounds("validation-message")
+                .expect("Expected inline feedback");
+            let view = panel.read_with(cx, |p, _| p.scroll.bounds());
+            assert!(
+                alert.top() >= view.top() && alert.bottom() <= view.bottom(),
+                "Validation {alert:?} outside {view:?}"
+            );
+        }
+    };
     let browse = |cx: &mut gpui::VisualTestContext, folder: Option<&Path>| {
         cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Browse, w, cx)));
         assert!(cx.did_prompt_for_paths());
@@ -1340,6 +1434,20 @@ fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContex
     cx.run_until_parked();
     assert!(path.read_with(cx, |s, _| s.value().is_empty()));
     assert!(check.read_with(cx, |s, _| s.value().is_empty()));
-    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    for width in [320., 396.] {
+        cx.simulate_resize(gpui::size(px(width), px(454.)));
+        edit(cx, &path, "");
+        cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Save, w, cx)));
+        visible(cx, &path, true);
+        edit(cx, &check, "");
+        assert_eq!(browse(cx, Some(&rust)), "cargo test");
+        visible(cx, &check, false);
+        for field in [&check, &quick, &launcher] {
+            edit(cx, field, "test && build");
+            cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Save, w, cx)));
+            visible(cx, field, true);
+            edit(cx, field, "./verify");
+        }
+    }
     assert!(store.read().unwrap().projects.is_empty());
 }
