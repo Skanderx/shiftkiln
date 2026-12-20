@@ -526,36 +526,20 @@ impl Panel {
                     .child(bold("Choose a repository you trust", 14., AMBER))
                     .child(label(trust, 14., AMBER)),
             );
-        let path = row()
-            .items_end()
-            .gap(px(9.))
-            .child(field("Repository folder (required)", &self.form.path, cx))
-            .child(
-                secondary("browse", "Browse…", Act::Browse, cx)
-                    .min_h(px(42.))
-                    .when(width >= 500., |s| s.child(icon(FOLDER, 15., TEAL))),
-            );
-        let entered = self.form.path.read(cx).value();
-        let folder = col()
-            .gap(px(5.))
-            .child(path)
-            .when(!entered.is_empty(), |s| s.child(label(entered, 14., INK)))
-            .child(small(
-                "Choose a Git checkout with at least one commit. Tasks start from committed files.",
-            ));
-        // Measure after the path and feedback banner have wrapped. Only reveal
-        // on a focus or validation request so manual scrolling stays possible.
-        let reveal = self.reveal_command.take();
-        let command = |name: &'static str, input: &Entity<InputState>| {
+        // Measure the field and its one dismissible alert together, after wrapping.
+        // Only reveal on a focus or validation request so manual scrolling still works.
+        let reveal = self.reveal_repo_field.take();
+        let repo_field = |name: &'static str, input: &Entity<InputState>, controls: Div| {
             let id = input.entity_id();
-            let group = col().gap(px(5.)).child(field(name, input, cx)).when(
-                self.invalid_command == Some(id),
-                |s| {
-                    s.when_some(self.error.clone(), |s, error| {
-                        s.child(label(error, 14., RED).debug_selector(|| "command-error".into()))
-                    })
-                },
-            );
+            let group =
+                col()
+                    .gap(px(5.))
+                    .child(controls)
+                    .when(self.invalid_repo_field == Some(id), |s| {
+                        s.when_some(self.flash(cx), |s, alert| {
+                            s.child(alert.debug_selector(|| "repository-error".into()))
+                        })
+                    });
             let scroll = self.scroll.clone();
             let anchor =
                 (reveal == Some(id)).then(|| gpui::ScrollAnchor::for_handle(scroll.clone()));
@@ -573,6 +557,26 @@ impl Panel {
                         }
                     })
                 })
+        };
+        let path = row()
+            .items_end()
+            .gap(px(9.))
+            .child(field("Repository folder (required)", &self.form.path, cx))
+            .child(
+                secondary("browse", "Browse…", Act::Browse, cx)
+                    .min_h(px(42.))
+                    .when(width >= 500., |s| s.child(icon(FOLDER, 15., TEAL))),
+            );
+        let entered = self.form.path.read(cx).value();
+        let folder = col()
+            .gap(px(5.))
+            .child(repo_field("folder", &self.form.path, path))
+            .when(!entered.is_empty(), |s| s.child(label(entered, 14., INK)))
+            .child(small(
+                "Choose a Git checkout with at least one commit. Tasks start from committed files.",
+            ));
+        let command = |name: &'static str, input: &Entity<InputState>| {
+            repo_field(name, input, field(name, input, cx))
         };
         let check = command("Full check (required)", &self.form.check);
         let quick = command("Quick check (optional)", &self.form.quick);
