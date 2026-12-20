@@ -649,6 +649,23 @@ fn main() -> Result<()> {
     // of an open task form without explicit confirmation, even on repeated ⌘N.
     ui.key("cmd-n")?;
     ui.key("a")?;
+    ui.key("tab")?;
+    ui.insert("Keep the filter visible.")?;
+    ui.click("guide-options")?;
+    ui.insert("Resize the search panel.")?;
+    ui.key("escape")?;
+    ui.click("dependency")?;
+    ui.insert("#5, x")?;
+    ui.key("escape")?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.len() == 6 && ui.require("dependency")?.expanded() == Some(true),
+        "Invalid prerequisites should reopen the field without queuing"
+    );
+    ui.key("cmd-a")?;
+    ui.insert("#5, #6")?;
+    ui.key("escape")?;
+    ui.shot("task-multiple-prerequisites")?;
     store.set_implementer(Provider::Codex)?;
     ui.key("cmd-enter")?;
     ensure!(
@@ -671,10 +688,18 @@ fn main() -> Result<()> {
     if store.read()?.tasks.len() != 7 {
         ui.shot("failed-submit")?;
     }
+    let saved = store.read()?;
+    let task = saved.task(7)?;
     ensure!(
-        store.read()?.task(7)?.implementer == Provider::Codex
-            && store.read()?.task(7)?.acceptance.is_none(),
-        "Could not confirm provider change"
+        saved.tasks.len() == 7
+            && task.implementer == Provider::Codex
+            && task.acceptance.is_none()
+            && task.title == "a"
+            && task.prompt == "Keep the filter visible."
+            && task.steps == ["Resize the search panel."]
+            && task.after == Some(5)
+            && task.also_after == [6],
+        "Correcting prerequisites and confirming the provider must queue the intact draft once"
     );
     store.cancel(7)?;
     store.set_implementer(Provider::Claude)?;
@@ -1308,5 +1333,28 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     narrow.shot("factory-trial-320")?;
     narrow.key("cmd-n")?;
     narrow.shot("factory-new-task-320")?;
+
+    // Two folders with the same name. Rechecking the selected path must
+    // preserve the design workflow and its acceptance gate.
+    let mut fixture = store.read()?;
+    let mut other = fixture.projects[0].clone();
+    other.root = root.join("archive/orchard");
+    fixture.projects.push(other);
+    fs::write(
+        store.home().join("queue.json"),
+        serde_json::to_vec(&fixture)?,
+    )?;
+    let mut draft = Screen::new(&store, 1040., 760., out)?;
+    draft.draw()?;
+    draft.key("cmd-n")?;
+    draft.insert("Review the filter layout")?;
+    draft.click(("route", 1usize))?;
+    draft.click("repositories")?;
+    draft.click(("select", 0usize))?;
+    draft.key("cmd-enter")?;
+    ensure!(
+        store.read()?.task(3)?.acceptance_gate().is_some(),
+        "Reselecting the same repository reset the design workflow"
+    );
     Ok(())
 }

@@ -97,6 +97,20 @@ fn connected_project(
         })
 }
 
+pub(super) fn prerequisites(input: &str) -> Result<Vec<u64>> {
+    if input.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    input
+        .split(',')
+        .map(|id| {
+            id.trim().trim_start_matches('#').parse::<u64>().context(
+                "Separate task numbers with commas, or clear the field for an independent branch.",
+            )
+        })
+        .collect()
+}
+
 impl Panel {
     pub(super) fn form_footer(&self, width: f32, cx: &Context<Self>) -> Div {
         let title = match self.screen {
@@ -142,7 +156,7 @@ impl Panel {
         if changed {
             let provider = self.state.implementer.label();
             let text = format!(
-                "This draft uses {}. The default changed to {provider}.",
+                "Draft uses {}. Confirm the new default ({provider}) before queuing.",
                 self.implementer.label()
             );
             let adopt = format!("Use {provider} for this draft");
@@ -497,13 +511,6 @@ impl Panel {
             .when(selected, |s| s.child(icon(CHECK, 16., TEAL)))
         });
         let multiple = self.state.projects.len() > 1;
-        let ambiguous = self
-            .state
-            .projects
-            .iter()
-            .filter(|p| p.name() == name)
-            .count()
-            > 1;
         let path = project
             .map(|p| p.root.display().to_string())
             .unwrap_or_default();
@@ -541,7 +548,9 @@ impl Panel {
             .when(self.repositories && !multiple, |s| {
                 s.when_some(project, |s, p| s.child(repo_summary(p)))
             })
-            .when(ambiguous && !self.repositories, |s| s.child(small(path)))
+            .when(!self.repositories && project.is_some(), |s| {
+                s.child(small(path))
+            })
     }
 
     pub(super) fn add(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -554,59 +563,113 @@ impl Panel {
                 &self.form.acceptance,
                 cx,
             ));
-        let has_workflow =
-            self.selected_factory().is_some() || !self.factory_ui.expected.is_empty();
-        let repository = self
-            .selected_repository(cx)
-            .when(has_workflow, |s| s.child(self.route_picker(cx)));
-        let value = self.form.after.read(cx).value();
-        let title = if self.dependency || value.trim().is_empty() {
-            "Build on an earlier task".to_string()
+        let factory = self.selected_factory();
+        let mut repository = self.selected_repository(cx);
+        let mut header = row().flex_wrap().gap(px(10.)).child(heading("New task"));
+        if factory.is_some() || !self.factory_ui.expected.is_empty() {
+            repository = repository.child(self.route_picker(cx));
+            if let Some(f) = factory.filter(|f| f.fingerprint == self.factory_ui.expected) {
+                let chosen = &self.factory_ui.route;
+                repository =
+                    repository.child(small(format!("Factory {} · Workflow {chosen}", f.name)));
+                let required = f
+                    .routes
+                    .iter()
+                    .find(|r| &r.name == chosen)
+                    .and_then(|r| r.implementer);
+                if let Some(provider) = required.filter(|p| {
+                    *p != self.implementer && self.implementer == self.state.implementer
+                }) {
+                    let alternative = f
+                        .routes
+                        .iter()
+                        .find(|r| r.implementer.is_none_or(|p| p == self.implementer));
+                    let next = match alternative {
+                        Some(route) => format!(
+                            "Select “{}” to keep {} as the implementer.",
+                            route.name,
+                            self.implementer.label()
+                        ),
+                        None => format!(
+                            "All workflows require {}. Changing the implementer in Settings requires leaving this draft.",
+                            provider.label()
+                        ),
+                    };
+                    repository = repository.child(hint(next));
+                }
+            }
         } else {
-            format!("Build on #{}", value.trim().trim_start_matches('#'))
+            header = header.child(small("Standard workflow"));
+        }
+
+        let value = self.form.after.read(cx).value();
+        let parents = value.trim();
+        let title = if self.dependency {
+            "Branch prerequisites".to_string()
+        } else if parents.is_empty() {
+            "Independent branch".to_string()
+        } else {
+            match prerequisites(parents) {
+                Ok(ids) => format!(
+                    "Build on {}",
+                    ids.iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Err(_) => "Check prerequisite numbers".to_string(),
+            }
         };
-        let after = col().gap(px(7.)).when(!self.state.tasks.is_empty(), |s| {
-            s.child(
+        let branch = col().gap(px(7.));
+        let after = if self.state.tasks.is_empty() && parents.is_empty() {
+            branch.child(bold("Independent branch", 14., INK))
+        } else {
+            branch.child(
                 button("dependency", title.clone(), Act::Dependency, cx)
                     .w_full()
                     .justify_start()
                     .gap(px(7.))
                     .px(px(6.))
                     .aria_expanded(self.dependency)
+                    .border_color(rgb(FIELD))
                     .child(icon(BRANCH, 16., TEAL))
-                    .child(bold(title, 14., TEAL).flex_1().truncate())
+                    .child(bold(title, 14., TEAL).flex_1())
+                    .when(!self.dependency && parents.is_empty(), |s| s.child(small("Change")))
                     .child(icon(if self.dependency { UP } else { DOWN }, 14., TEAL)),
             )
             .when(self.dependency, |s| {
-                s.child(field("Task numbers (optional)", &self.form.after, cx))
+                s.child(field("Build on task (optional)", &self.form.after, cx))
                     .child(small(
-                        "Separate task numbers with commas. Multiple branches need a combined commit before work starts.",
+                        "Enter task numbers from this repository, separated by commas. Leave blank for an independent branch.",
                     ))
             })
-            .when(!self.dependency && value.trim().is_empty(), |s| {
+            .when(self.dependency || parents.contains(','), |s| {
+                s.child(small("Multiple prerequisites need a combined commit before work starts."))
+            })
+            .when(!self.dependency && parents.is_empty(), |s| {
                 s.child(small(if self.state.parallel {
-                    "Starts on its own branch and can run alongside independent work."
+                    "Can run in parallel with independent tasks."
                 } else {
-                    "Starts on its own branch. Choose a task only if you need its changes."
+                    "Uses the current commit at queue time."
                 }))
             })
-        });
-        let mut content = col().gap(px(19.)).child(heading("New task"));
+        };
+        let mut content = col()
+            .gap(px(if width < 530. { 12. } else { 19. }))
+            .child(header);
         if width >= 820. {
             let aside = col()
                 .gap(px(10.))
                 .child(bold("Repository", 14., INK))
                 .child(repository)
-                .when(!self.state.tasks.is_empty(), |s| {
-                    s.child(line()).child(after)
-                })
+                .child(after)
                 .child(self.guide_options(cx));
             content = content.child(columns(width, fields, aside));
         } else {
             content = content
                 .child(repository)
-                .child(fields)
                 .child(after)
+                .child(fields)
                 .child(self.guide_options(cx));
         }
         content

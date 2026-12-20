@@ -807,18 +807,16 @@ impl Panel {
             }
             Screen::Add => {
                 let title = value(&self.form.title);
-                ensure!(
-                    !title.is_empty(),
-                    "Enter a task title before adding it to the queue."
-                );
+                if title.is_empty() {
+                    self.form.title.update(cx, |s, cx| s.focus(w, cx));
+                    anyhow::bail!("Enter a task title before adding it to the queue.");
+                }
                 let prompt = self.form.instructions.read(cx).value().to_string();
                 let parent = value(&self.form.after);
-                let parents = if parent.is_empty() {
-                    Vec::new()
-                } else {
-                    parent.split(',').map(|s|s.trim().trim_start_matches('#').parse::<u64>()
-                        .context("Enter existing task numbers separated by commas or leave it empty.")).collect::<Result<Vec<_>>>()?
-                };
+                let parents = forms::prerequisites(&parent).inspect_err(|_| {
+                    self.dependency = true;
+                    self.form.after.update(cx, |s, cx| s.focus(w, cx));
+                })?;
                 let criteria = self.form.acceptance.read(cx).value().trim().to_string();
                 let steps = self
                     .form
@@ -1095,8 +1093,10 @@ impl Panel {
                         "Clear the draft or cancel it before switching repositories."
                     );
                 }
-                self.project = Some(selected.clone());
-                self.reset_route();
+                if self.project.as_ref() != Some(selected) {
+                    self.project = Some(selected.clone());
+                    self.reset_route();
+                }
                 self.repositories = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
