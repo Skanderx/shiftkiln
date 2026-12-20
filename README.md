@@ -35,7 +35,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Version 0.6 reads v1 through v5. It keeps existing assignments, review decisions and v5 parallel settings. Starting its worker or changing the queue saves v6. Older clients cannot read v6. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.7 uses the same v6 queue as 0.6. When upgrading from v1 through v5, your assignments, review decisions and existing parallel setting carry over. Starting the worker or changing a legacy queue saves it as v6. Clients older than 0.6 cannot read v6. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
 
 **CLI only**
 
@@ -107,11 +107,13 @@ Open the task in **Held** to see why it stopped. Shiftkiln keeps the edits on th
 
 - **Needs input** means the agent has a question. Choose **Answer**, enter the decision and select **Send and restart**. The CLI equivalent is `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. Your answer goes to implementation and review.
 - **Awaiting checks** means Claude needs Shiftkiln to run a project check. Claude has file tools only. Choose **Check existing edits** to queue the changes for the project's checks and independent Codex review. This skips another implementation call. Pause, work hours and usage limits still apply.
-- **Technical problems** need no written answer. Resolve the reported problem and choose **Retry this step**. A blocked reviewer can reuse the checked tree. An optional note starts a fresh implementation and verification.
+- **Technical problems** need no written answer. Resolve the reported problem and use the retry button for that step, such as **Retry full check** or **Retry review**. A blocked reviewer can reuse the checked tree. An optional note starts a fresh implementation and verification.
 
 Reports support headings, lists, tables and code. Select text or use **Copy** for the original Markdown. Code blocks have a separate **Copy** button.
 
 Failure output stays local. A failed check gives the implementer its command and exit code. Trusted check scripts can also send an [optional short hint](docs/provider.md#check-hints). Sharing starts off.
+
+To investigate a wait, run `shiftkiln audit`. The [read-only audit](docs/agent-cli.md#review-an-unexplained-stop-with-codex) lists ordinary waits, missing workers and conflicting claims. It reads one snapshot, omits task text and never calls a provider.
 
 ## Control the queue
 
@@ -120,6 +122,7 @@ Failure output stays local. A failed check gives the implementer its command and
 | Command | Purpose |
 | --- | --- |
 | `shiftkiln status` | See the current step, reason for waiting, work hours and last usage reading. |
+| `shiftkiln --json audit` | Inspect waits and inconsistent task records without changing the queue. |
 | `shiftkiln stats` · `shiftkiln stats 1` | See recent outcomes, elapsed time and reported tokens for the queue or one task. |
 | `shiftkiln list` · `shiftkiln show 1` | Find a task, inspect the branch, checks, review and recent events. |
 | `shiftkiln try 1` | Verify and run the finished worktree with the configured Try command. |
@@ -175,7 +178,7 @@ Shiftkiln keeps worktrees, branches and local check logs for inspection. After y
 
 ## Work on two branches
 
-Choose **Settings → Independent tasks → Up to two** to let a second task run while the first branch runs its checks. You can also overlap a Claude implementation with a Codex review. Shiftkiln uses one worker, one call per provider and one check at a time. Each new session still needs a fresh usage reading. The default is **One at a time**.
+Choose **Settings → Independent tasks → Up to two** to let a second task run while the first branch runs its checks. If one prepared task needs a busy provider, the worker looks for the oldest compatible prepared task, such as a branch ready for checks. You can also overlap a Claude implementation with a Codex review. Shiftkiln uses one worker, one call per provider and one check at a time. Each new session still needs a fresh usage reading. The default is **One at a time**.
 
 Run `shiftkiln plan` to see the starting commits. Queue independent work without a dependency. If two changes both require task 7, give both `--after 7`. Each gets a separate branch from the same approved commit. Neither inherits the other's changes. When a follow-up needs both results, name both IDs with `--after 8 --after 9`. Combine their commits on your own branch. Use `shiftkiln integrate 10 "$(git rev-parse HEAD)"` for follow-up 10. Shiftkiln verifies ancestry and checks the combined tree before implementation. See the [planning examples](docs/agent-cli.md#plan-independent-work-first).
 

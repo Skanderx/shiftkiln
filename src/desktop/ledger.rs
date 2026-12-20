@@ -2,12 +2,42 @@
 use super::*;
 use crate::{Event, Phase, StepOutcome, Task};
 use gpui::{Div, relative};
+use gpui_base::TestSupportExt as _;
 
-fn outcome(e: &Event) -> (&'static str, &'static str, u32) {
+// Rows count from newest. Match the retained log suffix, including the
+// selected event, so same-second attempts and repeated messages stay distinct.
+pub(super) fn retained_row(old: &[Event], new: &[Event], row: usize) -> Option<usize> {
+    let overlap = (row + 1..=old.len().min(new.len())).rev().find(|&n| {
+        (n == old.len() || new.len() == crate::HISTORY_LIMIT) && old[old.len() - n..] == new[..n]
+    })?;
+    Some(row + (new.len() - overlap))
+}
+
+fn outcome(e: &Event, older: &[Event]) -> (&'static str, &'static str, u32) {
+    let check = matches!(
+        e.phase,
+        Phase::QuickCheck | Phase::Check | Phase::Integration
+    );
+    // Compare attempts without moving intervening tasks out of sequence.
+    if check
+        && matches!(e.outcome, StepOutcome::Passed)
+        && let Some(previous) = older
+            .iter()
+            .rev()
+            .find(|p| p.id == e.id && p.phase == e.phase)
+        && matches!(
+            previous.outcome,
+            StepOutcome::Revision | StepOutcome::RevisionLimit | StepOutcome::Failed
+        )
+    {
+        return ("Passed on retry", CHECK, TEAL);
+    }
     match e.outcome {
         StepOutcome::Passed => ("Passed", CHECK, TEAL),
         StepOutcome::Committed => ("Committed", BRANCH, TEAL),
-        StepOutcome::Revision => ("Repair", REFRESH, AMBER),
+        StepOutcome::Revision if check => ("Failed · repair requested", REFRESH, RED),
+        StepOutcome::RevisionLimit if check => ("Failed · repair limit reached", ALERT, RED),
+        StepOutcome::Revision => ("Repair requested", REFRESH, AMBER),
         StepOutcome::RevisionLimit => ("Repair limit", ALERT, RED),
         StepOutcome::NeedsInput => ("Needs input", ANSWER, AMBER),
         StepOutcome::Limited => ("Usage limit", CLOCK, AMBER),
@@ -17,21 +47,38 @@ fn outcome(e: &Event) -> (&'static str, &'static str, u32) {
     }
 }
 
+fn activity_timing(e: &Event) -> (String, String) {
+    let elapsed = match e.elapsed_ms {
+        Some(ms @ 1..=999) => format!("{ms} ms"),
+        Some(ms @ 1000..=59999) if !ms.is_multiple_of(1000) => {
+            format!("{}.{:03}s", ms / 1000, ms % 1000)
+        }
+        Some(ms) => duration(ms / 1000),
+        None => duration(e.seconds),
+    };
+    let mut context = local_time(e.at);
+    if let Some(provider) = e.provider {
+        let usage = match e.tokens {
+            Some(t) => format!("{} in · {} out", grouped(t.input), grouped(t.output)),
+            None => "Tokens not reported".to_owned(),
+        };
+        context.push_str(&format!(" · {} · {usage}", provider.label()));
+    }
+    (elapsed, context)
+}
+
 fn count(n: usize, singular: &str) -> String {
     format!("{n} {singular}{}", if n == 1 { "" } else { "s" })
 }
 
 fn session_tokens(s: &crate::SessionStats) -> String {
-    if let Some(t) = &s.tokens {
-        format!(
-            "{} in · {} out · {}/{} reported",
+    match &s.tokens {
+        Some(t) => format!(
+            "Tokens · {} in · {} out",
             grouped(t.input),
-            grouped(t.output),
-            s.reports,
-            s.attempts
-        )
-    } else {
-        "Tokens not reported".to_owned()
+            grouped(t.output)
+        ),
+        None => "Tokens not reported".to_owned(),
     }
 }
 
@@ -89,6 +136,8 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
         "Committed".into()
     } else if t.status == Status::Cancelled {
         format!("Cancelled during {}", t.phase.label())
+    } else if t.status == Status::Held {
+        format!("Held  ·  Step {index} of {total}  ·  {}", t.phase.label())
     } else {
         format!("{}  ·  Step {index} of {total}", t.phase.label())
     };
@@ -100,17 +149,12 @@ impl Panel {
         let stats = self.state.stats(None);
         let compact = width < 530.;
         let elapsed = duration(stats.elapsed_ms / 1000);
-        let total = if width < 350. {
-            format!("{} · {elapsed}", count(stats.steps, "step"))
-        } else {
-            format!("{}  /  {elapsed} active", count(stats.steps, "step"))
-        };
+        let total = format!("{} · {elapsed} total", count(stats.steps, "step"));
         let sentence = format!(
-            "{}  ·  {}  ·  {}  ·  {}",
+            "{}  ·  {}  ·  {}",
             count(stats.commits, "commit"),
-            count(stats.revisions, "repair"),
+            count(stats.revisions, "repair request"),
             count(stats.needs_input, "question"),
-            count(stats.failed_checks, "failed check")
         );
         let mut report = col()
             .gap(px(7.))
@@ -125,8 +169,8 @@ impl Panel {
             .child(hint(sentence));
         if stats.legacy_steps > 0 {
             report = report.child(small(format!(
-                "{} older steps have timing only.",
-                stats.legacy_steps
+                "Timing only for {}.",
+                count(stats.legacy_steps, "older step")
             )));
         }
         let mut stack = row().h(px(10.)).w_full().bg(rgb(LINE));
@@ -147,6 +191,7 @@ impl Panel {
                 "Claude",
                 stats.providers.claude.elapsed_ms,
                 stats.providers.claude.attempts,
+                Some(stats.providers.claude.reports),
                 session_tokens(&stats.providers.claude),
                 TEAL,
             ),
@@ -154,6 +199,7 @@ impl Panel {
                 "Codex",
                 stats.providers.codex.elapsed_ms,
                 stats.providers.codex.attempts,
+                Some(stats.providers.codex.reports),
                 session_tokens(&stats.providers.codex),
                 RUST,
             ),
@@ -161,12 +207,13 @@ impl Panel {
                 "Checks",
                 stats.check_ms,
                 stats.checks,
+                None,
                 format!("{} run · {} failed", stats.checks, stats.failed_checks),
                 0x615775,
             ),
         ];
-        for (name, time, note, detail, ink) in measures {
-            if note == 0 {
+        for (name, time, attempts, reports, detail, ink) in measures {
+            if attempts == 0 {
                 continue;
             }
             if stats.elapsed_ms > 0 && time > 0 {
@@ -177,13 +224,22 @@ impl Panel {
                         .bg(rgb(ink)),
                 );
             }
+            let elapsed = match time {
+                1..=999 => format!("{time} ms"),
+                1000..=59999 if reports.is_none() && !time.is_multiple_of(1000) => {
+                    format!("{}.{:03}s", time / 1000, time % 1000)
+                }
+                _ => duration(time / 1000),
+            };
             let time_row = row()
                 .gap(px(6.))
                 .flex_wrap()
                 .child(bold(name, 14., ink))
-                .child(bold(duration(time / 1000), 14., INK))
-                .when(name != "Checks", |s| s.child(small(count(note, "attempt"))));
-            labels = if compact && name == "Checks" {
+                .child(bold(elapsed, 14., INK))
+                .when_some(reports, |s, n| {
+                    s.child(small(format!("{n}/{attempts} token reports")))
+                });
+            labels = if compact && reports.is_none() {
                 labels.child(time_row.child(small(detail)))
             } else {
                 labels.child(
@@ -262,9 +318,14 @@ impl Panel {
                 .task(e.id)
                 .map(|t| t.title.as_str())
                 .unwrap_or("Task");
-            let (status, glyph, ink) = outcome(e);
-            let task = format!("#{}  {title}", e.id);
-            let name = format!("{}. {task}. {status}. {}", e.phase.label(), e.message);
+            let (status, glyph, ink) = outcome(e, &events[..events.len() - i - 1]);
+            let (elapsed, context) = activity_timing(e);
+            let name = format!(
+                "Open task #{} {title}. {}. {status}. {elapsed}. {context}. {}",
+                e.id,
+                e.phase.label(),
+                e.message
+            );
             let start = prior != Some(e.id);
             prior = Some(e.id);
             if start {
@@ -276,9 +337,18 @@ impl Panel {
                         .child(bold(title.to_owned(), 15., INK).truncate()),
                 );
             }
-            let selected = self.screen == Screen::Detail(e.id) && self.selected_row == Some(i);
+            let id = e.id;
+            let same_task = self.screen == Screen::Detail(id);
+            let selected = same_task && self.selected_row == Some(i);
             list = list.child(line()).child(
-                button(("event", i), name, Act::Inspect(e.id, i), cx)
+                button(("event", i), name, Act::Inspect(id, i), cx)
+                    // Inspect reuses the detail pane when only the attempt changes.
+                    .when(same_task, |s| {
+                        s.on_click(cx.listener(move |panel, _, w, cx| {
+                            panel.scroll.set_offset(Default::default());
+                            panel.act(Act::Inspect(id, i), w, cx);
+                        }))
+                    })
                     .track_focus(&self.list_focus[i])
                     .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
                     .w_full()
@@ -296,16 +366,17 @@ impl Panel {
                             .gap(px(2.))
                             .child(
                                 row()
-                                    .gap(px(8.))
+                                    .flex_wrap()
+                                    .gap_x(px(8.))
                                     .child(bold(e.phase.label(), 14., INK))
                                     .child(label(status, 13., ink)),
                             )
                             .child(small(replies::preview(&e.message)).truncate())
-                            .when(narrow, |s| s.child(small(local_time(e.at)))),
+                            .child(small(format!("#{} · {context}", e.id))),
                     )
-                    .when(!narrow, |s| s.child(small(local_time(e.at)).flex_none()))
                     .child(
-                        mono(duration(e.seconds), TEAL)
+                        mono(elapsed, TEAL)
+                            .flex_none()
                             .min_w(px(if narrow { 34. } else { 72. }))
                             .text_right(),
                     ),
@@ -347,8 +418,17 @@ impl Panel {
                 );
         }
         let empty = self.form.retry.read(cx).value().trim().is_empty();
-        let copy = if empty {
-            "Retry this step"
+        let copy = if empty && t.needs_input() {
+            "Retry without answer"
+        } else if empty {
+            match t.phase {
+                Phase::Check => "Retry full check",
+                Phase::QuickCheck => "Retry quick check",
+                Phase::Implement => "Retry implementation",
+                Phase::Review => "Retry review",
+                Phase::Integration => "Retry integration",
+                _ => "Retry this step",
+            }
         } else if t.needs_input() {
             "Send and restart"
         } else {
@@ -370,19 +450,25 @@ impl Panel {
                 t.status == Status::Held && (!t.can_check_edits() || self.retry_note),
                 |s| s.child(primary("retry", copy, Act::Retry(id), cx)),
             )
-            .when(t.blocker.is_some() && !t.needs_input() && empty, |s| {
-                let title = if self.retry_note {
-                    "Hide note"
-                } else if t.can_check_edits() {
-                    "Give Claude instructions"
-                } else {
-                    "Add a note"
-                };
-                s.child(
-                    secondary("retry-note", title, Act::RetryNote, cx)
-                        .aria_expanded(self.retry_note),
-                )
-            })
+            .when(
+                t.status == Status::Held
+                    && t.phase != Phase::Integration
+                    && !t.needs_input()
+                    && empty,
+                |s| {
+                    let title = if self.retry_note {
+                        "Hide note"
+                    } else if t.can_check_edits() {
+                        "Add instructions"
+                    } else {
+                        "Add a note"
+                    };
+                    s.child(
+                        secondary("retry-note", title, Act::RetryNote, cx)
+                            .aria_expanded(self.retry_note),
+                    )
+                },
+            )
             .child(
                 button("cancel", "Cancel task", Act::Cancel(id), cx)
                     .text_color(rgb(RED))
@@ -393,23 +479,28 @@ impl Panel {
     fn held(&self, t: &Task, cx: &Context<Self>) -> Div {
         let mut held = col().gap(px(10.));
         let mut report = None;
+        let mut findings = None;
         if let Some(b) = &t.blocker {
             let provider = b.provider.label();
             let (heading, glyph, instruction) = if t.needs_input() {
                 let (question, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
                 report = Some((provider, context.trim()));
                 (
-                    format!("{provider} needs your decision"),
+                    format!("{provider} asks"),
                     ANSWER,
                     replies::markdown("agent-question", question),
                 )
             } else if t.can_check_edits() {
                 report = Some((provider, b.message()));
                 (
-                    "Claude stopped before testing".into(),
+                    "Claude stopped before checks".into(),
                     ALERT,
                     label(
-                        "No reply needed. Claude edits files. Shiftkiln runs the checks, then sends passing changes to Codex for review.",
+                        if self.retry_note {
+                            "Retry returns to Claude. Clear and hide the note to check existing edits instead."
+                        } else {
+                            "Check the current edits without restarting Claude. Codex reviews them if checks pass."
+                        },
                         15.,
                         INK,
                     ),
@@ -418,14 +509,12 @@ impl Panel {
                 let (issue, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
                 report = Some((provider, context.trim()));
                 (
-                    format!("{provider} hit a technical problem"),
+                    format!("{provider} · Technical problem"),
                     ALERT,
                     col()
                         .gap(px(5.))
                         .child(replies::markdown("technical-issue", issue))
-                        .child(small(
-                            "Retry this step once the issue is resolved. No reply is required.",
-                        )),
+                        .child(small("Fix the problem, then retry. No answer needed.")),
                 )
             };
             held = held.child(
@@ -438,41 +527,86 @@ impl Panel {
                         row()
                             .gap(px(8.))
                             .child(icon(glyph, 17., AMBER))
-                            .child(bold(heading, 15., AMBER)),
+                            .child(bold(heading, 15., AMBER).flex_1()),
                     )
                     .child(instruction),
             );
         } else {
-            held = held.child(if t.note.is_empty() {
-                label("Inspect this step before retrying.", 14., RED)
-            } else if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
-                col()
-                    .gap(px(6.))
-                    .child(bold("Repair limit reached", 15., RED))
-                    .child(replies::markdown("findings", &t.feedback))
+            // Revision holds reset the task to Implement. The event retains
+            // the step that requested changes until history rolls over.
+            let last = self.state.events.iter().rev().find(|e| e.id == t.id);
+            let limit = last.filter(|e| matches!(e.outcome, StepOutcome::RevisionLimit));
+            if limit.is_some()
+                || (!t.feedback.is_empty()
+                    && t.note.strip_prefix("Revision limit reached. ") == Some(t.feedback.as_str()))
+            {
+                let reason = limit.map_or_else(
+                    || "Revision limit reached".to_owned(),
+                    |e| format!("{} · Revision limit reached", e.phase.label()),
+                );
+                // Match the Previous findings prompt in harness.rs without
+                // shortening the report displayed below the actions.
+                let limited = t.feedback.chars().nth(2400).is_some();
+                let consequence = match (self.retry_note, limited) {
+                    (true, true) => {
+                        "A note replaces the findings. Leave it blank to reuse only the first 2,400 characters."
+                    }
+                    (true, false) => "A note replaces the findings. Leave it blank to reuse them.",
+                    (false, true) => {
+                        "The implementer gets only the first 2,400 characters of the findings. Retry keeps the edits and reruns checks after implementation."
+                    }
+                    (false, false) => {
+                        "Retry keeps the edits. The implementer gets another attempt with the findings below, followed by fresh checks."
+                    }
+                };
+                held = held.child(bold(reason, 15., RED)).child(
+                    label(consequence, 14., INK)
+                        .id("revision-guidance")
+                        .role(gpui::Role::Status)
+                        .aria_label(consequence)
+                        .test_support(),
+                );
+                findings = Some(t.feedback.as_str());
+            } else if t.note.is_empty() {
+                held = held.child(label("Inspect this step before retrying.", 14., RED));
             } else {
-                label(t.note.clone(), 14., RED)
-            });
+                held = held.child(label(t.note.clone(), 14., RED));
+            }
         }
         if t.phase == Phase::Integration {
-            held = held.child(small("Retry to check this combined commit again. To use a different commit, cancel and requeue the task."));
-        } else if t.needs_input() || t.blocker.is_none() || self.retry_note {
+            held = held.child(small(
+                "Retry checks the same combined commit. To change it, cancel and requeue the task.",
+            ));
+        } else if t.needs_input() || self.retry_note {
             let (field, instructions) = if t.needs_input() {
                 (
                     "Your answer",
-                    "Your answer goes to both agents and restarts implementation and checks.",
+                    if t.implementer == crate::Provider::Claude {
+                        "Claude and Codex receive your answer. Implementation and checks restart."
+                    } else {
+                        "Codex receives your answer for implementation and review. Checks restart."
+                    },
                 )
             } else {
                 (
                     "Retry note (optional)",
-                    "A note restarts implementation and checks. Leave it blank to retry only this step.",
+                    if t.implementer == crate::Provider::Claude {
+                        "A note replaces prior guidance for Claude and Codex and restarts implementation and checks. Leave blank to retry this step."
+                    } else {
+                        "A note replaces prior guidance for Codex and restarts implementation and checks. Leave blank to retry this step."
+                    },
                 )
             };
             held = held
                 .child(area(field, &self.form.retry, cx))
                 .child(small(instructions));
+        } else if !t.base.is_empty() && !t.can_check_edits() && findings.is_none() {
+            held = held.child(small("Retry keeps the edits and queues this step again."));
         }
         held.child(self.task_actions(t, cx))
+            .when_some(findings, |s, text| {
+                s.child(replies::markdown("findings", text))
+            })
             .when_some(
                 report.filter(|(_, text)| !text.is_empty()),
                 |s, (provider, text)| {
@@ -508,17 +642,54 @@ impl Panel {
         let Ok(t) = self.state.task(id) else {
             return body.child(hint("This task is unavailable. Return to the list."));
         };
+        // Activity indices count from the newest event across all tasks.
+        let events = &self.state.events;
+        let selected = self
+            .selected_row
+            .filter(|_| self.origin() == Screen::Activity)
+            .and_then(|row| events.len().checked_sub(row + 1))
+            .filter(|&i| events[i].id == id);
+        if let Some(i) = selected {
+            let e = &events[i];
+            let (status, _, ink) = outcome(e, &events[..i]);
+            let (elapsed, context) = activity_timing(e);
+            let title = format!("Selected step · #{id} · {}", e.phase.label());
+            let result = format!("{status} · {elapsed}");
+            body = body.child(
+                col()
+                    .gap(px(4.))
+                    .p(px(10.))
+                    .bg(rgb(TINT))
+                    .child(bold(title.clone(), 14., INK))
+                    .child(bold(result.clone(), 14., ink))
+                    .child(small(context.clone()))
+                    .child(if e.provider.is_some() {
+                        replies::markdown(("activity-message", i), &e.message)
+                    } else {
+                        hint(e.message.clone())
+                    })
+                    .id("activity-selected-step")
+                    .role(gpui::Role::Status)
+                    .aria_label(format!("{title}. {result}. {context}"))
+                    .test_support(),
+            );
+        }
         let active = self.state.is_active(id);
         let state = if active && !self.online {
             "Stopped"
         } else {
             t.status_label(active)
         };
+        let recovering = t.status == Status::Held && !active;
         body = body.child(
             col()
                 .gap(px(6.))
                 .child(eyebrow(
-                    format!("#{id}  ·  {state}  ·  {}", t.project.name()),
+                    if recovering {
+                        format!("#{id}  ·  {state}  ·  {}", t.phase.label())
+                    } else {
+                        format!("#{id}  ·  {state}  ·  {}", t.project.name())
+                    },
                     if t.status == Status::Held {
                         AMBER
                     } else {
@@ -526,11 +697,15 @@ impl Panel {
                     },
                 ))
                 .child(if width < 480. {
-                    bold(t.title.clone(), 22., INK).font_family("Georgia")
+                    display_title(t.title.clone(), 22., INK)
                 } else {
                     heading(t.title.clone())
                 })
-                .child(small(if t.status == Status::Done {
+                .child(small(if recovering && !t.base.is_empty() {
+                    format!("{}  ·  {}", t.project.name(), t.branch())
+                } else if recovering {
+                    t.project.name()
+                } else if t.status == Status::Done {
                     format!(
                         "{} implemented  ·  Checks passed  ·  Codex approved",
                         t.implementer.label()
@@ -539,6 +714,9 @@ impl Panel {
                     format!("{} implements  ·  Codex reviews", t.implementer.label())
                 })),
         );
+        if recovering {
+            body = body.gap(px(9.)).child(self.held(t, cx));
+        }
         if t.factory.is_some()
             || !t.also_after.is_empty()
             || self
@@ -552,9 +730,6 @@ impl Panel {
             body = body
                 .child(self.human_panel(t, commit, width, cx))
                 .child(line());
-        }
-        if t.status == Status::Held && !active {
-            body = body.child(self.held(t, cx));
         }
         if active
             && self.online
@@ -675,17 +850,14 @@ impl Panel {
                     "The implementer can receive failure hints from this check.",
                 ))
             });
-        for (i, e) in self
-            .state
-            .events
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, e)| e.id == id)
-        {
-            let (result, glyph, ink) = outcome(e);
+        for (i, e) in events.iter().enumerate().rev().filter(|(_, e)| e.id == id) {
+            let (result, glyph, ink) = outcome(e, &events[..i]);
+            let (elapsed, context) = activity_timing(e);
             log = log
                 .child(line())
+                .when(selected == Some(i), |s| {
+                    s.child(bold("Selected step", 13., TEAL))
+                })
                 .child(
                     row()
                         .flex_wrap()
@@ -693,16 +865,13 @@ impl Panel {
                         .gap(px(6.))
                         .child(
                             row()
+                                .flex_wrap()
                                 .gap(px(7.))
                                 .child(icon(glyph, 15., ink))
                                 .child(bold(e.phase.label(), 14., INK))
                                 .child(label(result, 13., ink)),
                         )
-                        .child(small(format!(
-                            "{}  ·  {}",
-                            local_time(e.at),
-                            duration(e.seconds)
-                        ))),
+                        .child(small(format!("{context} · {elapsed}"))),
                 )
                 .child(if e.provider.is_some() {
                     replies::markdown(("agent-event", i), &e.message)
@@ -711,5 +880,40 @@ impl Panel {
                 });
         }
         body.child(log)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HISTORY_LIMIT;
+
+    #[test]
+    fn selected_attempt_moves_with_the_retained_suffix() {
+        let mut old: Vec<Event> = (0..HISTORY_LIMIT)
+            .map(|i| Event {
+                id: 5,
+                at: 42,
+                phase: Phase::Check,
+                seconds: 0,
+                message: format!("Attempt {i}"),
+                outcome: StepOutcome::Passed,
+                elapsed_ms: Some(850),
+                provider: None,
+                tokens: None,
+            })
+            .collect();
+        old[2] = old[1].clone();
+        assert_eq!(retained_row(&old[..3], &old[..4], 1), Some(2));
+        assert_eq!(retained_row(&old[..3], &old[..4], 0), Some(1));
+        let mut new = old[2..].to_vec();
+        new.extend_from_slice(&old[4..6]);
+        assert_eq!(retained_row(&old, &new, HISTORY_LIMIT - 2), None);
+        assert_eq!(
+            retained_row(&old, &new, HISTORY_LIMIT - 3),
+            Some(HISTORY_LIMIT - 1)
+        );
+        assert_eq!(retained_row(&old, &new, 29), Some(31));
+        assert_eq!(retained_row(&old, &[], 0), None);
     }
 }

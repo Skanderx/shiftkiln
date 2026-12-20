@@ -25,6 +25,19 @@ impl Panel {
         let Some(project) = &self.review_ui.launcher else {
             return col();
         };
+        let command = self.form.launcher.read(cx).value();
+        let stale = self.state.projects.iter().any(|current| {
+            current.root == project.root && current.try_command != project.try_command
+        });
+        let status = match (project.try_command.as_deref(), command.trim()) {
+            _ if stale => "The saved command changed. Cancel and reopen Try setup.",
+            (None, "") => "Try is off. Type or choose an example.",
+            (Some(_), "") => "Field cleared. Save to turn Try off.",
+            (Some(saved), draft) if saved == draft && saved == command.as_str() => {
+                "Saved. Clear and save to turn Try off."
+            }
+            _ => "Unsaved. Saving won’t run this command.",
+        };
         let warning = col()
             .bg(rgb(WARM))
             .rounded(px(8.))
@@ -32,7 +45,7 @@ impl Panel {
             .gap(px(3.))
             .child(bold("Only use a command you trust", 14., AMBER))
             .child(label(
-                "It runs with your permissions and can execute code changed by the agent.",
+                "Try runs with your permissions and can execute code changed by the agent.",
                 14.,
                 AMBER,
             ));
@@ -44,7 +57,7 @@ impl Panel {
             .map(|(i, (id, name, cmd))| {
                 button(
                     *id,
-                    format!("Use {name} example. {cmd}"),
+                    format!("Use {name} example. Fill Try command with {cmd}"),
                     action(Example(i)),
                     cx,
                 )
@@ -56,24 +69,56 @@ impl Panel {
                     col()
                         .flex_1()
                         .gap(px(2.))
-                        .child(bold(*name, 14., INK))
+                        .child(bold(format!("Use {name} example"), 14., INK))
                         .child(mono(cmd.clone(), TEAL)),
                 )
                 .child(icon(UP, 15., TEAL))
             });
-        col().gap(px(15.))
-            .child(heading("Set up Try"))
-            .child(col().gap(px(4.))
-                .child(section(project.name()))
-                .child(small(project.root.display().to_string())))
-            .child(hint("Shiftkiln verifies the finished commit, then runs your command in the task folder when you click Try."))
+        let editor = col()
+            .gap(px(6.))
+            .child(field("Try command", &self.form.launcher, cx))
+            .child(
+                hint(status)
+                    .id("try-command-status")
+                    .role(Role::Status)
+                    .aria_label(status),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        secondary("clear-command", "Clear command", action(ClearCommand), cx)
+                            .disabled_when(command.is_empty()),
+                    )
+                    .child(small("⌘Z to undo")),
+            );
+        let repository = col()
+            .gap(px(4.))
+            .child(bold("Project repository", 14., INK))
+            .child(mono(project.root.display().to_string(), MUTED))
+            .child(hint("When you choose Try, Shiftkiln verifies the finished commit and runs the command in the task folder."));
+        let choices = col()
+            .gap(px(6.))
+            .child(section("Examples"))
+            .child(hint("An example replaces the field without running it. Edit it before saving or cancel to discard changes."))
+            .children(examples)
+            .child(small("For iOS, check the Xcode scheme and simulator name or UDID. Try will install the app on that simulator."));
+        col()
+            .gap(px(12.))
+            .child(
+                col()
+                    .gap(px(3.))
+                    .child(heading("Set up Try"))
+                    .child(section(project.name())),
+            )
+            .child(editor)
             .child(warning)
-            .child(field("Try command", &self.form.launcher,cx))
-            .child(small("Use one executable with arguments, or a trusted script. Leave blank to turn Try off."))
-            .child(line())
-            .child(section("Fill from an example"))
-            .child(col().gap(px(5.)).children(examples))
-            .child(small("For iOS, check the Xcode scheme and simulator name or UDID. Try will install the app on that simulator."))
+            .child(repository)
+            .child(small(
+                "Use one program with arguments or a trusted script. Saving never runs it.",
+            ))
+            .child(choices)
     }
 
     pub(super) fn guide_options(&self, cx: &Context<Self>) -> Div {
@@ -226,7 +271,7 @@ impl Panel {
             .when(active, |s| s.bg(rgb(WARM)))
             .child(eyebrow(n.to_string(), if active { AMBER } else { MUTED }))
             .child(label(text, 15., if active { AMBER } else { INK }).flex_1())
-            .when(active, |s| s.child(icon(ALERT, 17., AMBER)))
+            .when(active, |s| s.child(bold("Failed", 13., AMBER)))
         });
         let info = format!(
             "#{}  ·  {}  ·  {}",
@@ -236,20 +281,46 @@ impl Panel {
         );
         let evidence = col()
             .gap(px(5.))
-            .child(images)
+            .child(bold(
+                match &editor.screenshot {
+                    Screenshot::Remove if t.human.has_screenshot() => {
+                        "Preview fix will remove the saved copy."
+                    }
+                    _ if attached.is_some() => "Local screenshot · Never sent",
+                    _ => "Optional screenshot · Local only",
+                },
+                14.,
+                INK,
+            ))
             .when_some(attached, |s, name| s.child(small(name)))
             .child(small(
-                "Optional PNG or JPEG, up to 12 MB. Your screenshot stays on this Mac.",
-            ));
+                "PNG or JPEG up to 12 MB. Screenshots stay on this Mac.",
+            ))
+            .child(images);
         col()
-            .gap(px(15.))
-            .child(heading("What went wrong?"))
-            .child(small(info))
-            .child(col().gap(px(6.)).child(bold("Which step failed?", 14., INK)).children(steps))
-            .child(area("What happened?", &self.form.problem, cx))
+            .gap(px(12.))
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(heading("What went wrong?"))
+                    .child(small(info)),
+            )
+            .child(hint("Preview fix saves a private draft."))
+            .child(
+                col()
+                    .gap(px(6.))
+                    .child(bold("Which step failed?", 14., INK))
+                    .children(steps),
+            )
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(area("What happened?", &self.form.problem, cx))
+                    .child(small(
+                        "Queue fix shares this description. Leave out secrets.",
+                    )),
+            )
             .child(evidence)
-            .child(line())
-            .child(hint("Preview saves a private draft with this commit and the steps. You decide whether to queue it."))
     }
 
     fn try_strip(&self, t: &Task, commit: &str, width: f32, cx: &Context<Self>) -> Div {
@@ -276,15 +347,14 @@ impl Panel {
         } else {
             "Set up Try"
         };
-        let play = button(id, copy, action(target), cx)
-            .min_h(px(40.))
-            .bg(rgb(ACCENT))
-            .text_color(rgb(INK))
-            .disabled(configured && self.review_ui.running())
-            .hover(|s| s.bg(rgb(0xffbf8b)))
-            .active(|s| s.bg(rgb(0xee9959)))
-            .child(icon(PLAY, 16., INK))
-            .child(bold(copy, 15., INK));
+        let play = super::brick::key(
+            button(id, copy, action(target), cx),
+            super::brick::Finish::Honey,
+            false,
+        )
+        .disabled_when(configured && self.review_ui.running())
+        .child(icon(PLAY, 16., INK))
+        .child(bold(copy, 15., INK));
         let caption = if !configured {
             "Choose how to open it"
         } else if self.review_ui.running_task() == Some(t.id) {
@@ -319,7 +389,8 @@ impl Panel {
                             button("edit-try", "Edit Try command", action(Configure(index)), cx)
                                 .px(px(7.))
                                 .hover(|s| s.bg(rgb(0x2a5250)))
-                                .focus_visible(|s| s.bg(rgb(0x306262)))
+                                .active(|s| s.bg(rgb(NIGHT_PRESSED)))
+                                .focus_visible(|s| s.bg(rgb(NIGHT)).border_color(rgb(ACCENT)))
                                 .child(icon(SETTINGS, 16., MIST)),
                         )
                     })
@@ -463,7 +534,8 @@ impl Panel {
                         .justify_between()
                         .child(secondary("report", "Needs a fix", action(Edit), cx))
                         .child(
-                            primary("accept", "Accept", action(Accept), cx).disabled(done != count),
+                            primary("accept", "Accept", action(Accept), cx)
+                                .disabled_when(done != count),
                         ),
                 )
                 .child(small(if done == count {
@@ -510,6 +582,14 @@ impl Panel {
                     .child(section("Private draft"))
                     .child(secondary("edit-draft", "Edit feedback", action(Edit), cx)),
             )
+            .child(bold(
+                format!("Step {} failed · Fix not queued", p.failed_step),
+                14.,
+                AMBER,
+            ))
+            .child(hint(recipients))
+            .child(line())
+            .child(eyebrow("Fix details", TEAL))
             .child(bold(p.title.clone(), 16., INK))
             .child(label(p.prompt.clone(), 14., INK))
             .child(bold("How to reproduce", 14., INK))
@@ -532,36 +612,42 @@ impl Panel {
             })
             .when_some(self.store.screenshot(task), |s, path| {
                 use gpui::StyledImage;
-                s.child(
-                    gpui::img(path)
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .w_full()
-                        .h(px(142.))
-                        .bg(rgb(PAPER))
-                        .rounded(px(6.))
-                        .with_fallback(|| {
-                            small("Screenshot preview unavailable").into_any_element()
-                        }),
-                )
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .child(secondary(
-                            "show-image",
-                            "Show screenshot",
-                            action(RevealImage),
-                            cx,
-                        ))
-                        .child(small("Stays on this Mac.")),
-                )
+                s.child(line())
+                    .child(bold("Local screenshot · Never sent", 14., INK))
+                    .child(
+                        gpui::img(path)
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .w_full()
+                            .h(px(142.))
+                            .bg(rgb(PAPER))
+                            .rounded(px(6.))
+                            .with_fallback(|| {
+                                small("Preview unavailable. Edit feedback to replace the image.")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(secondary(
+                                "show-image",
+                                "Show screenshot",
+                                action(RevealImage),
+                                cx,
+                            ))
+                            .child(small("Stays on this Mac.")),
+                    )
             })
-            .child(line())
-            .child(hint(recipients));
+            .child(line());
         if self.review_ui.discarding {
             return body
                 .child(bold(
-                    "Discard this private draft and its screenshot copy?",
+                    if p.has_screenshot {
+                        "Discard this private draft and its screenshot copy?"
+                    } else {
+                        "Discard this private draft?"
+                    },
                     14.,
                     RED,
                 ))
@@ -579,7 +665,7 @@ impl Panel {
                             button(
                                 "confirm-discard-fix",
                                 "Discard draft",
-                                action(RemoveDraft),
+                                action(RemoveDraft(p.after, p.revision)),
                                 cx,
                             )
                             .bg(rgb(WARN))
@@ -590,7 +676,7 @@ impl Panel {
         }
         if changed {
             let message = format!(
-                "The default changed to {}. Edit and preview again to use it.",
+                "The default changed to {}. Choose Edit feedback, then Preview fix to review the new recipient.",
                 self.state.implementer.label()
             );
             body = body.child(
@@ -599,6 +685,12 @@ impl Panel {
                     .role(Role::Alert)
                     .aria_label(message),
             );
+        }
+        if !changed {
+            body = body.child(hint(format!(
+                "Queue fix creates one task for {}. Leave this page to keep the draft private.",
+                p.implementer.label()
+            )));
         }
         body.child(
             row()
@@ -611,8 +703,13 @@ impl Panel {
                         .child("Discard draft"),
                 )
                 .child(
-                    primary("queue-fix", "Queue fix", action(Confirm(p.revision)), cx)
-                        .disabled(changed),
+                    primary(
+                        "queue-fix",
+                        "Queue fix",
+                        action(Confirm(p.after, p.revision)),
+                        cx,
+                    )
+                    .disabled_when(changed),
                 ),
         )
     }

@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="500" height="280" viewBox="0 0 500 280">
+  <title>A tabletop kiln assembled from interlocking pieces</title>
+  <defs>
+    <linearGradient id="heat" x2="0" y2="1">
+      <stop stop-color="#c46c43"/><stop offset="1" stop-color="#e6b774"/>
+    </linearGradient>
+    <linearGradient id="glaze" x2="0" y2="1">
+      <stop stop-color="#607a80"/><stop offset="1" stop-color="#40555c"/>
+    </linearGradient>
+    <g id="stud">
+      <path d="M-10 0v6a10 4 0 0 0 20 0V0" fill="currentColor"/>
+      <ellipse rx="10" ry="4.3" fill="currentColor"/>
+      <ellipse rx="10" ry="4.3" fill="#fff" opacity=".35"/>
+      <path d="M-8 0q3-3 10-2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" opacity=".65"/>
+    </g>
+    <g id="pair"><use xlink:href="#stud"/><use xlink:href="#stud" x="34"/></g>
+    <g id="four"><use xlink:href="#pair"/><use xlink:href="#pair" x="68"/></g>
+    <g id="wheel">
+      <circle r="9" fill="#26343a"/><circle cy="-1" r="7" fill="#c7d0c7"/><circle cy="-1" r="3.5" fill="#637779"/>
+    </g>
+    <path id="spark" d="M0-9 2-2 8 0 2 2 0 9-2 2-8 0-2-2Z"/>
+    <g id="carton">
+      <path fill="#935337" d="M0 0h55l18-9v25l-18 9H0Z"/>
+      <rect width="55" height="25" rx="2" fill="#cc805c"/>
+      <path fill="#dfaa88" d="M0 0h55l18-9H18Z"/>
+      <path d="M2 1h51" stroke="#ecc4a6" stroke-width="2"/>
+      <g color="#c06c47"><use xlink:href="#stud" x="23" y="-10"/><use xlink:href="#stud" x="49" y="-10"/></g>
+    </g>
+  </defs>
+  <!-- Sparks and square smoke puffs leave the dark background visible. -->
+  <g fill="#ecca8b">
+    <use xlink:href="#spark" x="93" y="108"/><use xlink:href="#spark" x="401" y="89"/>
+    <use xlink:href="#spark" x="418" y="170"/><circle cx="261" cy="39" r="2.5"/>
+  </g>
+  <g fill="#a8c5bd">
+    <circle cx="133" cy="45" r="2.5"/><circle cx="380" cy="123" r="3"/>
+    <use xlink:href="#spark" x="194" y="39"/><use xlink:href="#spark" x="62" y="158"/>
+  </g>
+  <path fill="#698689" d="M323 49V37h12V26h29v10h-13v13Z"/>
+  <path fill="#e8eeda" d="M346 23V12h14V5h22v10h12v8Z"/>
+  <rect x="405" y="8" width="12" height="9" rx="2" fill="#8ea5a4"/>
+  <!-- Baseboard, feet, and the exposed rim of snap points. -->
+  <path fill="#1e292d" d="m21 252 56-30h402l-76 43H52Z"/>
+  <path fill="#354749" d="M36 235h375l46-24v18l-46 25H36Z"/>
+  <path fill="#637c82" d="M36 235h375v16H36Z"/>
+  <path fill="#9ab6b8" d="M36 235h375l46-24H82Z"/>
+  <path d="M38 236h372" stroke="#c2d3ca" stroke-width="2"/>
+  <path d="M110 237v14m81-14v14m83-14v14m76-14v14" stroke="#415960" stroke-width="2"/>
+  <g color="#648388">
+    <use xlink:href="#stud" x="65" y="225"/><use xlink:href="#stud" x="99" y="225"/>
+    <use xlink:href="#stud" x="401" y="224"/><use xlink:href="#stud" x="428" y="211"/>
+  </g>
+  <!-- The striped stack sits behind the firebox. -->
+  <path fill="#784331" d="M286 61h63v112h-63Z"/>
+  <path fill="#9a5a41" d="M347 62l18-9v102l-18 11Z"/>
+  <path fill="#c77550" d="M287 65h59v28h-59zm0 57h59v29h-59z"/>
+  <path fill="#f9ebd5" d="M287 94h59v26h-59Z"/>
+  <path fill="#b2b8af" d="m347 94 18-10v26l-18 10Z"/>
+  <path fill="#d39966" d="M280 58h73l18-9h-73Z"/>
+  <path fill="#8a4c32" d="M353 58l18-9v16l-18 9Z"/>
+  <rect x="280" y="58" width="73" height="15" rx="2" fill="#d88b5b"/>
+  <path d="M282 59h70" stroke="#e3bb89" stroke-width="2"/>
+  <use xlink:href="#pair" x="309" y="48" color="#b96141"/>
+  <!-- Side motor and a vent with a tilted top. -->
+  <path fill="#41675e" d="M294 152h76l23-12v66l-23 12h-76Z"/>
+  <rect x="294" y="152" width="76" height="66" rx="2" fill="#76a697"/>
+  <path fill="#bbd6c8" d="m294 152 23-12h76l-23 12Z"/>
+  <use xlink:href="#pair" x="326" y="141" color="#76a697"/>
+  <rect x="314" y="166" width="43" height="38" rx="5" fill="#385150"/>
+  <path d="M323 176h25m-25 9h25m-25 9h25" stroke="#b9d3c3" stroke-width="4" stroke-linecap="round"/>
+  <!-- Three courses of firebrick. Recessed opening with a stepped surround. -->
+  <path fill="#844832" d="M150 110h135l30-16v120l-30 16H150Z"/>
+  <rect x="150" y="110" width="136" height="119" rx="2" fill="url(#heat)"/>
+  <path fill="#925136" d="M152 145h133v3H152zm0 33h133v3H152zm0 33h133v3H152z"/>
+  <path d="M287 146l27-15m-27 48 27-15m-27 48 27-15" stroke="#684134" stroke-width="3"/>
+  <path d="M171 115v31m94-31v31m-95 33v32m96-32v32" stroke="#985335" stroke-width="2"/>
+  <path fill="#82462f" d="M174 224v-63h15v-19h60v19h15v63Z"/>
+  <path fill="#f6e0b6" d="M168 222v-64h15v-19h68v19h15v64Z"/>
+  <path fill="#ecc782" d="M169 183h13v38h-13zm83 0h13v38h-13z"/>
+  <path fill="#4e322d" d="M183 221v-54h13v-15h42v15h13v54Z"/>
+  <path fill="#201e22" d="M189 221v-50h12v-15h34v15h13v50Z"/>
+  <g id="fire">
+    <path fill="#c97a52" d="M195 219v-22h9v-11h8v-17h9v12h9v16h5v-7h7v29Z"/>
+    <path fill="#ecc481" d="M203 219v-13h8v-10h7v-7h6v16h9v14Z"/>
+    <path fill="#fbe5aa" d="M213 219v-11h9v11Z"/>
+  </g>
+  <path fill="#efd59d" d="m163 220 10-5h99l-9 5Z"/>
+  <rect x="163" y="220" width="101" height="10" rx="2" fill="#d19255"/>
+  <!-- A double-width roof with two rows of moulded studs. -->
+  <path fill="#485f66" d="M140 101h153l30-16v26l-30 16H140Z"/>
+  <rect x="140" y="101" width="153" height="25" rx="2" fill="url(#glaze)"/>
+  <path fill="#a8c4c0" d="m140 101 30-16h153l-30 16Z"/>
+  <path d="M142 102h148" stroke="#d7e5da" stroke-width="2"/>
+  <rect x="191" y="105" width="49" height="16" rx="3" fill="#2d3f46"/>
+  <circle cx="201" cy="113" r="4" fill="#aecac2"/>
+  <path d="M212 113h20" stroke="#dee6dc" stroke-width="3" stroke-linecap="round"/>
+  <g color="#658084"><use xlink:href="#four" x="189" y="83"/><use xlink:href="#four" x="173" y="91"/></g>
+  <!-- Conveyor on the left, and a loose piece on the right. -->
+  <path fill="#415e55" d="m61 199 13-7h28v25l-14 8H61Zm59 0 13-7h27v25l-13 8h-27Z"/>
+  <path fill="#7cab9b" d="M61 199h27v26H61zm59 0h27v26h-27Z"/>
+  <path fill="#cdd7c9" d="m44 177 16-8h111l-16 8Z"/>
+  <path fill="#41585c" d="m155 177 16-8v30l-16 9Z"/>
+  <rect x="43" y="177" width="113" height="31" rx="6" fill="#698689"/>
+  <rect x="48" y="181" width="103" height="23" rx="10" fill="#34454c"/>
+  <g transform="translate(62 194)">
+    <use xlink:href="#wheel"/><use xlink:href="#wheel" x="25"/>
+    <use xlink:href="#wheel" x="50"/><use xlink:href="#wheel" x="75"/>
+  </g>
+  <use xlink:href="#carton" x="71" y="151"/>
+  <path fill="#a36c39" d="M358 200h55l18-9v25l-18 9h-55Z"/>
+  <rect x="358" y="200" width="55" height="25" rx="2" fill="#e4b16c"/>
+  <path fill="#f5d59c" d="M358 200h55l18-9h-55Z"/>
+  <use xlink:href="#stud" x="381" y="190" color="#d1a263"/>
+  <use xlink:href="#stud" x="407" y="190" color="#d1a263"/>
+</svg>

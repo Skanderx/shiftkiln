@@ -7,6 +7,7 @@ use anyhow::bail;
 pub(super) enum ReviewAct {
     Configure(usize),
     Example(usize),
+    ClearCommand,
     Launch(u64),
     Stop,
     ShowLog(u64),
@@ -20,9 +21,9 @@ pub(super) enum ReviewAct {
     PasteImage,
     ClearImage,
     RevealImage,
-    Confirm(u64),
+    Confirm(u64, u64),
     DiscardDraft,
-    RemoveDraft,
+    RemoveDraft(u64, u64),
     CancelDiscard,
     Options,
     Reuse(Option<u64>),
@@ -33,6 +34,7 @@ pub(super) struct Editor {
     pub step: usize,
     initial_step: usize,
     pub screenshot: Screenshot,
+    picker: Option<Arc<()>>,
 }
 
 impl Editor {
@@ -45,6 +47,7 @@ impl Editor {
 pub(super) struct ReviewUi {
     pub editor: Option<Editor>,
     pub launcher: Option<Project>,
+    launcher_changes: Option<gpui::Subscription>,
     pub examples: Vec<(&'static str, &'static str, String)>,
     pub guide_open: bool,
     pub guide_from: Option<u64>,
@@ -121,19 +124,27 @@ impl Panel {
         if let Some(project) = &self.review_ui.launcher {
             let cmd = self.form.launcher.read(cx).value();
             let cmd = cmd.trim();
-            self.store.set_launcher(
+            if let Err(error) = self.store.set_launcher(
                 &project.root,
                 project.try_command.as_deref(),
                 (!cmd.is_empty()).then_some(cmd),
-            )?;
+            ) {
+                self.form.launcher.update(cx, |s, cx| s.focus(w, cx));
+                return Err(error);
+            }
             self.read();
             self.pop(w, cx);
         } else if let Some(editor) = &self.review_ui.editor {
+            let note = self.form.problem.read(cx).value().to_string();
+            if note.trim().is_empty() {
+                self.form.problem.update(cx, |s, cx| s.focus(w, cx));
+                bail!("Describe what happened before previewing the fix.");
+            }
             self.store.record(
                 &editor.task,
                 ReviewEdit::Draft {
                     step: editor.step,
-                    note: self.form.problem.read(cx).value().to_string(),
+                    note,
                     screenshot: editor.screenshot.clone(),
                 },
             )?;
@@ -144,26 +155,40 @@ impl Panel {
         Ok(())
     }
 
-    fn pick_image(&self, w: &mut Window, cx: &mut Context<Self>) {
+    fn pick_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.review_ui.editor else {
+            return;
+        };
+        // A new picker or a reopened editor supersedes this request, even on the same task.
+        let request = Arc::new(());
+        editor.picker = Some(request.clone());
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Attach local screenshot".into()),
         });
-        let task = self.review_ui.editor.as_ref().map(|e| e.task.id);
         cx.spawn_in(w, async move |this, cx| {
             let paths = selection.await;
             let _ = this.update(cx, |p, cx| {
                 if let Some(editor) = &mut p.review_ui.editor
-                    && task == Some(editor.task.id)
+                    && editor
+                        .picker
+                        .as_ref()
+                        .is_some_and(|pending| Arc::ptr_eq(pending, &request))
                 {
+                    editor.picker = None;
                     match paths {
                         Ok(Ok(Some(files))) if !files.is_empty() => {
                             editor.screenshot = Screenshot::Select(files[0].clone())
                         }
                         Ok(Ok(_)) => {}
-                        _ => p.error = Some("Could not open the screenshot picker.".into()),
+                        _ => {
+                            p.error = Some(
+                                "Could not open the picker. Try again or paste a PNG or JPEG."
+                                    .into(),
+                            )
+                        }
                     }
                     cx.notify();
                 }
@@ -232,18 +257,35 @@ impl Panel {
                     ("example-rust", "Rust app", "cargo run --locked".into()),
                 ];
                 self.review_ui.launcher = Some(project.clone());
+                self.review_ui.launcher_changes = Some(cx.subscribe(
+                    &self.form.launcher,
+                    |panel, _, event: &input::InputEvent, cx| {
+                        if panel.screen == Screen::Launcher
+                            && matches!(event, input::InputEvent::Change)
+                        {
+                            cx.notify();
+                        }
+                    },
+                ));
                 self.go(Screen::Launcher, w, cx);
             }
-            Example(i) => {
-                let (_, _, value) = self
-                    .review_ui
-                    .examples
-                    .get(i)
-                    .context("Choose a Try example")?;
+            Example(_) | ClearCommand => {
+                let value = if let Example(i) = cmd {
+                    self.review_ui
+                        .examples
+                        .get(i)
+                        .context("Choose a Try example")?
+                        .2
+                        .clone()
+                } else {
+                    String::new()
+                };
                 self.form.launcher.update(cx, |s, cx| {
-                    s.set_value(value.clone(), w, cx);
+                    // Keep the previous draft in the input’s undo history.
+                    s.replace_all(value, w, cx);
                     s.focus(w, cx);
                 });
+                self.scroll.set_offset(point(px(0.), px(0.)));
             }
             Launch(id) => self.launch(id, w, cx)?,
             Stop => self.review_ui.stop(),
@@ -307,11 +349,13 @@ impl Panel {
                     image.bytes.len() as u64 <= crate::capture::MAX_BYTES,
                     "Paste an image up to 12 MB."
                 );
+                editor.picker = None;
                 editor.screenshot = Screenshot::Pasted(Arc::new(image.bytes));
                 self.form.problem.update(cx, |s, cx| s.focus(w, cx));
             }
             ClearImage => {
                 if let Some(editor) = &mut self.review_ui.editor {
+                    editor.picker = None;
                     editor.screenshot = Screenshot::Remove;
                     self.form.problem.update(cx, |s, cx| s.focus(w, cx));
                 }
@@ -327,8 +371,16 @@ impl Panel {
                     Pin => ReviewEdit::SaveGuide(!task.human.saved),
                     Accept => ReviewEdit::Accept,
                     Restart => ReviewEdit::Restart,
-                    Confirm(revision) => ReviewEdit::QueueFix(revision),
-                    RemoveDraft if self.review_ui.discarding => ReviewEdit::Discard,
+                    Confirm(parent, revision) if parent == id && !self.review_ui.discarding => {
+                        ReviewEdit::QueueFix(revision)
+                    }
+                    RemoveDraft(parent, revision)
+                        if parent == id
+                            && revision == task.human.revision
+                            && self.review_ui.discarding =>
+                    {
+                        ReviewEdit::Discard
+                    }
                     Edit => {
                         let step = task
                             .human
@@ -345,6 +397,7 @@ impl Panel {
                             step,
                             initial_step: step,
                             screenshot: Screenshot::Keep,
+                            picker: None,
                         });
                         self.go(Screen::Feedback, w, cx);
                         return Ok(());
@@ -354,7 +407,7 @@ impl Panel {
                             .store
                             .screenshot(task)
                             .filter(|p| p.is_file())
-                            .context("The screenshot is unavailable.")?;
+                            .context("Screenshot unavailable. Check the local copy on this Mac.")?;
                         cx.reveal_path(&path);
                         return Ok(());
                     }

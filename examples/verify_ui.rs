@@ -190,9 +190,14 @@ impl Screen {
                 let item =
                     test_support::find(w, &[], &id).unwrap_or_else(|| panic!("Missing {id:?}"));
                 let b = item.bounds();
-                if b.top() < px(56.) {
+                // Use the actual scroll viewport. The housing, tabs and pinned
+                // form footer can all hide the centre of a partially visible key.
+                let page = test_support::find(w, &[], &"main".into())
+                    .expect("Missing scroll viewport")
+                    .bounds();
+                if b.top() < page.top() {
                     104.
-                } else if b.bottom() > w.viewport_size().height - px(6.) || !item.visible() {
+                } else if b.bottom() > page.bottom() || !item.visible() {
                     -104.
                 } else {
                     0.
@@ -205,6 +210,20 @@ impl Screen {
         }
         anyhow::bail!("Failed to reach {id:?}")
     }
+    fn tab_to_setting(&mut self, name: &str) -> Result<()> {
+        for _ in 0..24 {
+            self.key("tab")?;
+            if self.app.update_window(self.window, |_, w, _| {
+                test_support::snapshots(w)
+                    .iter()
+                    .any(|item| item.label() == Some(name) && item.focused() == Some(true))
+            })? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Could not tab to {name}")
+    }
+
     fn key(&mut self, k: &str) -> Result<()> {
         self.app.update_window(self.window, |_, w, cx| {
             // GPUI activates a focused button on key-up. Text input runs
@@ -305,6 +324,97 @@ XCTAssertEqual(preview.angle, 30)
     Ok(())
 }
 
+fn rows_line_up(ui: &mut Screen) -> Result<()> {
+    for row in [
+        &["queue", "activity", "settings"][..],
+        &["current", "held", "finished", "new-task"][..],
+    ] {
+        let first = ui.require(row[0])?.bounds();
+        let mut last = first;
+        for &id in &row[1..] {
+            let b = ui.require(id)?.bounds();
+            ensure!(
+                b.top() == first.top() && b.bottom() == first.bottom(),
+                "{id} wrapped or changed height: {first:?} {b:?}"
+            );
+            ensure!(
+                b.left() - last.right() >= px(5.),
+                "Crowded neighbours before {id}"
+            );
+            last = b;
+        }
+    }
+    Ok(())
+}
+
+// Compare regions inside the same button at rest and on press.
+// Its bevel, face and attached side move within a fixed click target.
+fn press_brick(ui: &mut Screen, id: &'static str, frame: &str) -> Result<()> {
+    let target = ui.require(id)?;
+    let disabled = target.disabled() == Some(true);
+    let b = target.bounds();
+    let position = b.center();
+    let rest = ui.app.capture_screenshot(ui.window)?;
+    ui.app.update_window(ui.window, |_, w, cx| {
+        w.dispatch_event(
+            MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        )
+    })?;
+    ui.shot(frame)?;
+    ensure!(
+        ui.require(id)?.bounds() == b,
+        "{id} shifted its hit box on press"
+    );
+    let held = ui.app.capture_screenshot(ui.window)?;
+    ensure!(rest.dimensions() == held.dimensions());
+    let scale = ui.app.update_window(ui.window, |_, w, _| {
+        rest.width() as f32 / f32::from(w.viewport_size().width)
+    })?;
+    let device = |p: gpui::Pixels| (f32::from(p) * scale).round() as u32;
+    let changed = |from, to| {
+        (device(from)..device(to).min(rest.height())).any(|y| {
+            (device(b.left())..device(b.right()).min(rest.width()))
+                .any(|x| rest.get_pixel(x, y) != held.get_pixel(x, y))
+        })
+    };
+    if disabled {
+        ensure!(!changed(b.top(), b.bottom()), "{id} moved when disabled");
+    } else {
+        ensure!(
+            changed(b.top(), b.top() + px(6.)),
+            "{id} bevel stayed still"
+        );
+        ensure!(
+            changed(b.top() + px(6.), b.bottom() - px(5.)),
+            "{id} face stayed still"
+        );
+        ensure!(
+            changed(b.bottom() - px(5.), b.bottom()),
+            "{id} side stayed still"
+        );
+    }
+    ui.app.update_window(ui.window, |_, w, cx| {
+        w.dispatch_event(
+            MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        )
+    })?;
+    ui.draw()
+}
+
 fn main() -> Result<()> {
     let out = PathBuf::from(
         std::env::args()
@@ -383,6 +493,11 @@ fn main() -> Result<()> {
         ui.require("dismiss")?;
         ui.shot("repository-error")?;
         ui.click("dismiss")?;
+        // Removing the focused Dismiss button must leave keyboard navigation active.
+        ui.key("escape")?;
+        ui.require("first-project")?;
+        ui.key("cmd-n")?;
+        ui.require("browse")?;
         ui.click("share-hints")?;
         ui.shot("repository-hints")?;
         ensure!(
@@ -408,9 +523,35 @@ fn main() -> Result<()> {
                 && ui.require("implement-codex")?.checked() == Some(false),
             "Implementer choice missing toggle state"
         );
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("76")?;
+        ui.tab_to_setting("Start time")?;
+        ui.key("cmd-a")?;
+        ui.insert("25:00")?;
+        ui.key("tab")?;
+        ui.click("save")?;
+        ui.shot("settings-invalid-hours")?;
+        let unchanged = store.read()?;
+        ensure!(
+            unchanged.schedule.is_none() && unchanged.claude.limit == 80,
+            "Invalid hours saved part of the draft"
+        );
+        // Save must focus the start field so a correction needs no extra navigation.
+        ui.key("cmd-a")?;
+        ui.insert("21:30")?;
+        ui.shot("settings-overnight")?;
         store.set_limit(72)?;
         ui.key("cmd-enter")?;
-        ensure!(store.read()?.schedule.is_some(), "Schedule was not saved");
+        let corrected = store.read()?;
+        ensure!(
+            corrected.schedule == Some("21:30-07:00".parse()?),
+            "Corrected overnight hours were not saved"
+        );
+        ensure!(
+            corrected.claude.limit == 76,
+            "Correction lost the Claude edit"
+        );
         ensure!(
             store.read()?.parallel,
             "Parallel task setting was not saved"
@@ -426,11 +567,18 @@ fn main() -> Result<()> {
         store.set_limit(85)?;
         ui.click("settings")?;
         ui.click("always")?;
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("60")?;
         store.set_schedule(Some("09:00-13:00".parse()?))?;
         ui.key("cmd-enter")?;
         ensure!(
             store.read()?.schedule.unwrap().start == "09:00",
             "Conflicting settings were overwritten"
+        );
+        ensure!(
+            store.read()?.claude.limit == 76,
+            "Conflict saved part of the draft"
         );
         ui.shot("settings-conflict")?;
         ui.require("dismiss")?;
@@ -438,8 +586,62 @@ fn main() -> Result<()> {
         ui.require("stay")?;
         ui.click("discard")?;
         ui.absent("reload")?;
+        ensure!(
+            ui.require("hours")?.checked() == Some(true),
+            "Reload did not restore saved hours"
+        );
         ui.key("escape")?;
+        store.set_provider_limit(Provider::Claude, 80)?;
         store.set_schedule(Some("22:00-07:00".parse()?))?;
+    }
+    {
+        let store = Store::open(Some(tmp.path().join("connect-recovery")))?;
+        let mut ui = Screen::new(&store, 1072., 900., &out)?;
+        ui.draw()?;
+        ui.click("first-project")?;
+        ui.insert(&repository.display().to_string())?;
+        ui.key("tab")?; // Browse
+        ui.key("tab")?; // Full check
+        ui.insert("cargo test && cargo build")?;
+        ui.key("tab")?;
+        ui.insert("cargo fmt --check")?;
+        ui.key("tab")?;
+        ui.insert("open index.html")?;
+        ui.click("share-hints")?;
+        ui.key("cmd-enter")?;
+        ui.require("dismiss")?;
+        ensure!(
+            store.read()?.projects.is_empty(),
+            "Invalid check registered a repository"
+        );
+        ensure!(
+            ui.require("share-hints")?.checked() == Some(true),
+            "Failed connection lost hint consent"
+        );
+        ui.click("share-hints")?;
+        ensure!(
+            ui.require("share-hints")?.checked() == Some(false),
+            "Could not turn off hint sharing after a failed connection"
+        );
+        ui.click("share-hints")?;
+        ui.key("cmd-enter")?; // Revalidate and return focus to the full check.
+        ui.require("dismiss")?;
+        ui.key("escape")?;
+        ui.require("discard")?;
+        ui.key("escape")?; // Keep editing the invalid full check.
+        ui.key("cmd-a")?;
+        ui.insert("cargo test")?;
+        ui.key("cmd-enter")?;
+        let projects = store.read()?.projects;
+        ensure!(
+            projects.len() == 1
+                && projects[0].root == repository.canonicalize()?
+                && projects[0].check == "cargo test"
+                && projects[0].quick.as_deref() == Some("cargo fmt --check")
+                && projects[0].try_command.as_deref() == Some("open index.html")
+                && projects[0].share_check_hints,
+            "Correcting the full check lost the folder, commands or hint preference"
+        );
     }
     {
         let mut ui = Screen::new(&store, 1072., 736., &out)?;
@@ -531,7 +733,11 @@ fn main() -> Result<()> {
     ui.key("cmd-shift-p")?;
     ensure!(store.read()?.paused, "Keyboard pause failed");
     ui.click("question")?;
-    ui.require("retry")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Retry without answer"),
+        "Empty answer implies a reply"
+    );
+    ui.absent("check-edits")?;
     ui.insert("Show recent searches first.")?;
     ui.key("enter")?;
     ui.insert("Keep a clear button beside each one.")?;
@@ -558,10 +764,29 @@ fn main() -> Result<()> {
     ui.click("held")?;
     ui.shot("held")?;
     ui.click(("task", 4_u64))?;
+    ui.key("escape")?;
+    ui.require(("task", 4_u64))?;
+    ui.click(("task", 4_u64))?;
     ui.shot("detail")?;
     for k in ["h", "o", "m", "e"] {
         ui.key(k)?;
     }
+    ui.click("cancel")?;
+    ui.require("keep")?;
+    ui.absent("retry")?;
+    ui.key("escape")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Send and restart")
+            && store.read()?.task(4)?.needs_input(),
+        "Aborting cancellation lost the reply or changed the hold"
+    );
+    ui.click("cancel")?;
+    ui.click("keep")?;
+    ui.absent("confirm")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Send and restart"),
+        "Keep task lost the draft answer"
+    );
     ui.click("retry")?;
     ensure!(
         store.read()?.task(4)?.status == shiftkiln::Status::Queued
@@ -649,6 +874,23 @@ fn main() -> Result<()> {
     // of an open task form without explicit confirmation, even on repeated ⌘N.
     ui.key("cmd-n")?;
     ui.key("a")?;
+    ui.key("tab")?;
+    ui.insert("Keep the filter visible.")?;
+    ui.click("guide-options")?;
+    ui.insert("Resize the search panel.")?;
+    ui.key("escape")?;
+    ui.click("dependency")?;
+    ui.insert("#5, x")?;
+    ui.key("escape")?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.len() == 6 && ui.require("dependency")?.expanded() == Some(true),
+        "Invalid prerequisites should reopen the field without queuing"
+    );
+    ui.key("cmd-a")?;
+    ui.insert("#5, #6")?;
+    ui.key("escape")?;
+    ui.shot("task-multiple-prerequisites")?;
     store.set_implementer(Provider::Codex)?;
     ui.key("cmd-enter")?;
     ensure!(
@@ -666,15 +908,25 @@ fn main() -> Result<()> {
         ui.require("save")?.disabled() == Some(true),
         "Provider change must disable submission"
     );
+    press_brick(&mut ui, "save", "brick-disabled")?;
+    ensure!(ui.require("save")?.disabled() == Some(true));
     ui.click("adopt-implementer")?;
     ui.key("cmd-enter")?;
     if store.read()?.tasks.len() != 7 {
         ui.shot("failed-submit")?;
     }
+    let saved = store.read()?;
+    let task = saved.task(7)?;
     ensure!(
-        store.read()?.task(7)?.implementer == Provider::Codex
-            && store.read()?.task(7)?.acceptance.is_none(),
-        "Could not confirm provider change"
+        saved.tasks.len() == 7
+            && task.implementer == Provider::Codex
+            && task.acceptance.is_none()
+            && task.title == "a"
+            && task.prompt == "Keep the filter visible."
+            && task.steps == ["Resize the search panel."]
+            && task.after == Some(5)
+            && task.also_after == [6],
+        "Correcting prerequisites and confirming the provider must queue the intact draft once"
     );
     store.cancel(7)?;
     store.set_implementer(Provider::Claude)?;
@@ -689,6 +941,13 @@ fn main() -> Result<()> {
     ensure!(store.read()?.task(1)?.status == shiftkiln::Status::Cancelled);
     let mut small = Screen::new(&store, 396., 520., &out)?;
     small.shot("compact")?;
+    press_brick(&mut small, "new-task", "brick-push-button")?;
+    small.require("save")?;
+    small.key("escape")?;
+    small.require("new-task")?;
+    press_brick(&mut small, "activity", "brick-push-tab")?;
+    ensure!(small.require("activity")?.checked() == Some(true));
+    small.key("cmd-1")?;
     small.click("activity")?;
     small.shot("compact-activity")?;
     small.click("settings")?;
@@ -749,11 +1008,198 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn verify_pending_inspection(
+    store: &Store,
+    mixed: &serde_json::Value,
+    next: &serde_json::Value,
+    out: &Path,
+) -> Result<()> {
+    // Hold the worker lease ourselves. Only the real window refresh timer runs.
+    let idle = Store::open(Some(store.home().join("activity-refresh")))?;
+    let _lease = shiftkiln::Worker::acquire(idle.clone())?;
+    let mut ui = Screen::open(&idle, 1072., 1200., out, true)?;
+    let file = idle.home().join("queue.json");
+    let mut state = mixed.clone();
+    let refresh = |ui: &mut Screen, state: &serde_json::Value| -> Result<()> {
+        fs::write(&file, serde_json::to_vec(state)?)?;
+        ui.app.advance_clock(std::time::Duration::from_secs(1));
+        ui.draw()
+    };
+    ui.draw()?;
+    refresh(&mut ui, &state)?;
+    ui.key("cmd-2")?;
+    ui.click(("event", 1_usize))?;
+    ui.require("retry")?;
+    ui.insert("Keep this answer.")?;
+    ui.click(("event", 3_usize))?;
+    ui.require("discard")?;
+    state["events"].as_array_mut().unwrap().push(next.clone());
+    refresh(&mut ui, &state)?;
+    ui.click("discard")?;
+    let step = ui.require("activity-selected-step")?;
+    let name = step.label().unwrap_or_default();
+    ensure!(
+        name.contains("#5") && name.contains("Failed · repair requested · 850 ms"),
+        "Discard opened the wrong Activity step: {name}"
+    );
+    ensure!(ui.require(("event", 4_usize))?.expanded() == Some(true));
+
+    // Expiry cancels navigation, including when Discard beats the next tick.
+    for before_tick in [false, true] {
+        if !before_tick {
+            ui.click(("event", 2_usize))?;
+            ui.insert("Do not lose this answer.")?;
+        } else {
+            refresh(&mut ui, &state)?;
+        }
+        ui.click(("event", 4_usize))?;
+        ui.require("discard")?;
+        let mut expired = state.clone();
+        expired["events"] = json!(vec![next; shiftkiln::HISTORY_LIMIT]);
+        if before_tick {
+            fs::write(&file, serde_json::to_vec(&expired)?)?;
+            ui.click("discard")?;
+        } else {
+            refresh(&mut ui, &expired)?;
+        }
+        ui.absent("discard")?;
+        ensure!(
+            ui.require("retry")?.label() == Some("Send and restart"),
+            "An expired attempt discarded the answer"
+        );
+    }
+    ui.click("retry")?;
+    ensure!(idle.read()?.task(4)?.guidance == "Do not lose this answer.");
+    Ok(())
+}
+
 // Opt-in because capturing every Metal frame is more expensive than dispatch.
+fn verify_activity(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
+    let mut mixed = fixture.clone();
+    let events = &fixture["events"];
+    // A repair and another task's unreported session finish between quick checks.
+    mixed["events"] = json!([events[1], events[2], events[7], events[3]]);
+    mixed["events"][2]["at"] = events[2]["at"].clone();
+    mixed["events"][0]["seconds"] = 0.into();
+    mixed["events"][0]["elapsed_ms"] = 850.into();
+    verify_pending_inspection(store, &mixed, &events[4], out)?;
+    fs::write(store.home().join("queue.json"), serde_json::to_vec(&mixed)?)?;
+    let mut ui = Screen::new(store, 1072., 900., out)?;
+    ui.draw()?;
+    ui.key("cmd-2")?;
+    ui.shot("activity-interleaved")?;
+    for (i, (task, outcome)) in [
+        ("#5", "Passed on retry"),
+        ("#4", "Tokens not reported"),
+        ("#5", "7,140 in"),
+        ("#5", "Failed · repair requested. 850 ms"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.key("down")?;
+        let row = ui.require(("event", i))?;
+        let name = row.label().unwrap_or_default();
+        ensure!(
+            name.contains(task) && name.contains(outcome),
+            "Unexpected Activity row {i}: {name}"
+        );
+    }
+    let failed = ("event", 3_usize);
+    let before = ui.require(failed)?;
+    ui.key("enter")?;
+    ensure!(ui.require("back")?.label() == Some("Back to Activity"));
+    ensure!(ui.require(failed)?.expanded() == Some(true));
+    let step = ui.require("activity-selected-step")?;
+    let label = step.label().unwrap_or_default();
+    ensure!(
+        label.contains("#5") && label.contains("Failed · repair requested · 850 ms"),
+        "Wrong failed attempt in detail: {label}"
+    );
+    ui.key("escape")?;
+    let after = ui.require(failed)?;
+    ensure!(
+        after.expanded() == Some(false)
+            && before.label() == after.label()
+            && before.bounds() == after.bounds()
+    );
+    ui.key("up")?;
+    ui.key("enter")?;
+    ensure!(
+        ui.require(("event", 2_usize))?.expanded() == Some(true),
+        "Back lost the failed check's keyboard position"
+    );
+    ui.scroll(-1500.)?;
+    ui.click(("event", 0_usize))?;
+    let retry = ui.require("activity-selected-step")?;
+    let label = retry.label().unwrap_or_default();
+    ensure!(
+        label.contains("#5") && label.contains("Passed on retry · 24s"),
+        "Wrong retry in detail: {label}"
+    );
+    ui.click("back")?;
+    ui.absent("activity-selected-step")?;
+    // Keep a specific attempt selected when the history advances during inspection.
+    // No live worker. Cmd-R still reads the changed fixture after handling the action.
+    let file = store.home().join("queue.json");
+    let mut refreshed = Screen::new(store, 1072., 1200., out)?;
+    refreshed.draw()?;
+    refreshed.key("cmd-2")?;
+    refreshed.click(failed)?;
+    let failure = refreshed.require("activity-selected-step")?;
+    let mut history = mixed["events"].as_array().unwrap().clone();
+    history.push(events[4].clone());
+    mixed["events"] = json!(history);
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("cmd-r")?;
+    let current = refreshed.require("activity-selected-step")?;
+    refreshed.shot("activity-refreshed")?;
+    ensure!(
+        failure.label() == current.label(),
+        "Refresh changed the inspected step from {:?} to {:?}",
+        failure.label(),
+        current.label()
+    );
+    let moved = ("event", 4_usize);
+    ensure!(refreshed.require(moved)?.expanded() == Some(true));
+    refreshed.key("escape")?;
+    refreshed.key("enter")?;
+    ensure!(
+        refreshed.require(moved)?.expanded() == Some(true),
+        "Back lost focus after refresh"
+    );
+    // Escape itself must pick up a pending append, without Cmd-R or a tick.
+    mixed["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(events[4].clone());
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("escape")?;
+    refreshed.key("enter")?;
+    ensure!(
+        refreshed.require(("event", 5_usize))?.expanded() == Some(true)
+            && refreshed.require("activity-selected-step")?.label() == failure.label(),
+        "Escape before refresh reopened a different attempt"
+    );
+    // Fill the retained log with fresh events. The expired selection must disappear.
+    let mut later = Vec::new();
+    for i in 0..shiftkiln::HISTORY_LIMIT {
+        let mut next = events[4].clone();
+        next["at"] = (now() + i as i64).into();
+        later.push(next);
+    }
+    mixed["events"] = json!(later);
+    fs::write(&file, serde_json::to_vec(&mixed)?)?;
+    refreshed.key("cmd-r")?;
+    refreshed.absent("activity-selected-step")?;
+    Ok(())
+}
+
 // 320 and 390 exercise smaller layouts than the Mac window manager permits.
 fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     let file = store.home().join("queue.json");
     verify_states(store, fixture, out)?;
+    verify_activity(store, fixture, out)?;
     fs::write(&file, serde_json::to_vec(fixture)?)?;
     for width in [320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280, 1440] {
         let height = match width {
@@ -763,10 +1209,15 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         };
         let mut ui = Screen::new(store, width as f32, height, out)?;
         ui.shot(&format!("queue-{width}"))?;
+        rows_line_up(&mut ui)?;
         let first = ui.require("question")?.bounds();
         ensure!(
             first.bottom() <= px(height),
             "Answer clipped at width {width}: {first:?}"
+        );
+        ensure!(
+            first.bottom() <= ui.require("main")?.bounds().bottom(),
+            "Answer extends outside the scroll viewport at width {width}"
         );
         ui.require("pause")?;
         ui.require("new-task")?;
@@ -782,6 +1233,29 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
             ui.key("cmd-,")?;
             ui.shot(&format!("settings-{width}"))?;
             ui.require("save")?;
+            if width == 320 || width == 396 {
+                ui.tab_to_setting("End time")?;
+                ui.key("cmd-a")?;
+                ui.insert("22:00")?; // Same as the start.
+                ui.scroll(1950.)?;
+                ui.click("save")?;
+                ui.shot(&format!("settings-error-{width}"))?;
+                let save = ui.require("save")?.bounds();
+                ensure!(
+                    ui.app.update_window(ui.window, |_, w, _| {
+                        test_support::snapshots(w).iter().any(|item| {
+                            item.label() == Some("End time")
+                                && item.focused() == Some(true)
+                                && item.visible()
+                                && item.bounds().bottom() < save.top()
+                        })
+                    })?,
+                    "End time did not return to view at {width}"
+                );
+                ui.key("cmd-a")?;
+                ui.insert("07:00")?;
+                ui.require("save")?;
+            }
             ui.scroll(-1950.)?;
             ui.shot(&format!("schedule-{width}"))?;
             let section = ui.require("settings-repo")?.bounds();
@@ -793,6 +1267,14 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
                 ui.require("settings-repo")?.bounds() == section,
                 "Cancel lost the repository section at {width}"
             );
+            if width <= 396 {
+                ui.click("settings-repo")?;
+                ui.insert("/Projects/Orchard/Development/Shared components/experimental-accessibility-and-keyboard-navigation/desktop-client")?;
+                ui.shot(&format!("repository-path-{width}"))?;
+                ui.click("back")?;
+                ui.click("discard")?;
+                ui.require("settings-repo")?;
+            }
             ui.click("settings-repo")?;
             ui.key("cmd-,")?;
             ui.require("settings-repo")?;
@@ -859,6 +1341,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     for width in [320, 396, 840, 1072] {
         let mut ui = Screen::new(store, width as f32, 682., out)?;
         ui.shot(&format!("stress-{width}"))?;
+        rows_line_up(&mut ui)?;
         ui.click("usage-claude")?;
         ui.shot(&format!("resets-{width}"))?;
         ui.key("escape")?;
@@ -940,7 +1423,11 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     sample["schedule"] = serde_json::Value::Null;
     sample["tasks"][0]["phase"] = "implement".into();
     sample["active"] = json!({"id":1,"phase":"implement","since":now()-25,"probing":true});
-    render(&sample, Mode::Running, "preflight")?;
+    let mut preflight = render(&sample, Mode::Running, "preflight")?;
+    preflight.click("usage-claude")?;
+    ensure!(preflight.require("refresh-claude")?.disabled() == Some(true));
+    press_brick(&mut preflight, "refresh-claude", "brick-busy")?;
+    ensure!(preflight.require("refresh-claude")?.disabled() == Some(true));
     sample["active"]["probing"] = false.into();
     sample["active"]["deadline_at"] = (now() + 170).into();
     render(&sample, Mode::Running, "deadline")?;
@@ -951,6 +1438,96 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     pair["tasks"][1]["after"] = serde_json::Value::Null;
     pair["second"] = json!({"id":2,"phase":"check","since":now()-16,"probing":false});
     render(&pair, Mode::Running, "parallel")?;
+    let mut delayed = pair.clone();
+    let mut client = pair["projects"][0].clone();
+    client["root"] = "/sample/client/api".into();
+    let mut server = client.clone();
+    server["root"] = "/sample/server/api".into();
+    delayed["projects"] = json!([pair["projects"][0], client, server]);
+    delayed["tasks"][0]["project"] = client.clone();
+    delayed["tasks"][1]["project"] = server;
+    delayed["tasks"][3]["project"] = client.clone();
+    delayed["tasks"][4]["project"] = client;
+    delayed["claude"]["usage"]["windows"][0]["used"] = 95.into();
+    delayed["tasks"][4]["status"] = "queued".into();
+    delayed["tasks"][4]["after"] = 4.into();
+    let file = store.home().join("queue.json");
+    fs::write(&file, serde_json::to_vec(&delayed)?)?;
+    {
+        let mut narrow = Screen::new(store, 320., 454., out)?;
+        narrow.shot("parallel-wait-320")?;
+        narrow.reach("show-queue-row")?;
+        narrow.click("show-queue-row")?;
+        narrow.require(("task", 3_u64))?;
+    }
+    let mut compact = Screen::new(store, 396., 454., out)?;
+    compact.shot("parallel-wait")?;
+    let worker = compact.require("worker")?;
+    let summary = worker.label().unwrap_or_default();
+    ensure!(
+        summary.contains("#1 Implement · client/api") && summary.contains("#2 Check · server/api"),
+        "Ambiguous running projects: {summary}"
+    );
+    ensure!(
+        compact
+            .require("show-queue-row")?
+            .label()
+            .unwrap_or_default()
+            .contains("#3 waiting · Claude usage limit")
+    );
+    compact.click("show-queue-row")?;
+    compact.require(("task", 3_u64))?;
+    compact.key("enter")?;
+    compact.require("back")?;
+    compact.key("escape")?;
+    compact.reach("question")?;
+    ensure!(
+        compact
+            .require("question")?
+            .label()
+            .unwrap_or_default()
+            .contains("client/api")
+    );
+    compact.reach("held")?;
+    compact.click("held")?;
+    compact.reach(("task", 4_u64))?;
+    let held = compact.require(("task", 4_u64))?;
+    ensure!(held.label().unwrap_or_default().contains("client/api"));
+    let before = held.bounds();
+    compact.click(("task", 4_u64))?;
+    compact.require("back")?;
+    delayed["claude"]["usage"] = pair["claude"]["usage"].clone();
+    fs::write(&file, serde_json::to_vec(&delayed)?)?;
+    compact.key("escape")?;
+    ensure!(compact.require(("task", 4_u64))?.bounds() == before);
+    compact.key("enter")?;
+    compact.require("back")?;
+    compact.key("escape")?;
+    compact.reach("current")?;
+    compact.click("current")?;
+    compact.reach("show-queue-row")?;
+    ensure!(
+        compact
+            .require("show-queue-row")?
+            .label()
+            .unwrap_or_default()
+            .contains("#5 waiting · After #4 (held)"),
+        "The shortcut must follow the remaining dependency after capacity returns"
+    );
+    for (id, expected) in [
+        (1_u64, "Running. client/api. Implement"),
+        (2, "Running. server/api. Check"),
+        (3, "Queued. orchard. Claude"),
+        (5, "After #4 (held)"),
+    ] {
+        compact.reach(("task", id))?;
+        let row = compact.require(("task", id))?;
+        ensure!(
+            row.label().unwrap_or_default().contains(expected),
+            "Unexpected queue row {id}: {:?}",
+            row.label()
+        );
+    }
     pair["paused"] = true.into();
     render(&pair, Mode::Pausing, "parallel-pausing")?;
     sample["active"] = serde_json::Value::Null;
@@ -958,6 +1535,24 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     render(&sample, Mode::Blocked, "missing-reset")?.require("remeasure")?;
     sample["tasks"] = json!([fixture["tasks"][3]]);
     render(&sample, Mode::Attention, "needs-input")?.require("question")?;
+    sample["tasks"][0]["blocker"] =
+        json!({"provider":"claude","reason":"QUESTION: Which view should appear first?"});
+    fs::write(
+        store.home().join("queue.json"),
+        serde_json::to_vec(&sample)?,
+    )?;
+    let mut question = Screen::new(store, 1072., 736., out)?;
+    question.click("question")?;
+    question.click("retry")?;
+    let queued = store.read()?;
+    let unanswered = queued.task(4)?;
+    ensure!(
+        unanswered.status == shiftkiln::Status::Queued
+            && unanswered.phase == shiftkiln::Phase::Implement
+            && unanswered.guidance.is_empty()
+            && unanswered.previous_question.is_none(),
+        "Retry without an answer sent guidance"
+    );
     sample["tasks"][0]["blocker"] = serde_json::Value::Null;
     sample["tasks"][0]["phase"] = "check".into();
     sample["tasks"][0]["base"] = "deadbeef".into();
@@ -976,6 +1571,101 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     held.require("retry")?;
     held.require("files")?;
     held.require("copy")?;
+    ensure!(
+        held.require("retry")?.label() == Some("Retry full check"),
+        "Wrong failed check recovery"
+    );
+    held.absent("check-edits")?;
+    for width in [320., 396.] {
+        let mut narrow = Screen::new(store, width, 454., out)?;
+        narrow.click("attention")?;
+        narrow.shot(&format!("check-recovery-{width}"))?;
+        ensure!(
+            narrow.require("retry")?.bounds().bottom() <= px(454.),
+            "Check retry clipped at {width}"
+        );
+    }
+    held.click("retry")?;
+    let queued = store.read()?;
+    let task = queued.task(4)?;
+    ensure!(
+        task.status == shiftkiln::Status::Queued
+            && task.phase == shiftkiln::Phase::Check
+            && task.base == "deadbeef"
+            && !task.local_failure.is_empty(),
+        "Retry lost the failed check or its output"
+    );
+
+    sample["tasks"][0]["phase"] = "implement".into();
+    sample["tasks"][0]["blocker"] =
+        json!({"provider":"claude","reason":"TECHNICAL: Cannot run tests.\nShould I skip checks?"});
+    let mut technical = render(&sample, Mode::Attention, "technical-held")?;
+    technical.absent("question")?;
+    technical.click("attention")?;
+    technical.absent("check-edits")?;
+    technical.click("retry-note")?;
+    technical.insert("Use the project tools.")?;
+    ensure!(
+        technical.require("retry")?.label() == Some("Restart with note"),
+        "Technical note must restart implementation"
+    );
+
+    let task = &mut sample["tasks"][0];
+    task["blocker"] = serde_json::Value::Null;
+    task["revised"] = true.into();
+    task["feedback"] = "Keep the empty collection.".into();
+    task["note"] = "Revision limit reached. Keep the empty collection.".into();
+    sample["events"] = json!([{"id":4,"at":now(),"phase":"check","seconds":2,
+        "outcome":"revision_limit","message":"Revision limit reached. Keep the empty collection."}]);
+    let mut limit = render(&sample, Mode::Attention, "revision-held")?;
+    limit.click("attention")?;
+    limit.shot("revision-recovery")?;
+    limit.absent("check-edits")?;
+    ensure!(
+        limit.require("retry")?.label() == Some("Retry implementation"),
+        "Revision retry mislabels its next step"
+    );
+    limit.click("retry")?;
+    let queued = store.read()?;
+    let task = queued.task(4)?;
+    ensure!(
+        task.status == shiftkiln::Status::Queued
+            && task.phase == shiftkiln::Phase::Implement
+            && task.feedback == "Keep the empty collection."
+            && task.guidance.is_empty(),
+        "Blank revision retry lost findings"
+    );
+
+    // The prompt counts characters, not bytes. Keep the full stored review.
+    for length in [2400, 2401] {
+        let feedback: String = "é x ".chars().cycle().take(length).collect();
+        sample["tasks"][0]["feedback"] = feedback.clone().into();
+        sample["tasks"][0]["note"] = format!("Revision limit reached. {feedback}").into();
+        sample["events"][0]["phase"] = "review".into();
+        sample["events"][0]["message"] = sample["tasks"][0]["note"].clone();
+        fs::write(
+            store.home().join("queue.json"),
+            serde_json::to_vec(&sample)?,
+        )?;
+        let mut review = Screen::new(store, 1072., 736., out)?;
+        review.click("attention")?;
+        for note_open in [false, true] {
+            if note_open {
+                review.click("retry-note")?;
+            }
+            let guidance = review.require("revision-guidance")?;
+            ensure!(
+                guidance.label().is_some_and(|text| !text.is_empty()
+                    && text.contains("only the first 2,400 characters") == (length > 2400)),
+                "Incorrect retry scope at {length} characters"
+            );
+        }
+        review.click("retry")?;
+        ensure!(
+            store.read()?.task(4)?.feedback == feedback,
+            "Retry truncated the stored review"
+        );
+    }
     sample["tasks"] = json!([]);
     sample["events"] = json!([]);
     render(&sample, Mode::Idle, "idle")?;
@@ -1057,6 +1747,7 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ui.click("finished")?;
     ui.click(("task", 1_u64))?;
     ui.click("setup-try")?;
+    ui.reach("example-ios")?;
     ui.click("example-ios")?;
     ui.shot("try-setup")?;
     ui.key("cmd-enter")?;
@@ -1065,14 +1756,41 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
         trial_state.projects[0].try_command.as_deref() == Some("try-ios Paperfold \"iPhone 17\"")
     );
     ui.shot("try")?;
+    let log = store.logs(1).join("try.log");
     ui.click("edit-try")?;
+    ui.scroll(-2000.)?;
+    ui.click("example-web")?;
+    ui.key("cmd-z")?;
+    ui.key("escape")?; // Undo restored the saved command, so no discard prompt.
+    ui.click("edit-try")?;
+    ui.key("tab")?; // Clear command
+    ui.key("tab")?; // iOS Simulator
+    ui.key("tab")?; // Static page
+    ui.key("enter")?;
+    ui.insert(" preview.html")?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.projects[0].try_command.as_deref() == Some("open index.html preview.html")
+    );
+    ui.click("edit-try")?;
+    ui.insert(" |")?;
+    ui.key("cmd-enter")?;
+    ui.require("dismiss")?;
+    ensure!(
+        store.read()?.projects[0].try_command.as_deref() == Some("open index.html preview.html")
+    );
+    ui.click("clear-command")?;
+    ui.key("cmd-enter")?;
+    ensure!(store.read()?.projects[0].try_command.is_none());
+    ui.absent("stop-try")?;
+    ensure!(!log.exists(), "Try setup launched a command");
+    ui.click("setup-try")?;
     ui.key("cmd-a")?;
     ui.insert("/bin/pwd")?;
     ui.key("cmd-enter")?;
     ensure!(store.read()?.projects[0].try_command.as_deref() == Some("/bin/pwd"));
     ui.require("try")?;
     ui.click("try")?;
-    let log = store.logs(1).join("try.log");
     for _ in 0..250 {
         ui.draw()?;
         if log.is_file() {
@@ -1090,7 +1808,13 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ensure!(ui.require(("guide-step", 1_u64))?.checked() == Some(true));
     ui.click("save-guide")?;
     ui.click("report")?;
+    // Empty feedback must leave the description ready for keyboard recovery.
+    ui.click("save")?;
+    ensure!(store.read()?.task(1)?.human.status() == HumanStatus::Pending);
     ui.insert("The left end slips as soon as I rotate the paper.")?;
+    ui.click(("failed-step", 1_u64))?;
+    ensure!(ui.require(("failed-step", 1_u64))?.checked() == Some(true));
+    ui.click(("failed-step", 2_u64))?;
     ui.shot("report")?;
     // HeadlessAppContext uses an in-memory test clipboard, never the Mac's.
     let png = fs::read(out.join("try.png"))?;
@@ -1124,9 +1848,26 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ui.reach("queue-fix")?;
     ensure!(ui.require("queue-fix")?.disabled() == Some(true));
     ui.shot("fix-provider-changed")?;
+    // Recover from the changed destination and remove the private copy.
     ui.reach("edit-draft")?;
     ui.click("edit-draft")?;
+    ui.click("clear-screenshot")?;
+    ui.absent("clear-screenshot")?;
+    ensure!(store.read()?.task(1)?.human.has_screenshot());
+    ui.key("cmd-enter")?;
+    let revised = store.read()?;
+    let preview = revised.task(1)?.fix_preview()?;
+    ensure!(revised.tasks.len() == 1 && !preview.has_screenshot);
+    ensure!(preview.implementer == Provider::Codex && preview.failed_step == 2);
+    ensure!(preview.prompt == draft.task(1)?.fix_preview()?.prompt);
+    ui.absent("show-image")?;
+
+    // Keep the confirmation check below meaningful with a local image present.
+    ui.reach("edit-draft")?;
+    ui.click("edit-draft")?;
+    ui.click("paste-screenshot")?;
     ui.click("save")?;
+    ensure!(store.read()?.task(1)?.human.has_screenshot());
     ui.reach("queue-fix")?;
     ui.click("queue-fix")?;
     let confirmed = store.read()?;
@@ -1201,6 +1942,21 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
         small.click(("task", 1_u64))?;
         small.shot(&format!("try-{width}"))?;
         small.require("try")?;
+        if width <= 396 {
+            small.click("edit-try")?;
+            small.scroll(-2000.)?;
+            small.click("example-rust")?;
+            small.insert(" -- --preview fixtures/long-project-name/preview-document.txt")?;
+            small.shot(&format!("try-setup-{width}"))?;
+            small.require("clear-command")?;
+            small.key("escape")?;
+            small.key("cmd-enter")?;
+            small.click("discard")?;
+            small.click("edit-try")?;
+            small.key("cmd-enter")?;
+            ensure!(store.read()?.projects[0].try_command == trial_state.projects[0].try_command);
+            small.absent("stop-try")?;
+        }
         for n in 1..=2_u64 {
             small.reach(("guide-step", n))?;
             small.click(("guide-step", n))?;
@@ -1238,7 +1994,7 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     let yaml = dir.join("factory.yaml");
     let flow=fs::read_to_string(&yaml)?.replace("    to: implement","    to:\n      - {stage: edit, when: route is design}\n      - {stage: implement, when: otherwise}");
     fs::write(
-        yaml,
+        &yaml,
         format!(
             "{flow}{}",
             r#"    edit:
@@ -1280,12 +2036,53 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     ui.click(("factory", 0usize))?;
     ui.shot("factory-preview")?;
     ensure!(store.read()?.factories.is_empty());
+    let original = fs::read_to_string(&yaml)?;
+    let edited = original.replace("Check the composition", "Check spacing");
+    fs::write(&yaml, &edited)?;
+    ui.reach("import-factory")?;
+    ui.click("import-factory")?;
+    ensure!(
+        store.read()?.factories.is_empty(),
+        "Applied unreviewed edits"
+    );
+    fs::write(&yaml, &original)?;
+    ui.click("reload-factory")?;
+    ui.reach("import-factory")?;
     ui.click("import-factory")?;
     ensure!(store.read()?.factories.len() == 1 && store.read()?.paused);
     ui.shot("factory")?;
+    let active = store.factory(repo)?.fingerprint;
+    fs::write(&yaml, &edited)?;
+    ui.click("reload-factory")?;
+    ui.shot("factory-local-edits")?;
+    ui.absent("disable-factory")?;
+    ui.click(("inspect-route", 1usize))?;
+    ui.key("escape")?;
+    ui.click("switch-factory")?;
+    ui.reach(("plan-replay", 0usize))?;
+    ui.click(("plan-replay", 0usize))?;
+    ui.reach("cancel-replay")?;
+    ui.click("cancel-replay")?;
+    ui.absent("queue-replay")?;
+    ensure!(store.read()?.tasks.is_empty() && store.factory(repo)?.fingerprint == active);
+    ui.click("switch-factory")?;
+    fs::remove_file(&yaml)?;
+    ui.click("reload-factory")?;
+    ui.shot("factory-missing")?;
+    ui.absent("import-factory")?;
+    ui.absent("switch-factory")?;
+    ensure!(store.factory(repo)?.fingerprint == active);
+    fs::write(&yaml, &original)?;
+    ui.click("reload-factory")?;
+    ui.reach(("plan-replay", 0usize))?;
     ui.click(("plan-replay", 0usize))?;
     ensure!(store.read()?.tasks.is_empty());
     ui.shot("factory-replay")?;
+    ui.key("escape")?;
+    ensure!(store.read()?.tasks.is_empty() && store.factory(repo)?.fingerprint == active);
+    ui.reach(("plan-replay", 0usize))?;
+    ui.click(("plan-replay", 0usize))?;
+    ui.reach("queue-replay")?;
     ui.click("queue-replay")?;
     ensure!(store.read()?.task(1)?.benchmark.is_some() && store.read()?.paused);
     ui.key("cmd-n")?;
@@ -1298,6 +2095,17 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     ui.click(("route", 1usize))?;
     ui.key("cmd-enter")?;
     ensure!(store.read()?.task(2)?.acceptance_gate().is_some());
+    let mut compact = Screen::new(&store, 396., 454., out)?;
+    compact.click("settings")?;
+    compact.reach(("factory", 0usize))?;
+    compact.click(("factory", 0usize))?;
+    compact.reach(("plan-replay", 0usize))?;
+    compact.click(("plan-replay", 0usize))?;
+    compact.reach("cancel-replay")?;
+    compact.shot("factory-consent-396")?;
+    compact.click("cancel-replay")?;
+    compact.absent("queue-replay")?;
+    ensure!(store.read()?.tasks.len() == 2 && store.factory(repo)?.fingerprint == active);
     let mut narrow = Screen::new(&store, 320., 640., out)?;
     narrow.click("settings")?;
     narrow.scroll(-4000.)?;
@@ -1308,5 +2116,28 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
     narrow.shot("factory-trial-320")?;
     narrow.key("cmd-n")?;
     narrow.shot("factory-new-task-320")?;
+
+    // Two folders with the same name. Rechecking the selected path must
+    // preserve the design workflow and its acceptance gate.
+    let mut fixture = store.read()?;
+    let mut other = fixture.projects[0].clone();
+    other.root = root.join("archive/orchard");
+    fixture.projects.push(other);
+    fs::write(
+        store.home().join("queue.json"),
+        serde_json::to_vec(&fixture)?,
+    )?;
+    let mut draft = Screen::new(&store, 1040., 760., out)?;
+    draft.draw()?;
+    draft.key("cmd-n")?;
+    draft.insert("Review the filter layout")?;
+    draft.click(("route", 1usize))?;
+    draft.click("repositories")?;
+    draft.click(("select", 0usize))?;
+    draft.key("cmd-enter")?;
+    ensure!(
+        store.read()?.task(3)?.acceptance_gate().is_some(),
+        "Reselecting the same repository reset the design workflow"
+    );
     Ok(())
 }

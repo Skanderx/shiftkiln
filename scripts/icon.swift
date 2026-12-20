@@ -1,6 +1,10 @@
-// Draw the Shiftkiln mark directly at each icon size. No image toolchain needed.
+// Keep the app and toolbar on the same original, locally bundled artwork.
 import AppKit
 
+let artwork = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .deletingLastPathComponent().appendingPathComponent("assets/mark.svg")
+let mark = try NSImage(data: Data(contentsOf: artwork))
+guard let mark, mark.isValid else { fatalError("Could not load Shiftkiln artwork") }
 let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 for points in [16, 32, 128, 256, 512] {
     for scale in 1...2 {
@@ -17,31 +21,13 @@ for points in [16, 32, 128, 256, 512] {
         let background = NSBezierPath(
             roundedRect: NSRect(x: 98, y: 98, width: 828, height: 828),
             xRadius: 193, yRadius: 193)
-        NSGradient(starting: NSColor(srgbRed: 0.19, green: 0.33, blue: 0.35, alpha: 1),
-                   ending: NSColor(srgbRed: 0.065, green: 0.13, blue: 0.16, alpha: 1))!
+        NSGradient(starting: NSColor(srgbRed: 0.294, green: 0.361, blue: 0.388, alpha: 1),
+                   ending: NSColor(srgbRed: 0.149, green: 0.204, blue: 0.227, alpha: 1))!
             .draw(in: background, angle: -70)
-        func layer(_ vertices: [(Int, Int)], _ color: NSColor) {
-            let path = NSBezierPath()
-            for (index, vertex) in vertices.enumerated() {
-                let point = NSPoint(x: vertex.0, y: vertex.1)
-                if index == 0 { path.move(to: point) } else { path.line(to: point) }
-            }
-            path.close()
-            color.set()
-            path.fill()
-            path.lineJoinStyle = .round
-            path.lineWidth = 13
-            path.stroke()
-        }
-        layer([(230, 634), (512, 785), (794, 634), (512, 483)],
-              NSColor(srgbRed: 1, green: 0.76, blue: 0.51, alpha: 1))
-        for (y, color) in [
-            (559, NSColor(srgbRed: 1, green: 0.65, blue: 0.4, alpha: 1)),
-            (420, NSColor(srgbRed: 0.98, green: 0.52, blue: 0.29, alpha: 1))
-        ] {
-            layer([(230, y), (512, y-151), (794, y), (794, y-74),
-                   (512, y-225), (230, y-74)], color)
-        }
+        NSGraphicsContext.current?.imageInterpolation = .high
+        let margin: CGFloat = pixels <= 32 ? 118 : 155
+        let side = 1024 - 2 * margin
+        mark.draw(in: NSRect(x: margin, y: margin - 5, width: side, height: side))
         NSGraphicsContext.restoreGraphicsState()
         let suffix = scale == 2 ? "@2x" : ""
         let filename = "icon_\(points)x\(points)\(suffix).png"

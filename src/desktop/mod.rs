@@ -1,5 +1,6 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
+mod brick;
 mod controls;
 mod factory;
 mod forms;
@@ -250,9 +251,9 @@ impl Form {
             })
         };
         Self {
-            path: single("Repository folder", "/path/to/project"),
-            check: single("Check command", "cargo test --locked"),
-            quick: single("Quick check", "cargo fmt --check"),
+            path: single("Repository folder (required)", "/path/to/project"),
+            check: single("Full check (required)", "cargo test --locked"),
+            quick: single("Quick check (optional)", "cargo fmt --check"),
             launcher: single("Try command", "open index.html"),
             steps,
             problem,
@@ -306,8 +307,14 @@ struct Panel {
     review_ui: ReviewUi,
     factory_ui: FactoryUi,
     custom: bool,
+    folder_picker: Option<gpui::Task<()>>,
+    suggested_check: bool,
+    focused_command: Option<gpui::EntityId>,
+    reveal_command: std::cell::Cell<Option<gpui::EntityId>>,
+    invalid_command: Option<gpui::EntityId>,
     share_hints: bool,
     settings_start: Preferences,
+    settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
     parallel: bool,
     measurements: HashMap<Provider, Measurement>,
@@ -362,8 +369,14 @@ impl Panel {
             review_ui: ReviewUi::default(),
             factory_ui: FactoryUi::default(),
             custom: false,
+            folder_picker: None,
+            suggested_check: false,
+            focused_command: None,
+            reveal_command: Default::default(),
+            invalid_command: None,
             share_hints: false,
             settings_start: State::default().preferences(),
+            settings_validation: None,
             implementer: Provider::Codex,
             parallel: false,
             measurements: HashMap::new(),
@@ -382,6 +395,45 @@ impl Panel {
             displayed_minute: now().div_euclid(60),
             hours: Default::default(),
         };
+        // Only user edits emit Change. A suggested full check belongs to one
+        // folder, while an explicitly entered command belongs to the draft.
+        cx.subscribe(&app.form.check, |p, _, event: &input::InputEvent, cx| {
+            if matches!(event, input::InputEvent::Change) && p.suggested_check {
+                p.suggested_check = false;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &app.form.path,
+            w,
+            |p, _, event: &input::InputEvent, w, cx| {
+                if matches!(event, input::InputEvent::Change) {
+                    if p.suggested_check {
+                        p.form.check.update(cx, |s, cx| s.set_value("", w, cx));
+                        p.suggested_check = false;
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        for field in [&app.form.check, &app.form.quick, &app.form.launcher] {
+            cx.subscribe(field, |p, field, event: &input::InputEvent, cx| {
+                if p.screen != Screen::Repository {
+                    return;
+                }
+                let id = field.entity_id();
+                if matches!(event, input::InputEvent::Change) && p.invalid_command == Some(id) {
+                    p.invalid_command = None;
+                    p.error = None;
+                    // Removing the banner also moves the field.
+                    p.reveal_command.set(Some(id));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         // The hours preview and retry label depend on the current edit.
         for field in [
             &app.form.start,
@@ -458,9 +510,39 @@ impl Panel {
                     matches!(result, Measurement::Checking)
                         || self.state.quota(*provider).usage == s.quota(*provider).usage
                 });
+                if self.origin() == Screen::Activity && self.state.events != s.events {
+                    let retained = |row| ledger::retained_row(&self.state.events, &s.events, row);
+                    if let Some(row) = self.selected_row {
+                        self.selected_row = retained(row);
+                        if let Some(index) = self.selected_row {
+                            self.per_page = self.per_page.max(index + 1);
+                            self.reveal =
+                                Some(gpui::ScrollAnchor::for_handle(self.left_scroll.clone()));
+                        } else if let Some(root) = self.history.first_mut() {
+                            root.focus = None;
+                        }
+                    }
+                    // The discard dialog points at a different attempt from the
+                    // open detail. Both indices belong to the old event list.
+                    if let Some(Act::Inspect(id, row)) = self.pending {
+                        self.pending = retained(row).map(|index| Act::Inspect(id, index));
+                        if self.pending.is_none() {
+                            self.notice = Some(
+                                "That step is no longer in Activity. Your draft is unchanged."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 self.state = s;
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                // Without a current history we cannot verify the destination.
+                if matches!(self.pending, Some(Act::Inspect(..))) {
+                    self.pending = None;
+                }
+                self.error = Some(format!("{e:#}"));
+            }
         }
         self.online = self.store.online().unwrap_or(false);
     }
@@ -541,7 +623,11 @@ impl Panel {
         self.pending = Some(cmd);
         // An input or a list row has a persistent handle. A navigation
         // button is rebuilt after the guard, so it cannot own restored focus.
-        self.return_focus = self.form.focused(w, cx);
+        self.return_focus = Some(
+            self.form
+                .focused(w, cx)
+                .unwrap_or_else(|| self.focus.clone()),
+        );
         w.focus(&self.keep_focus, cx);
         cx.notify();
     }
@@ -562,7 +648,26 @@ impl Panel {
     }
 
     fn pop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(previous) = self.history.pop() {
+        // Escape can beat the next refresh. Remap before popping the Activity
+        // origin and clearing the selected attempt in enter.
+        if self.selected_row.is_some()
+            && self
+                .history
+                .last()
+                .is_some_and(|page| page.screen == Screen::Activity)
+        {
+            self.read();
+        }
+        if let Some(mut previous) = self.history.pop() {
+            if previous.screen == Screen::Activity
+                && let Some(row) = self.selected_row
+            {
+                // A burst of events can move the row beyond the last render.
+                while self.list_focus.len() <= row {
+                    self.list_focus.push(cx.focus_handle());
+                }
+                previous.focus = Some(self.list_focus[row].clone());
+            }
             self.enter(previous.screen, w, cx);
             self.scroll = previous.scroll;
             if let Some(focus) = previous.focus {
@@ -635,6 +740,10 @@ impl Panel {
             self.form.problem.update(cx, |s, cx| s.set_value("", w, cx));
         }
         if self.screen == Screen::Repository {
+            self.folder_picker = None;
+            self.reveal_command.set(None);
+            self.invalid_command = None;
+            self.suggested_check = false;
             self.share_hints = false;
             for f in [
                 &self.form.path,
@@ -659,6 +768,7 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.settings_validation = None;
                 self.parallel = self.state.parallel;
                 self.implementer = self.state.implementer;
                 self.custom = self.state.schedule.is_some();
@@ -712,39 +822,39 @@ impl Panel {
             multiple: false,
             prompt: Some("Choose repository".into()),
         });
-        cx.spawn_in(w, async move |this, cx| {
+        // Drop the receiver on exit or another Browse to ignore late replies.
+        self.folder_picker = Some(cx.spawn_in(w, async move |this, cx| {
             let path = choose.await;
             let _ = this.update_in(cx, |p, w, cx| {
+                if p.screen != Screen::Repository || p.pending.is_some() || p.closing {
+                    return;
+                }
                 match path {
                     Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                        if p.screen != Screen::Repository {
-                            return;
-                        }
                         let folder = &paths[0];
-                        let changed =
-                            p.form.path.read(cx).value().as_str() != folder.to_string_lossy();
-                        if changed {
-                            p.form.quick.update(cx, |s, cx| s.set_value("", w, cx));
-                            p.form.launcher.update(cx, |s, cx| s.set_value("", w, cx));
-                        }
                         p.form
                             .path
                             .update(cx, |s, cx| s.set_value(folder.display().to_string(), w, cx));
-                        if changed || p.form.check.read(cx).value().is_empty() {
+                        if p.suggested_check || p.form.check.read(cx).value().is_empty() {
                             let guess = check_suggestion(folder);
+                            p.suggested_check = !guess.is_empty();
                             p.form.check.update(cx, |s, cx| s.set_value(guess, w, cx));
                         }
+                        p.reveal_command.set(Some(p.form.check.entity_id()));
+                        p.form.check.update(cx, |s, cx| s.focus(w, cx));
                     }
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => return,
                     _ => {
-                        p.error =
-                            Some("Could not open the folder picker. Enter the path instead.".into())
+                        p.error = Some(
+                            "Could not open the folder picker. Enter the path instead.".into(),
+                        );
+                        p.form.path.update(cx, |s, cx| s.focus(w, cx));
+                        p.scroll.set_offset(point(px(0.), px(0.)));
                     }
                 }
                 cx.notify()
             });
-        })
-        .detach()
+        }));
     }
 
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -752,73 +862,88 @@ impl Panel {
         match self.screen {
             Screen::Launcher | Screen::Feedback => self.save_review(w, cx)?,
             Screen::Settings => {
-                let percent = |field, name: &str| {
-                    value(field)
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|v| (1..=100).contains(v))
-                        .with_context(|| format!("Enter a whole number from 1 to 100 for {name}."))
+                let edited = match self.settings_draft(cx) {
+                    Ok(edited) => edited,
+                    Err(field) => {
+                        // Reveal the inline correction after the field has been laid out.
+                        field.update(cx, |s, cx| s.focus(w, cx));
+                        let anchor = gpui::ScrollAnchor::for_handle(self.scroll.clone());
+                        self.settings_validation = Some((field, anchor.clone()));
+                        w.on_next_frame(move |w, cx| anchor.scroll_to(w, cx));
+                        return Ok(());
+                    }
                 };
-                let times = if self.custom {
-                    let daily = format!("{}-{}", value(&self.form.start), value(&self.form.end));
-                    Some(daily.parse().map_err(|_|anyhow::anyhow!(
-                        "Use different start and end times in 24-hour format, or choose All hours."
-                    ))?)
-                } else {
-                    None
-                };
-                self.store.configure(
-                    &self.settings_start,
-                    Preferences {
-                        implementer: self.implementer,
-                        parallel: self.parallel,
-                        codex_limit: percent(&self.form.codex_limit, "Codex")?,
-                        claude_limit: percent(&self.form.claude_limit, "Claude")?,
-                        schedule: times,
-                    },
-                )?;
+                self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
                 self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
-                ensure!(!path.is_empty(), "Choose a local Git repository.");
-                ensure!(
-                    !value(&self.form.check).is_empty(),
-                    "Enter the command that checks this repository."
-                );
+                let check = value(&self.form.check);
                 let quick = value(&self.form.quick);
                 let cmd = value(&self.form.launcher);
-                let project = self.store.register_project(
-                    Path::new(&path),
-                    &value(&self.form.check),
-                    (!quick.is_empty()).then_some(&quick),
-                    self.share_hints,
-                    (!cmd.is_empty()).then_some(&cmd),
-                )?;
+                if path.is_empty() {
+                    self.form.path.update(cx, |s, cx| s.focus(w, cx));
+                    anyhow::bail!("Choose a Git repository folder with at least one commit.");
+                }
+                if check.is_empty() {
+                    self.invalid_command = Some(self.form.check.entity_id());
+                    self.form.check.update(cx, |s, cx| s.focus(w, cx));
+                    anyhow::bail!("Enter a full check command, such as cargo test.");
+                }
+                // Use the registration validators to identify the field to correct.
+                for (field, name, command) in [
+                    (&self.form.check, "full check", &check),
+                    (&self.form.quick, "quick check", &quick),
+                ] {
+                    if !command.is_empty()
+                        && let Err(e) = crate::check::checked_args(command, None)
+                    {
+                        self.invalid_command = Some(field.entity_id());
+                        field.update(cx, |s, cx| s.focus(w, cx));
+                        return Err(e.context(format!("Edit the {name} command")));
+                    }
+                }
+                if !cmd.is_empty()
+                    && let Err(e) = crate::launch::validate(&cmd)
+                {
+                    self.invalid_command = Some(self.form.launcher.entity_id());
+                    self.form.launcher.update(cx, |s, cx| s.focus(w, cx));
+                    return Err(e.context("Edit the Try command"));
+                }
+                let project = self
+                    .store
+                    .register_project(
+                        Path::new(&path),
+                        &check,
+                        (!quick.is_empty()).then_some(&quick),
+                        self.share_hints,
+                        (!cmd.is_empty()).then_some(&cmd),
+                    )
+                    .inspect_err(|_| {
+                        self.form.path.update(cx, |s, cx| s.focus(w, cx));
+                    })?;
                 self.project = Some(project.root);
                 self.read();
                 self.go(Screen::Add, w, cx);
                 self.notice = Some(if !quick.is_empty() && project.quick.is_none() {
-                    "Quick and full checks match. Running the full check once.".into()
+                    "Checks match. Only the full check is configured.".into()
                 } else {
                     "Repository connected. Add a task.".into()
                 });
             }
             Screen::Add => {
                 let title = value(&self.form.title);
-                ensure!(
-                    !title.is_empty(),
-                    "Enter a task title before adding it to the queue."
-                );
+                if title.is_empty() {
+                    self.form.title.update(cx, |s, cx| s.focus(w, cx));
+                    anyhow::bail!("Enter a task title before adding it to the queue.");
+                }
                 let prompt = self.form.instructions.read(cx).value().to_string();
                 let parent = value(&self.form.after);
-                let parents = if parent.is_empty() {
-                    Vec::new()
-                } else {
-                    parent.split(',').map(|s|s.trim().trim_start_matches('#').parse::<u64>()
-                        .context("Enter existing task numbers separated by commas or leave it empty.")).collect::<Result<Vec<_>>>()?
-                };
+                let parents = forms::prerequisites(&parent).inspect_err(|_| {
+                    self.dependency = true;
+                    self.form.after.update(cx, |s, cx| s.focus(w, cx));
+                })?;
                 let criteria = self.form.acceptance.read(cx).value().trim().to_string();
                 let steps = self
                     .form
@@ -871,6 +996,15 @@ impl Panel {
         if self.closing {
             return;
         }
+        // A click can beat the next refresh. Never discard the draft for a
+        // destination that has already fallen out of the bounded history.
+        if matches!(cmd, Act::Discard) && matches!(self.pending, Some(Act::Inspect(..))) {
+            self.read();
+            if self.pending.is_none() {
+                cx.notify();
+                return;
+            }
+        }
         let cmd = if let Some(target) = self.pending {
             match cmd {
                 Act::Stay | Act::Home => {
@@ -912,11 +1046,16 @@ impl Panel {
             cmd
         };
         self.error = None;
+        self.invalid_command = None;
         self.review_ui.failed_launch = None;
         self.notice = None;
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            if self.screen == Screen::Repository && self.invalid_command.is_some() {
+                self.reveal_command.set(self.invalid_command);
+            } else {
+                self.scroll.set_offset(point(px(0.), px(0.)));
+            }
         }
         self.read();
         cx.notify();
@@ -987,6 +1126,7 @@ impl Panel {
                 let opening = !matches!(self.screen, Screen::Detail(_));
                 let scrolled = self.scroll.offset().y < px(0.);
                 self.selected_row = Some(index);
+                self.per_page = self.per_page.max(index + 1);
                 if opening {
                     self.go(screen, w, cx);
                     if scrolled || index > 3 {
@@ -1016,6 +1156,8 @@ impl Panel {
             }
             Act::Home if self.screen == Screen::Queue && self.usage.is_some() => self.usage = None,
             Act::Home | Act::CancelForm => self.pop(w, cx),
+            // Dismiss removes the focused button. Return keyboard actions to the panel.
+            Act::Dismiss => w.focus(&self.focus, cx),
             Act::Usage(provider) => {
                 self.usage = (self.usage != Some(provider)).then_some(provider);
             }
@@ -1095,8 +1237,10 @@ impl Panel {
                         "Clear the draft or cancel it before switching repositories."
                     );
                 }
-                self.project = Some(selected.clone());
-                self.reset_route();
+                if self.project.as_ref() != Some(selected) {
+                    self.project = Some(selected.clone());
+                    self.reset_route();
+                }
                 self.repositories = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
@@ -1177,4 +1321,143 @@ fn check_suggestion(path: &Path) -> &'static str {
     .into_iter()
     .find_map(|(file, cmd)| path.join(file).is_file().then_some(cmd))
     .unwrap_or("")
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui::test]
+fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContext) {
+    use gpui::Focusable;
+    let tmp = tempfile::tempdir().unwrap();
+    let rust = tmp
+        .path()
+        .join("fictional workspace with a long repository folder name for rust");
+    let node = tmp.path().join("node");
+    for (folder, marker) in [(&rust, "Cargo.toml"), (&node, "package.json")] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join(marker), "").unwrap();
+    }
+    let store = Store::open(Some(tmp.path().join("queue"))).unwrap();
+    cx.update(init);
+    let mut editor = None;
+    let (_root, cx) = cx.add_window_view(|w, cx| {
+        let panel = cx.new(|cx| Panel::new(store.clone(), false, w, cx));
+        editor = Some(panel.clone());
+        Root::new(panel, w, cx)
+    });
+    let panel = editor.unwrap();
+    cx.simulate_resize(gpui::size(px(320.), px(454.)));
+    let (path, check, quick, launcher) = panel.read_with(cx, |p, _| {
+        (
+            p.form.path.clone(),
+            p.form.check.clone(),
+            p.form.quick.clone(),
+            p.form.launcher.clone(),
+        )
+    });
+    let assert_visible =
+        |cx: &mut gpui::VisualTestContext, field: &Entity<InputState>, error: bool| {
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                assert!(field.focus_handle(cx).is_focused(w));
+            });
+            cx.run_until_parked();
+            let viewport = panel.read_with(cx, |p, _| p.scroll.bounds());
+            let visible = |bounds: gpui::Bounds<gpui::Pixels>| {
+                assert!(
+                    bounds.size.height > px(0.)
+                        && bounds.top() >= viewport.top()
+                        && bounds.bottom() <= viewport.bottom(),
+                    "{bounds:?} outside {viewport:?}"
+                );
+            };
+            visible(field.read_with(cx, |s, _| s.input_bounds()));
+            if error && cfg!(debug_assertions) {
+                visible(cx.debug_bounds("command-error").unwrap());
+            }
+        };
+    cx.update(|w, cx| panel.update(cx, |p, cx| p.go(Screen::Repository, w, cx)));
+    let browse = |cx: &mut gpui::VisualTestContext, folder: Option<&Path>| {
+        cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Browse, w, cx)));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| folder.map(|path| vec![path.to_owned()]));
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| p.form.check.read(cx).value())
+    };
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    assert_visible(cx, &check, false);
+    assert_eq!(browse(cx, None), "cargo test");
+    assert_eq!(browse(cx, Some(&node)), "npm test");
+    assert_eq!(browse(cx, Some(tmp.path())), "");
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+
+    let edit = |cx: &mut gpui::VisualTestContext, field: &Entity<InputState>, value: &str| {
+        cx.update(|w, cx| field.update(cx, |s, cx| s.replace_all(value.to_owned(), w, cx)));
+        cx.run_until_parked();
+    };
+    edit(cx, &path, node.to_str().unwrap());
+    assert!(check.read_with(cx, |s, _| s.value().is_empty()));
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    edit(cx, &quick, "cargo fmt --check");
+    edit(cx, &launcher, "open index.html");
+    edit(cx, &check, "./verify");
+    assert_eq!(browse(cx, Some(&node)), "./verify");
+    // A typed value matching the original guess is still an explicit choice.
+    edit(cx, &check, "npm test");
+    assert_eq!(browse(cx, Some(&rust)), "npm test");
+    assert_eq!(quick.read_with(cx, |s, _| s.value()), "cargo fmt --check");
+    assert_eq!(launcher.read_with(cx, |s, _| s.value()), "open index.html");
+
+    edit(cx, &check, "cargo test && cargo build");
+    cx.simulate_keystrokes("tab tab");
+    assert_visible(cx, &launcher, false);
+    cx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            p.act(Act::ShareHints(true), w, cx);
+            p.act(Act::Save, w, cx);
+            assert!(p.error.as_deref().is_some_and(|e| e.contains("full check")));
+        });
+    });
+    assert_visible(cx, &check, true);
+    assert_eq!(browse(cx, None), "cargo test && cargo build");
+    assert_eq!(path.read_with(cx, |s, _| s.value()), rust.to_str().unwrap());
+    assert!(panel.read_with(cx, |p, _| p.share_hints));
+    assert!(store.read().unwrap().projects.is_empty());
+
+    edit(cx, &check, "cargo test");
+    assert_eq!(path.read_with(cx, |s, _| s.value()), rust.to_str().unwrap());
+    assert!(panel.read_with(cx, |p, _| p.share_hints));
+    cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::ShareHints(false), w, cx)));
+    assert!(!panel.read_with(cx, |p, _| p.share_hints));
+
+    cx.simulate_resize(gpui::size(px(396.), px(454.)));
+    for (field, correction) in [
+        (&quick, "cargo fmt --check"),
+        (&launcher, "open index.html"),
+    ] {
+        edit(cx, field, "unclosed '");
+        cx.simulate_keystrokes("cmd-enter");
+        assert_visible(cx, field, true);
+        edit(cx, field, correction);
+        assert_visible(cx, field, false);
+        assert!(panel.read_with(cx, |p, _| p.error.is_none()));
+    }
+    cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::ShareHints(true), w, cx)));
+
+    // A late reply from an abandoned draft must not populate its replacement.
+    cx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            p.act(Act::Browse, w, cx);
+            p.act(Act::CancelForm, w, cx);
+            p.act(Act::Discard, w, cx);
+            p.go(Screen::Repository, w, cx);
+        });
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![node.clone()]));
+    cx.run_until_parked();
+    assert!(!panel.read_with(cx, |p, _| p.share_hints));
+    assert!(path.read_with(cx, |s, _| s.value().is_empty()));
+    assert!(check.read_with(cx, |s, _| s.value().is_empty()));
+    assert_eq!(browse(cx, Some(&rust)), "cargo test");
+    assert!(store.read().unwrap().projects.is_empty());
 }
