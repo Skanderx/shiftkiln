@@ -89,15 +89,16 @@ impl Panel {
         .text_size(px(if compact { 13. } else { 14. }))
         .border_color(rgb(FIELD))
         .when(self.ready_to_resume(), |s| {
-            s.bg(rgb(TEAL))
+            s.bg(rgb(BLUE))
                 .text_color(rgb(WHITE))
-                .border_color(rgb(TEAL))
-                .hover(|s| s.bg(rgb(0x085846)))
-                .active(|s| s.bg(rgb(0x104639)))
+                .border_color(rgb(BLUE))
+                .shadow(lip(BLUE_EDGE, 3.))
+                .hover(|s| s.bg(rgb(0x104ba8)))
+                .active(|s| s.bg(rgb(BLUE_EDGE)).shadow(lip(BLUE_EDGE, 1.)))
                 .focus_visible(|s| {
                     s.bg(rgb(FOCUS))
                         .text_color(rgb(WHITE))
-                        .border_color(rgb(FOCUS))
+                        .border_color(rgb(ACCENT))
                 })
         })
         .when(width >= 450., |s| {
@@ -119,10 +120,8 @@ impl Panel {
                     s.child(
                         row()
                             .gap(px(9.))
-                            .child(mark(if compact { 26. } else { 31. }, RUST))
-                            .when(!compact, |s| {
-                                s.child(bold("Shiftkiln", 22., INK).font_family("Georgia"))
-                            }),
+                            .child(print::mark(if compact { 28. } else { 35. }))
+                            .when(!compact, |s| s.child(display_title("Shiftkiln", 22., INK))),
                     )
                 })
                 .child(row().gap(px(if compact { 1. } else { 5. })).children(
@@ -152,7 +151,7 @@ impl Panel {
             .bg(rgb(WHITE))
             .items_center()
             .child(bar)
-            .child(line())
+            .child(div().w_full().h(px(3.)).bg(rgb(0xc4d0db)))
     }
 
     fn welcome(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -166,7 +165,7 @@ impl Panel {
         let intro = col()
             .flex_1()
             .gap(px(12.))
-            .child(bold(title, if narrow { 27. } else { 35. }, WHITE).font_family("Georgia"))
+            .child(display_title(title, if narrow { 27. } else { 35. }, WHITE))
             .child(label(description, 15., MIST).max_w(px(450.)))
             .child(
                 row().pt(px(5.)).child(
@@ -179,9 +178,10 @@ impl Panel {
                     .min_h(px(42.))
                     .px(px(16.))
                     .bg(rgb(ACCENT))
-                    .hover(|s| s.bg(rgb(0xffc48e)))
-                    .active(|s| s.bg(rgb(0xf4a064)))
-                    .focus_visible(|s| s.border_color(rgb(WHITE)).bg(rgb(0xffd0a4)))
+                    .shadow(lip(HONEY, 3.))
+                    .hover(|s| s.bg(rgb(0xffde7f)))
+                    .active(|s| s.bg(rgb(0xf7b528)).shadow(lip(HONEY, 1.)))
+                    .focus_visible(|s| s.border_color(rgb(FOCUS)).bg(rgb(ACCENT)))
                     .child(icon(FOLDER, 17., INK))
                     .child("Connect repository"),
                 ),
@@ -228,7 +228,25 @@ impl Panel {
                     .items_start()
                     .gap(px(11.))
                     .when(!narrow, |s| s.flex_1())
-                    .child(eyebrow(n, RUST).pt(px(2.)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .mt(px(5.))
+                            .w(px(34.))
+                            .h(px(30.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(match n {
+                                "01" => BLUE,
+                                "02" => RUST,
+                                _ => TEAL,
+                            }))
+                            .shadow(lip(INK, 3.))
+                            .child(eyebrow(n, WHITE)),
+                    )
                     .child(
                         col()
                             .flex_1()
@@ -239,7 +257,11 @@ impl Panel {
             }));
         col()
             .gap(px(if narrow { 18. } else { 30. }))
-            .child(hero.rounded(px(14.)).bg(rgb(NIGHT)))
+            .child(
+                hero.rounded(px(10.))
+                    .bg(rgb(NIGHT))
+                    .shadow(lip(0x0a1934, 5.)),
+            )
             .child(journey)
             .child(
                 col()
@@ -765,7 +787,7 @@ impl Panel {
             .p(px(20.))
             .bg(rgb(NIGHT))
             .child(print::workshop((width - 60.).min(310.), Mode::Offline))
-            .child(bold("Finishing this step", 24., WHITE).font_family("Georgia"))
+            .child(display_title("Finishing this step", 24., WHITE))
             .child(label(detail, 15., MIST))
             .child(label(
                 "Shiftkiln will close before the next step.",

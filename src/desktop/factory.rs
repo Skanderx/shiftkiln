@@ -319,7 +319,7 @@ impl Panel {
             .rounded(px(12.))
             .p(px(18.))
             .child(eyebrow(format!("OPEN FACTORY   /   {status}"), MINT))
-            .child(bold(title.to_owned(), 24., WHITE).font_family("Georgia"));
+            .child(display_title(title.to_owned(), 24., WHITE));
         if let Some(f) = &page.definition {
             header = header.child(label(
                 format!(

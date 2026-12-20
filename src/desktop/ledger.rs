@@ -526,7 +526,7 @@ impl Panel {
                     },
                 ))
                 .child(if width < 480. {
-                    bold(t.title.clone(), 22., INK).font_family("Georgia")
+                    display_title(t.title.clone(), 22., INK)
                 } else {
                     heading(t.title.clone())
                 })

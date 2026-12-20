@@ -8,25 +8,55 @@ use gpui_base::{
     input::{IndentInline, InputState, OutdentInline, TextareaState},
 };
 
-// Warm paper, dark printer's ink and a single high-contrast action glaze.
-pub const PAPER: u32 = 0xf8f5ee;
+// Pale baseplate, dark enamel and moulded controls. Reserve the hot colours for status.
+pub const PAPER: u32 = 0xf4f4ec;
 pub const WHITE: u32 = 0xfffefa;
-pub const INK: u32 = 0x1a2928;
-pub const MUTED: u32 = 0x56605c;
-pub const LINE: u32 = 0xdedbd0;
-pub const FIELD: u32 = 0x7c847c;
-pub const TINT: u32 = 0xdeeee7;
-pub const TEAL: u32 = 0x006153;
-pub const ACCENT: u32 = 0xffaa63;
-pub const AMBER: u32 = 0x893b0e;
-pub const WARM: u32 = 0xffe9ce;
-pub const RED: u32 = 0x982e24;
-pub const WARN: u32 = 0xffe7e0;
-pub const NIGHT: u32 = 0x163839;
-pub const MIST: u32 = 0xc8ded5;
-pub const MINT: u32 = 0x8ee0c1;
-pub const RUST: u32 = 0xae410e;
-pub const FOCUS: u32 = 0x1563ab;
+pub const INK: u32 = 0x142844;
+pub const MUTED: u32 = 0x4c5f75;
+pub const LINE: u32 = 0xd5dce3;
+pub const FIELD: u32 = 0x73859e;
+pub const TINT: u32 = 0xdeefe9;
+pub const TEAL: u32 = 0x006250;
+pub const ACCENT: u32 = 0xffce48;
+pub const AMBER: u32 = 0x843800;
+pub const WARM: u32 = 0xffedbb;
+pub const RED: u32 = 0x9e2825;
+pub const WARN: u32 = 0xffe8e2;
+pub const NIGHT: u32 = 0x142849;
+pub const MIST: u32 = 0xd4e4ff;
+pub const MINT: u32 = 0x74e4ca;
+pub const RUST: u32 = 0xb53d23;
+pub const FOCUS: u32 = 0x174da2;
+
+pub const BLUE: u32 = 0x1658ba;
+pub const BLUE_EDGE: u32 = 0x0c3889;
+pub const HONEY: u32 = 0xc87a0e;
+
+// Paint the lip below the face. Pressing a control changes the relief, never
+// the layout or the size of its hit target.
+pub fn lip(ink: u32, depth: f32) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow::new(px(0.), px(depth), rgb(ink).into())]
+}
+
+// Studs live in the reserved space above the active tab. They are decorative,
+// have no focus handles, and never displace the control's name.
+fn tab_studs() -> Div {
+    row()
+        .absolute()
+        .top(px(-5.))
+        .left(gpui::relative(0.5))
+        .ml(px(-15.))
+        .gap(px(8.))
+        .children((0..2).map(|_| {
+            div()
+                .w(px(11.))
+                .h(px(5.))
+                .rounded_t(px(2.))
+                .bg(rgb(0xf7a923))
+                .border_t_2()
+                .border_color(rgb(0xffdf72))
+        }))
+}
 
 pub fn col() -> Div {
     div().flex().flex_col().min_w_0()
@@ -47,10 +77,13 @@ pub fn label(t: impl Into<SharedString>, size: f32, color: u32) -> Div {
 pub fn bold(t: impl Into<SharedString>, size: f32, color: u32) -> Div {
     label(t, size, color).font_weight(FontWeight::SEMIBOLD)
 }
+pub fn display_title(t: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    label(t, size, color)
+        .font_family("Avenir Next")
+        .font_weight(FontWeight::BOLD)
+}
 pub fn heading(t: impl Into<SharedString>) -> Div {
-    bold(t, 29., INK)
-        .font_family("Georgia")
-        .line_height(px(36.))
+    display_title(t, 29., INK).line_height(px(36.))
 }
 pub fn hint(t: impl Into<SharedString>) -> Div {
     label(t, 14., MUTED)
@@ -93,7 +126,7 @@ pub fn button(
         .px(px(12.))
         .py(px(6.))
         .gap(px(7.))
-        .rounded(px(7.))
+        .rounded(px(5.))
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(INK))
@@ -114,14 +147,15 @@ pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pane
     button(id, name, act, cx)
         .min_h(px(40.))
         .px(px(15.))
-        .bg(rgb(TEAL))
+        .bg(rgb(BLUE))
+        .shadow(lip(BLUE_EDGE, 3.))
         .text_color(rgb(WHITE))
         .font_weight(FontWeight::SEMIBOLD)
-        .hover(|s| s.bg(rgb(0x085846)))
-        .active(|s| s.bg(rgb(0x104639)))
+        .hover(|s| s.bg(rgb(0x104ba8)))
+        .active(|s| s.bg(rgb(BLUE_EDGE)).shadow(lip(BLUE_EDGE, 1.)))
         .focus_visible(|s| {
-            s.bg(rgb(0x154d8d))
-                .border_color(rgb(0x154d8d))
+            s.bg(rgb(BLUE_EDGE))
+                .border_color(rgb(ACCENT))
                 .text_color(rgb(WHITE))
         })
         .child(name)
@@ -130,6 +164,8 @@ pub fn secondary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pa
     button(id, name, act, cx)
         .bg(rgb(WHITE))
         .border_color(rgb(FIELD))
+        .shadow(lip(0x98a9bd, 2.))
+        .active(|s| s.shadow(lip(FIELD, 0.)))
         .child(name)
 }
 // Selected controls also need explicit AccessKit state. Button::selected
@@ -143,7 +179,7 @@ pub fn nav(
     act: Act,
     cx: &Context<Panel>,
 ) -> Button {
-    let ink = if active { TEAL } else { MUTED };
+    let ink = if active { INK } else { MUTED };
     button(id, name, act, cx)
         .selected(active)
         .aria_toggled(active.into())
@@ -153,7 +189,14 @@ pub fn nav(
         .text_size(px(if compact { 13. } else { 14. }))
         .text_color(rgb(ink))
         .when(active, |s| {
-            s.bg(rgb(TINT)).font_weight(FontWeight::SEMIBOLD)
+            s.bg(rgb(ACCENT))
+                .text_color(rgb(INK))
+                .shadow(lip(HONEY, 3.))
+                .font_weight(FontWeight::BOLD)
+                .hover(|s| s.bg(rgb(0xffd85f)))
+                .active(|s| s.bg(rgb(0xf6b634)).shadow(lip(HONEY, 1.)))
+                .focus_visible(|s| s.border_color(rgb(FOCUS)))
+                .child(tab_studs())
         })
         .when(!compact, |s| s.child(icon(path, 17., ink)))
         .child(name)
@@ -171,6 +214,8 @@ pub fn choice(
         .aria_toggled(active.into())
         .border_color(rgb(if active { TEAL } else { FIELD }))
         .bg(rgb(if active { TINT } else { WHITE }))
+        .shadow(lip(if active { TEAL } else { 0xa4b2c3 }, 2.))
+        .active(|s| s.shadow(lip(FIELD, 0.)))
         .when(active, |s| {
             s.text_color(rgb(TEAL))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -199,7 +244,7 @@ impl RenderOnce for FieldFrame {
             .text_size(px(15.))
             .line_height(px(22.))
             .border_1()
-            .rounded(px(7.))
+            .rounded(px(5.))
             .border_color(rgb(FIELD))
             .when(handle.is_focused(window), |s| {
                 s.border_color(rgb(FOCUS)).bg(rgb(0xf3f9ff))
@@ -270,10 +315,53 @@ pub fn icon(path: &'static str, d: f32, color: u32) -> Svg {
         .flex_none()
         .text_color(rgb(color))
 }
-pub fn mark(d: f32, ink: u32) -> Svg {
-    svg()
-        .data(include_bytes!("../../assets/mark.svg"))
-        .size(px(d))
-        .flex_none()
-        .text_color(rgb(ink))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(value: u32) -> f32 {
+        let channel = |shift: u32| {
+            let v = ((value >> shift) & 255) as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(ink: u32, face: u32) -> f32 {
+        let (a, b) = (luminance(ink), luminance(face));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn focus_borders_contrast_with_brick_faces() {
+        for (border, face) in [(FOCUS, ACCENT), (ACCENT, BLUE_EDGE), (ACCENT, FOCUS)] {
+            let ratio = contrast(border, face);
+            assert!(ratio >= 3., "{border:06x} on {face:06x}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn labels_stay_legible_on_brick_faces() {
+        for (ink, face) in [
+            (WHITE, BLUE),
+            (WHITE, BLUE_EDGE),
+            (INK, ACCENT),
+            (INK, PAPER),
+            (MUTED, WHITE),
+            (MUTED, PAPER),
+            (TEAL, TINT),
+            (AMBER, WARM),
+            (RED, WARN),
+            (RUST, PAPER),
+            (ACCENT, NIGHT),
+            (MIST, NIGHT),
+        ] {
+            let ratio = contrast(ink, face);
+            assert!(ratio >= 4.5, "{ink:06x} on {face:06x}: {ratio}");
+        }
+    }
 }

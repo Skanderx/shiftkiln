@@ -74,9 +74,9 @@ fn strip(
     dark: bool,
 ) -> Div {
     let (off, on, ink, dim, stroke) = if dark {
-        (0x446060, MINT, WHITE, MIST, NIGHT)
+        (0x405779, MINT, WHITE, MIST, NIGHT)
     } else {
-        (0xd9d9cc, TEAL, INK, MUTED, PAPER)
+        (0xd8dee4, TEAL, INK, MUTED, PAPER)
     };
     let mut bar = div().relative().w_full().h(px(14.)).bg(rgb(off));
     if let Some(schedule) = schedule {
@@ -92,6 +92,25 @@ fn strip(
         }
     } else {
         bar = bar.bg(rgb(on));
+    }
+    // One low-relief stud per hour. Exact boundaries and the reset marks
+    // are drawn last, above the studs, even for fractional-hour schedules.
+    for i in 0..24 {
+        bar = bar.child(
+            div()
+                .absolute()
+                .left(relative((i as f32 + 0.5) / 24.))
+                .ml(px(-2.))
+                .top(px(4.))
+                .size(px(4.))
+                .rounded_full()
+                .bg(gpui::rgba(0xffffff38))
+                .shadow(vec![gpui::BoxShadow::new(
+                    px(0.),
+                    px(1.),
+                    gpui::rgba(0x0e294633).into(),
+                )]),
+        );
     }
     for i in 1..24 {
         bar = bar.child(
@@ -352,8 +371,8 @@ impl Panel {
             .w_full()
             .px(px(7.))
             .py(px(6.))
-            .hover(|s| s.bg(rgb(0x214646)))
-            .active(|s| s.bg(rgb(0x2d5151)))
+            .hover(|s| s.bg(rgb(0x203b64)))
+            .active(|s| s.bg(rgb(0x2a4978)))
             .focus_visible(|s| s.bg(rgb(NIGHT)).border_color(rgb(ACCENT)))
             .child(
                 col()
@@ -416,9 +435,11 @@ impl Panel {
         let state = col()
             .flex_1()
             .gap(px(4.))
-            .child(
-                bold(title.clone(), if stacked { 21. } else { 26. }, WHITE).font_family("Georgia"),
-            )
+            .child(display_title(
+                title.clone(),
+                if stacked { 21. } else { 26. },
+                WHITE,
+            ))
             .child(label(
                 detail.clone(),
                 if stacked { 13. } else { 14. },
@@ -458,7 +479,7 @@ impl Panel {
         };
         col()
             .w_full()
-            .child(top.bg(rgb(NIGHT)).rounded_t(px(13.)))
+            .child(top.bg(rgb(NIGHT)).rounded_t(px(10.)))
             .child(self.usage_bar(width, cx))
     }
 

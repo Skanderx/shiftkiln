@@ -1,4 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="currentColor">
-  <path d="M3 10 20 1l17 9-17 9zM3 15l7-3.7 10 5.3 10-5.3 7 3.7-17 9z" fill-rule="evenodd"/>
-  <path d="M3 19.8 20 29l17-9.2v6.1l-17 9.2-17-9.2z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 80 80">
+  <title>Shiftkiln</title>
+  <path fill="#113c88" d="M3 63h56l18-10v10L59 74H3Z"/>
+  <path fill="#408dff" d="M3 63h56v10H3Z"/>
+  <path fill="#97d4ff" d="m3 63 18-10h56L59 64H3Z"/>
+  <path fill="#b63820" d="M6 25h50l18-11v39L56 63H6Z"/>
+  <path fill="#f65b2e" d="M6 25h50v38H6Z"/>
+  <path fill="#ffac46" d="m6 25 18-11h50L56 25Z"/>
+  <path fill="#ffce55" d="M6 25h50v3H6Z"/>
+  <path fill="#ffd478" d="M13 63V42h6v-7h24v7h6v21Z"/>
+  <path fill="#142849" d="M18 63V46h6v-6h14v6h6v17Z"/>
+  <path fill="#ff7924" d="M22 63V52h5v4h2V45h5v5h3v6h3v7Z"/>
+  <path fill="#ffdf56" d="M28 63v-6h3v-4h3v5h2v5Z"/>
+  <path fill="#e67c0d" d="M26 8h15v6c0 4-15 4-15 0zm23 0h15v6c0 4-15 4-15 0Z"/>
+  <ellipse fill="#ffda58" cx="33.5" cy="8" rx="7.5" ry="3.4"/>
+  <ellipse fill="#ffda58" cx="56.5" cy="8" rx="7.5" ry="3.4"/>
+  <path fill="#ef8c13" d="M15 15h15v6c0 4-15 4-15 0zm23 0h15v6c0 4-15 4-15 0Z"/>
+  <ellipse fill="#ffe27a" cx="22.5" cy="15" rx="7.5" ry="3.4"/>
+  <ellipse fill="#ffe27a" cx="45.5" cy="15" rx="7.5" ry="3.4"/>
 </svg>
