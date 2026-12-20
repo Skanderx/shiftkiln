@@ -1090,7 +1090,13 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ensure!(ui.require(("guide-step", 1_u64))?.checked() == Some(true));
     ui.click("save-guide")?;
     ui.click("report")?;
+    // Empty feedback must leave the description ready for keyboard recovery.
+    ui.click("save")?;
+    ensure!(store.read()?.task(1)?.human.status() == HumanStatus::Pending);
     ui.insert("The left end slips as soon as I rotate the paper.")?;
+    ui.click(("failed-step", 1_u64))?;
+    ensure!(ui.require(("failed-step", 1_u64))?.checked() == Some(true));
+    ui.click(("failed-step", 2_u64))?;
     ui.shot("report")?;
     // HeadlessAppContext uses an in-memory test clipboard, never the Mac's.
     let png = fs::read(out.join("try.png"))?;
@@ -1124,9 +1130,26 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     ui.reach("queue-fix")?;
     ensure!(ui.require("queue-fix")?.disabled() == Some(true));
     ui.shot("fix-provider-changed")?;
+    // Recover from the changed destination and remove the private copy.
     ui.reach("edit-draft")?;
     ui.click("edit-draft")?;
+    ui.click("clear-screenshot")?;
+    ui.absent("clear-screenshot")?;
+    ensure!(store.read()?.task(1)?.human.has_screenshot());
+    ui.key("cmd-enter")?;
+    let revised = store.read()?;
+    let preview = revised.task(1)?.fix_preview()?;
+    ensure!(revised.tasks.len() == 1 && !preview.has_screenshot);
+    ensure!(preview.implementer == Provider::Codex && preview.failed_step == 2);
+    ensure!(preview.prompt == draft.task(1)?.fix_preview()?.prompt);
+    ui.absent("show-image")?;
+
+    // Keep the confirmation check below meaningful with a local image present.
+    ui.reach("edit-draft")?;
+    ui.click("edit-draft")?;
+    ui.click("paste-screenshot")?;
     ui.click("save")?;
+    ensure!(store.read()?.task(1)?.human.has_screenshot());
     ui.reach("queue-fix")?;
     ui.click("queue-fix")?;
     let confirmed = store.read()?;
