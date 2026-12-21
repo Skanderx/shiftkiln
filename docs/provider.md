@@ -67,6 +67,8 @@ Agent reports retain up to 16,384 characters locally with a visible notice if sh
 
 With two distinct commands the order is quick check, independent review, full check and commit. A rejected draft skips the full suite. A failing suite requires fresh checks and fresh approval after edits. With one command the order stays check, review and commit. A combined base always gets its separate integration check before implementation.
 
+For a slow suite, build once and enumerate the expected tests. Try a previous failure or a newly added test early. Fill spare capacity with other cases. Confirm a parallel failure on an idle device before spending a repair. Include the early cases in the final evidence and account for every expected identity. Use exit 75 if a device, timeout or incomplete report prevents a verdict. Never accept a partial run or reuse old results across changed trees. The project script owns this scheduling.
+
 A successful exit is required. Reserve exit code `75` for a temporary failure such as a busy test host. A timeout, signal or temporary failure holds the step with its edits intact. Inspect partial failures too. Retrying the same step rechecks the tree and preserves earlier successful steps. A note starts a new implementation. The worker never treats model output as a passing test.
 
 The host provides `SHIFTKILN_IMPLEMENTATION_MS` when it measured implementation for this candidate. A runner can use that duration to keep first feedback short. The full command also receives `SHIFTKILN_QUICK_PASSED=1` if this exact tree passed the separate quick check. A standalone full or integration check must be self-contained. A split runner must cover every required test across the pair, including when the duration is absent.

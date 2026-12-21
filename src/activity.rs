@@ -56,6 +56,57 @@ pub struct Providers {
     pub claude: SessionStats,
 }
 
+/// Outcomes are worker decisions. A requested change is not a confirmed bug,
+/// and a timeout or a question supplies no verdict about the code.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Verdicts {
+    pub passed: usize,
+    pub changes_requested: usize,
+    pub no_verdict: usize,
+}
+
+impl Verdicts {
+    fn record(&mut self, outcome: StepOutcome) {
+        match outcome {
+            StepOutcome::Passed => self.passed += 1,
+            StepOutcome::Revision | StepOutcome::RevisionLimit => self.changes_requested += 1,
+            _ => self.no_verdict += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VerificationStats {
+    pub quick: Verdicts,
+    pub review: Verdicts,
+    pub full: Verdicts,
+}
+
+impl VerificationStats {
+    pub fn description(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut other = 0;
+        for (label, verdicts) in [
+            ("Quick", &self.quick),
+            ("Review", &self.review),
+            ("Full", &self.full),
+        ] {
+            let total = verdicts.passed + verdicts.changes_requested;
+            if total > 0 {
+                parts.push(format!("{label} {}/{total}", verdicts.changes_requested));
+            }
+            other += verdicts.no_verdict;
+        }
+        if parts.is_empty() {
+            return (other > 0).then(|| format!("No verdict yet · {other} incomplete"));
+        }
+        if other > 0 {
+            parts.push(format!("{other} without a verdict"));
+        }
+        Some(format!("Changes requested · {}", parts.join(" · ")))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub steps: usize,
@@ -81,6 +132,8 @@ pub struct Stats {
     pub full_check_ms: u64,
     #[serde(default)]
     pub integration_ms: u64,
+    #[serde(default)]
+    pub verification: VerificationStats,
     pub providers: Providers,
 }
 
@@ -134,6 +187,12 @@ impl Stats {
             StepOutcome::Failed => stats.failures += 1,
             StepOutcome::Interrupted => stats.interruptions += 1,
             StepOutcome::Passed => {}
+        }
+        match event.phase {
+            Phase::QuickCheck => stats.verification.quick.record(event.outcome),
+            Phase::Review => stats.verification.review.record(event.outcome),
+            Phase::Check => stats.verification.full.record(event.outcome),
+            _ => {}
         }
         let stage = match event.phase {
             Phase::Implement => Some(&mut stats.implementation_ms),

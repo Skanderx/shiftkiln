@@ -83,32 +83,12 @@ fn session_tokens(s: &crate::SessionStats) -> String {
 }
 
 fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
-    let mut phases = [
-        Phase::Prepare,
-        Phase::Integration,
-        Phase::Implement,
-        Phase::QuickCheck,
-        Phase::Check,
-        Phase::Review,
-        Phase::Commit,
-    ];
-    if t.review_first() {
-        phases.swap(4, 5);
-    }
+    // One stage while the owner waits. The exact action remains visible
+    // and keeps its own log, timing and retry command.
+    let stage = t.phase.stage();
     let mut rail = row().gap(px(5.));
-    let mut index = 0;
-    let mut total = 0;
-    for phase in phases {
-        if phase == Phase::QuickCheck && t.project.quick.is_none()
-            || phase == Phase::Integration && t.also_after.is_empty()
-        {
-            continue;
-        }
-        total += 1;
-        let current = phase == t.phase && !matches!(t.status, Status::Done | Status::Cancelled);
-        if current {
-            index = total;
-        }
+    for item in crate::Stage::ALL {
+        let current = item == stage && !matches!(t.status, Status::Done | Status::Cancelled);
         let ink = if current {
             if t.status == Status::Held {
                 AMBER
@@ -132,23 +112,22 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
                 .flex_1()
                 .gap(px(5.))
                 .child(div().h(px(5.)).w_full().bg(rgb(fill)).rounded(px(1.5)))
-                .when(!compact, |s| s.child(label(phase.label(), 12., ink))),
+                .when(!compact, |s| s.child(label(item.label(), 12., ink))),
         );
     }
-    let status = if t.status == Status::Done {
-        "Committed".into()
-    } else if t.status == Status::Cancelled {
-        format!("Cancelled during {}", t.phase.label())
-    } else if t.status == Status::Held {
-        format!("Held  ·  Step {index} of {total}  ·  {}", t.phase.label())
-    } else {
-        format!("{}  ·  Step {index} of {total}", t.phase.label())
+    let step = t.phase.step_label();
+    let status = match t.status {
+        Status::Done => "Committed".into(),
+        Status::Cancelled => format!("Cancelled during {step}"),
+        Status::Held => format!("Held · {step}"),
+        Status::Queued if step != stage.label() => format!("{} · {step}", stage.label()),
+        Status::Queued => step.into(),
     };
     col().gap(px(8.)).child(bold(status, 14., INK)).child(rail)
 }
 
 impl Panel {
-    fn activity_summary(&self, width: f32) -> Div {
+    fn activity_summary(&self, width: f32, cx: &Context<Self>) -> Div {
         let stats = self.state.stats(None);
         let compact = width < 530.;
         let elapsed = duration(stats.elapsed_ms / 1000);
@@ -170,7 +149,31 @@ impl Panel {
                     .child(eyebrow(total, TEAL)),
             )
             .child(hint(sentence));
-        if stats.checks > 0 {
+        if let Some(verdicts) = stats.verification.description() {
+            report = report.child(small(verdicts));
+        }
+        if compact {
+            let open = self.show_breakdown;
+            let title = if open {
+                "Hide timing and usage"
+            } else {
+                "Show timing and usage"
+            };
+            report = report.child(
+                row().child(
+                    button("activity-breakdown", title, Act::ToggleBreakdown, cx)
+                        .aria_expanded(open)
+                        .px(px(4.))
+                        .text_color(rgb(TEAL))
+                        .child(icon(if open { UP } else { DOWN }, 14., TEAL))
+                        .child(title),
+                ),
+            );
+            if !open {
+                return report;
+            }
+        }
+        if stats.checks > 0 || stats.review_ms > 0 {
             let time = |ms| {
                 if ms > 0 && ms < 1000 {
                     format!("{ms} ms")
@@ -327,7 +330,7 @@ impl Panel {
         }
         let mut body = col()
             .gap(px(if width < 530. { 10. } else { 16. }))
-            .when(!split, |s| s.child(self.activity_summary(width)))
+            .when(!split, |s| s.child(self.activity_summary(width, cx)))
             .child(if split {
                 section("Activity")
             } else if width < 530. {
@@ -349,7 +352,7 @@ impl Panel {
             let name = format!(
                 "Open task #{} {title}. {}. {status}. {elapsed}. {context}. {}",
                 e.id,
-                e.phase.label(),
+                e.phase.step_label(),
                 e.message
             );
             let start = prior != Some(e.id);
@@ -394,7 +397,7 @@ impl Panel {
                                 row()
                                     .flex_wrap()
                                     .gap_x(px(8.))
-                                    .child(bold(e.phase.label(), 14., INK))
+                                    .child(bold(e.phase.step_label(), 14., INK))
                                     .child(label(status, 13., ink)),
                             )
                             .child(small(replies::preview(&e.message)).truncate())
@@ -568,7 +571,7 @@ impl Panel {
             {
                 let reason = limit.map_or_else(
                     || "Revision limit reached".to_owned(),
-                    |e| format!("{} · Revision limit reached", e.phase.label()),
+                    |e| format!("{} · Revision limit reached", e.phase.step_label()),
                 );
                 // Match the Previous findings prompt in harness.rs without
                 // shortening the report displayed below the actions.
@@ -679,7 +682,7 @@ impl Panel {
             let e = &events[i];
             let (status, _, ink) = outcome(e, &events[..i]);
             let (elapsed, context) = activity_timing(e);
-            let title = format!("Selected step · #{id} · {}", e.phase.label());
+            let title = format!("Selected step · #{id} · {}", e.phase.step_label());
             let result = format!("{status} · {elapsed}");
             body = body.child(
                 col()
@@ -712,7 +715,7 @@ impl Panel {
                 .gap(px(6.))
                 .child(eyebrow(
                     if recovering {
-                        format!("#{id}  ·  {state}  ·  {}", t.phase.label())
+                        format!("#{id}  ·  {state}  ·  {}", t.phase.step_label())
                     } else {
                         format!("#{id}  ·  {state}  ·  {}", t.project.name())
                     },
@@ -908,7 +911,7 @@ impl Panel {
                                 .flex_wrap()
                                 .gap(px(7.))
                                 .child(icon(glyph, 15., ink))
-                                .child(bold(e.phase.label(), 14., INK))
+                                .child(bold(e.phase.step_label(), 14., INK))
                                 .child(label(result, 13., ink)),
                         )
                         .child(small(format!("{context} · {elapsed}"))),

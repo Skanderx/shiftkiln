@@ -180,7 +180,7 @@ pub(super) fn proof(store: &Store, json: bool, id: u64) -> Result<()> {
     emit(
         json,
         &json!({"id":id,"tree":t.tree,"base":t.base,"commit":t.commit,"attempt":t.attempts,
-        "checks":checks,"last_check":s.last_local_check(t),"logs":store.logs(id),"missing":gaps,"alert":t.repeated_failure(),
+        "stage":t.phase.stage(),"phase":t.phase,"checks":checks,"last_check":s.last_local_check(t),"logs":store.logs(id),"missing":gaps,"alert":t.repeated_failure(),
         "review":t.review,"review_focus":t.review_focus(),"guide":guide,"implementation_ms":v.implementation_ms,
         "quick_ms":v.quick_ms,"full_ms":v.full_ms,"human_review":t.finished_commit().ok().map(|_| t.human.status())}),
         lines.join("\n"),

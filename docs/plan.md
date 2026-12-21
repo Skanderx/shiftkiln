@@ -51,6 +51,8 @@ The [shared review model](../src/review.rs) and [launcher](../src/launch.rs) kee
 
 A project can register a cheap first command and a separate full command. Preserve independent review and the entire suite on every accepted tree. Run the cheap check first and move the full suite behind approval. When either a check or reviewer requests a change, start a fresh verification record for the next tree. An incomplete check holds the current step. Measure per-phase duration, repair count and repeat failures with the same input instead of estimating from model responses.
 
+Show one Verify stage while keeping exact step names, outcomes and retries. Count change requests separately from missing verdicts. Keep the quick command optional. An expensive suite can use earlier failures and changed cases to choose what runs first. Confirm parallel failures in isolation and require complete coverage for a pass. A test that passed on the same product can count once unless a reliability requirement explicitly calls for repetition. Missing results hold verification for inspection.
+
 [Needs you](human-review.md) ranks decisions by distinct downstream tasks, with older decisions first on ties. A local main history match can set aside optional reviews. Acceptance, integration, retry and publication always require separate decisions. [Regression drafts](open-factory.md#save-a-regression-draft) preserve a starting point without running a model. The [read-only planner](agent-cli.md#plan-independent-work-first) and audit use the same quota, prerequisite and resource policies as the worker.
 
 ## Two-provider acceptance criteria

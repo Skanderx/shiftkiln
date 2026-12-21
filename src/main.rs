@@ -234,7 +234,7 @@ fn summary(t: &Task, s: &State) -> serde_json::Value {
         "implementer":t.implementer,"reviewer":REVIEWER,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
         "human_review":(t.status == Status::Done).then(||t.human.status()),
         "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
-        "phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+        "stage":t.phase.stage(),"phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
 
 fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
@@ -290,7 +290,7 @@ fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
             t.title
         ));
         let mut item = json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
-            "title":t.title,"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
+            "title":t.title,"stage":t.phase.stage(),"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
             "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)});
         if let Some(graph) = &graph {
             let info = s.explain(t, at, graph);
@@ -672,6 +672,9 @@ fn execute(cli: Cli) -> Result<()> {
                     stats.limits, stats.failures, stats.interruptions
                 ),
             ];
+            if let Some(verdicts) = stats.verification.description() {
+                lines.push(verdicts);
+            }
             for (label, p) in [
                 ("Claude", &stats.providers.claude),
                 ("Codex", &stats.providers.codex),
@@ -713,7 +716,7 @@ fn execute(cli: Cli) -> Result<()> {
                 lines.push(format!(
                     "#{}  {state:<10} {:<12} {} implements · {} · {}{wait}{human}",
                     t.id,
-                    t.phase.label(),
+                    t.phase.step_label(),
                     t.implementer.label(),
                     t.project.name(),
                     t.title
@@ -743,7 +746,7 @@ fn execute(cli: Cli) -> Result<()> {
                 ),
                 format!(
                     "{} · {} implementation {}",
-                    t.phase.label(),
+                    t.phase.step_label(),
                     t.attempts,
                     if t.attempts == 1 { "call" } else { "calls" }
                 ),
@@ -827,7 +830,7 @@ fn execute(cli: Cli) -> Result<()> {
                 lines.push(format!(
                     "{}  {}  {}s  {}",
                     local_time(e.at),
-                    e.phase.label(),
+                    e.phase.step_label(),
                     e.seconds,
                     e.message
                 ))
@@ -837,6 +840,7 @@ fn execute(cli: Cli) -> Result<()> {
             if let Some(fields) = task.as_object_mut() {
                 fields.remove("local_failure");
                 fields.remove("human");
+                fields.insert("stage".into(), json!(t.phase.stage()));
                 fields.insert(
                     "factory".into(),
                     json!(t.factory.as_ref().map(|f| f.summary())),

@@ -99,9 +99,11 @@ Check each step and choose **Accept**, or select **Needs a fix** to describe a p
 
 ## Keep verification light
 
-Pick a quick check that catches likely mistakes in seconds. Reserve simulator runs, release builds and broad suites for the full check. Claude has file tools only. Codex implementers can run targeted probes and are asked to leave registered checks to the host. A summary from an agent cannot substitute for a check.
+The progress bar has four stages, **Prepare → Implement → Verify → Commit**. During Verify, open the task to see the exact step, its evidence and the action a retry will repeat. A combined base gets checked during Prepare.
 
-Use **Activity** or `shiftkiln stats` to compare implementation, quick check, review and full check time. **Queue → Needs you** puts decisions with the most downstream work first. Open a result to try it, inspect local evidence or save a private regression draft. Choose **Later** to set aside an optional review.
+Register a quick check when a cheap command catches mistakes early. A parser, a focused unit test or a whitespace check might take seconds. If the only useful check is already fast, leave the quick field empty. Reserve simulator runs, release builds and broad suites for the full check. Claude has file tools only. Codex implementers can run targeted probes and are asked to leave registered checks to the host. A summary from an agent cannot substitute for a check.
+
+Use **Activity** or `shiftkiln stats` to compare time spent with how often each step requested changes. “Review 2/5” means two of five completed reviews requested changes. Incomplete attempts appear separately. In a narrow window, choose **Show timing and usage** for the full breakdown. A request can also mean a test needs fixing. To check whether a step caught a product bug, reproduce the reported behavior on the earlier and corrected trees. **Queue → Needs you** puts decisions with the most downstream work first. Open a result to try it, inspect local evidence or save a private regression draft. Choose **Later** to set aside an optional review.
 
 ```sh
 shiftkiln plan --explain

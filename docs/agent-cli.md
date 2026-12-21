@@ -93,6 +93,8 @@ Pass at most 12 single-line `--step` arguments of up to 512 UTF-8 bytes each. De
 
 A successful `--json` operation emits a single JSON value on stdout. Errors emit `{"error":"…"}` on stderr and exit nonzero. Help and version are plain text. Times are Unix seconds. Task IDs are positive integers local to one queue.
 
+Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `stage` alongside the exact `phase`. Use `phase` for logs, dependencies and recovery. The `prepare` stage covers preparation and integration. The `verify` stage covers `quick_check`, `review` and `check`. The other stages are `implement` and `commit`. Stage describes current work. Use status and evidence to determine whether it passed.
+
 | Command | Result |
 | --- | --- |
 | `audit` | Redacted `findings` array. Each item has `class`, `reason`, nullable `task` and `phase`, nullable `related` and `related_phase`, and a fixed `next` inspection hint. |
@@ -140,6 +142,7 @@ shiftkiln --json stats 7
 The window is the last 256 recorded events **across the queue**, filtered afterwards by task when requested. It can start partway through a task. `steps` includes `legacy_steps`, which contribute duration only. `elapsed_ms` excludes schedule waits and usage probes. An interrupted step with no measured duration contributes zero.
 
 - `commits` counts approved local commits. `revisions` counts automatic repair requests. `revision_limits` counts cases held after a further failure. `needs_input` here counts requests, including those already answered.
+- `verification.quick`, `verification.review` and `verification.full` each report `passed`, `changes_requested` and `no_verdict`. The denominator in Activity is `passed + changes_requested`. Both revision requests and revision-limit stops count as requests. Questions, unavailable tools, usage stops and interruptions supply no verdict. Integration and older timing-only events are excluded. Each step can see a different subset of candidates. Never infer a defect count from these decisions.
 - `checks` and `check_ms` cover quick, full and integration checks. Compare `implementation_ms`, `quick_check_ms`, `review_ms`, `full_check_ms` and `integration_ms` across the same set of steps. They sum activity and may overlap in wall time. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
 - `providers.claude` and `providers.codex` each give `attempts`, `reviews` (a subset), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
 

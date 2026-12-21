@@ -211,7 +211,7 @@ impl crate::State {
         };
         Some(format!(
             "{} {state} · {}s · earlier activity",
-            e.phase.label(),
+            e.phase.step_label(),
             e.elapsed_ms.map_or(e.seconds, |ms| ms / 1000)
         ))
     }
@@ -229,7 +229,7 @@ impl CheckRecord {
     pub fn summary(&self) -> String {
         format!(
             "{} {} · {:.1}s · attempt {}",
-            self.phase.label(),
+            self.phase.step_label(),
             self.outcome(),
             self.elapsed_ms as f64 / 1000.,
             self.attempt

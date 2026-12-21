@@ -480,7 +480,7 @@ impl Panel {
             } else {
                 (
                     "attention",
-                    format!("{} held  ·  #{}", t.phase.label(), t.id),
+                    format!("{} held  ·  #{}", t.phase.step_label(), t.id),
                     t.blocker
                         .as_ref()
                         .map_or(t.note.as_str(), |b| b.message())
@@ -741,7 +741,7 @@ impl Panel {
                         if a.probing {
                             "Checking usage"
                         } else {
-                            a.phase.label()
+                            a.phase.step_label()
                         }
                     })
                     .to_owned()
@@ -1026,7 +1026,7 @@ impl Panel {
                 let stage = if a.probing {
                     "Checking usage"
                 } else {
-                    a.phase.label()
+                    a.phase.step_label()
                 };
                 format!(
                     "{stage}  ·  Task #{}  ·  {}",

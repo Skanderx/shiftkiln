@@ -155,7 +155,63 @@ pub enum Phase {
     Review,
     Commit,
 }
+/// Work shown to the owner. The worker retains the exact phase for
+/// resource admission, evidence and recovery within each stage.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Prepare,
+    Implement,
+    Verify,
+    Commit,
+}
+
+impl Stage {
+    pub const ALL: [Self; 4] = [Self::Prepare, Self::Implement, Self::Verify, Self::Commit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "Prepare",
+            Self::Implement => "Implement",
+            Self::Verify => "Verify",
+            Self::Commit => "Commit",
+        }
+    }
+}
+
 impl Phase {
+    pub fn stage(self) -> Stage {
+        match self {
+            Self::Prepare | Self::Integration => Stage::Prepare,
+            Self::Implement => Stage::Implement,
+            Self::QuickCheck | Self::Check | Self::Review => Stage::Verify,
+            Self::Commit => Stage::Commit,
+        }
+    }
+
+    pub fn step_label(self) -> &'static str {
+        match self {
+            Self::Integration => "Check combined base",
+            Self::Check => "Full check",
+            Self::Review => "Codex review",
+            phase => phase.label(),
+        }
+    }
+
+    fn worker_label(self, provider: Option<Provider>, probing: bool) -> String {
+        let step = if probing {
+            "Checking usage"
+        } else {
+            self.step_label()
+        };
+        match provider {
+            Some(p) if probing || self != Phase::Review => format!("{} · {step}", p.label()),
+            _ => step.to_owned(),
+        }
+    }
+
+    // These short names are also part of the stored check failure signature.
+    // Use step_label for display when no provider prefix is present.
     pub fn label(self) -> &'static str {
         match self {
             Self::Prepare => "Prepare",
@@ -741,7 +797,7 @@ impl State {
                     format!(
                         "Task #{} stopped during {}. Start the worker to recover.",
                         a.id,
-                        a.phase.label()
+                        a.phase.step_label()
                     ),
                     None,
                 );
@@ -751,7 +807,7 @@ impl State {
                     if a.probing {
                         "Checking usage"
                     } else {
-                        a.phase.label()
+                        a.phase.step_label()
                     }
                 };
                 let work = format!("#{} {} · #{} {}", a.id, step(a), b.id, step(b));
@@ -772,13 +828,8 @@ impl State {
                     None,
                 );
             }
-            let step = if a.probing {
-                "Checking usage"
-            } else {
-                a.phase.label()
-            };
-            let name = provider.map_or(String::new(), |p| format!("{} · ", p.label()));
-            return report(Mode::Running, format!("{name}{step} · #{}", a.id), None);
+            let step = a.phase.worker_label(provider, a.probing);
+            return report(Mode::Running, format!("{step} · #{}", a.id), None);
         }
         if self.paused {
             return report(Mode::Paused, "Resume to allow new steps.".into(), None);
@@ -875,7 +926,11 @@ impl State {
         }
         report(
             Mode::Ready,
-            format!("{name}{} · #{}", task.phase.label(), task.id),
+            format!(
+                "{} · #{}",
+                task.phase.worker_label(provider, false),
+                task.id
+            ),
             None,
         )
     }

@@ -160,6 +160,7 @@ enum Act {
     RevealProof(u64, usize, i64),
     Regression(u64),
     ToggleLater,
+    ToggleBreakdown,
     Copy(u64),
     Dismiss,
     Start,
@@ -330,6 +331,7 @@ struct Panel {
     notice: Option<String>,
     scroll: ScrollHandle,
     per_page: usize,
+    show_breakdown: bool,
     quit: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Result<()>>>,
     closing: bool,
@@ -393,6 +395,7 @@ impl Panel {
             notice: None,
             scroll: ScrollHandle::new(),
             per_page: 30,
+            show_breakdown: false,
             quit: Arc::new(AtomicBool::new(false)),
             worker: None,
             closing: false,
@@ -1330,6 +1333,7 @@ impl Panel {
                 );
                 cx.reveal_path(&path);
             }
+            Act::ToggleBreakdown => self.show_breakdown = !self.show_breakdown,
             Act::ToggleLater => {
                 self.inbox.later = !self.inbox.later;
             }

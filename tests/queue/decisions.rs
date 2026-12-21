@@ -24,6 +24,49 @@ fi
 }
 
 #[test]
+fn verification_distinguishes_no_history_from_no_verdict_and_keeps_old_reports_readable() {
+    use shiftkiln::{Phase, Stage, Stats};
+    for phase in [Phase::QuickCheck, Phase::Review, Phase::Check] {
+        assert_eq!(phase.stage(), Stage::Verify);
+    }
+    assert_eq!(Phase::Integration.stage(), Stage::Prepare);
+    assert_eq!(Phase::Commit.stage(), Stage::Commit);
+    let mut old = serde_json::to_value(Stats::default()).unwrap();
+    old.as_object_mut().unwrap().remove("verification");
+    let mut stats: Stats = serde_json::from_value(old).unwrap();
+    assert_eq!(stats.verification.description(), None);
+    stats.verification.review.no_verdict = 1;
+    assert_eq!(
+        stats.verification.description().unwrap(),
+        "No verdict yet · 1 incomplete"
+    );
+    stats.verification.review.passed = 2;
+    stats.verification.review.changes_requested = 1;
+    assert_eq!(
+        stats.verification.description().unwrap(),
+        "Changes requested · Review 1/3 · 1 without a verdict"
+    );
+}
+
+#[test]
+fn review_rejections_share_one_stage_but_only_count_decided_reviews() {
+    let f = Fixture::new();
+    f.ready("revise");
+    let result = f.once();
+    // The repair limit leaves implementation as the next possible action.
+    assert_eq!(result["task"]["stage"], "implement");
+    assert_eq!(result["task"]["phase"], "implement");
+    assert!(!f.calls().contains("full"));
+    let report = f.ok(&["stats", "1"]);
+    assert_eq!(
+        report["verification"]["review"],
+        json!({"passed":0,"changes_requested":2,"no_verdict":0})
+    );
+    assert_eq!(report["verification"]["quick"]["passed"], 2);
+    assert_eq!(report["verification"]["full"]["passed"], 0);
+}
+
+#[test]
 fn decision_views_do_not_create_a_missing_queue() {
     let f = Fixture::new();
     let missing = f.home.join("absent");
@@ -51,6 +94,10 @@ fn approval_does_not_skip_full_and_a_temporary_hold_can_resume_it_locally() {
     assert_eq!(task["phase"], "check");
     assert_eq!(task["revised"], false);
     assert_eq!(task["verification"]["reviewed"], true);
+    assert_eq!(task["stage"], "verify");
+    assert_eq!(f.ok(&["list"])[0]["stage"], "verify");
+    assert_eq!(f.ok(&["plan", "--explain"])["tasks"][0]["stage"], "verify");
+    assert_eq!(f.ok(&["proof", "1"])["phase"], "check");
     assert!(task["commit"].is_null());
     assert!(task["note"].as_str().unwrap().contains("exit 75"));
     assert_eq!(f.calls(), "usage\nimplement\nquick\nusage\nreview\nfull\n");
@@ -82,6 +129,12 @@ fn approval_does_not_skip_full_and_a_temporary_hold_can_resume_it_locally() {
     );
     assert!(stats["implementation_ms"].as_u64().unwrap() > 0);
     assert!(stats["review_ms"].as_u64().unwrap() > 0);
+    assert_eq!(
+        stats["verification"]["full"],
+        json!({"passed":1,"changes_requested":0,"no_verdict":1})
+    );
+    assert_eq!(stats["verification"]["review"]["passed"], 1);
+    assert_eq!(stats["verification"]["quick"]["passed"], 1);
 }
 
 #[test]

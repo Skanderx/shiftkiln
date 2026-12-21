@@ -203,7 +203,7 @@ impl Panel {
                                 let step = if a.probing {
                                     "Checking usage"
                                 } else {
-                                    a.phase.label()
+                                    a.phase.step_label()
                                 };
                                 let project = self
                                     .state

@@ -207,7 +207,7 @@ pub(super) fn run(store: &Store, json: bool) -> Result<()> {
             "History · {} · #{} {} · {}",
             item.reason,
             item.task,
-            item.phase.label(),
+            item.phase.step_label(),
             if item.resolved_at.is_some() {
                 "later passed"
             } else {
@@ -218,12 +218,12 @@ pub(super) fn run(store: &Store, json: bool) -> Result<()> {
     for f in findings {
         print!("{} · {}", f.class, f.reason);
         if let (Some(id), Some(phase)) = (f.task, f.phase) {
-            print!(" · #{id} {}", phase.label());
+            print!(" · #{id} {}", phase.step_label());
         }
         if let Some(id) = f.related {
             print!(" · related #{id}");
             if let Some(phase) = f.related_phase {
-                print!(" {}", phase.label());
+                print!(" {}", phase.step_label());
             }
         }
         println!(" · {}", f.next);

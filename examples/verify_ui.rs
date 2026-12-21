@@ -1288,6 +1288,21 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
             ui.key("cmd-2")?;
             ui.shot(&format!("activity-{width}"))?;
             fills_window(&mut ui, false)?;
+            if width <= 396 {
+                let latest = ui.require(("event", 0_usize))?.bounds();
+                ensure!(
+                    latest.bottom() <= ui.require("main")?.bounds().bottom(),
+                    "Activity summary clips the latest step at {width}"
+                );
+                ensure!(ui.require("activity-breakdown")?.expanded() == Some(false));
+                ui.click("activity-breakdown")?;
+                ensure!(ui.require("activity-breakdown")?.expanded() == Some(true));
+                ui.shot(&format!("activity-breakdown-{width}"))?;
+                ui.click("activity-breakdown")?;
+                ensure!(ui.require(("event", 0_usize))?.bounds() == latest);
+            } else {
+                ui.absent("activity-breakdown")?;
+            }
             ui.key("cmd-,")?;
             ui.shot(&format!("settings-{width}"))?;
             ui.require("save")?;
@@ -1524,7 +1539,8 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     let worker = compact.require("worker")?;
     let summary = worker.label().unwrap_or_default();
     ensure!(
-        summary.contains("#1 Implement · client/api") && summary.contains("#2 Check · server/api"),
+        summary.contains("#1 Implement · client/api")
+            && summary.contains("#2 Full check · server/api"),
         "Ambiguous running projects: {summary}"
     );
     ensure!(
@@ -1575,7 +1591,7 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     );
     for (id, expected) in [
         (1_u64, "Running. client/api. Implement"),
-        (2, "Running. server/api. Check"),
+        (2, "Running. server/api. Full check"),
         (3, "Queued. orchard. Claude"),
         (5, "After #4 (held)"),
     ] {
