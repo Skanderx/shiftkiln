@@ -43,58 +43,6 @@ impl Panel {
         format!("{calls} · {scan}{plan}. Task and project context may go to {recipients}.")
     }
 
-    pub(super) fn review_choices(&self, cx: &Context<Self>) -> Div {
-        let mode = self.agents.review;
-        let explanation = match mode {
-            ReviewMode::Independent => {
-                "A fresh Codex session reviews the staged edits. Local checks still run."
-            }
-            ReviewMode::SameSession => {
-                "The implementer checks its own edits in the same call. No second opinion. Local checks still run."
-            }
-            ReviewMode::ByRisk => {
-                "Only small docs qualify for self-review (up to 4 files and 80 lines). All other changes go to Codex. Local checks still run."
-            }
-        };
-        col().gap(px(8.))
-            .child(row().flex_wrap().gap(px(7.)).children([
-                ("review-independent","Independent",ReviewMode::Independent),
-                ("review-session","Same session",ReviewMode::SameSession),
-                ("review-risk","By risk",ReviewMode::ByRisk),
-            ].into_iter().map(|(id,name,value)| choice(id,name,value==mode,Act::ReviewMode(value),cx))))
-            .child(hint(explanation))
-            .when(mode!=ReviewMode::Independent && (!self.state.factories.is_empty() || self.agents.include_workflows), |s| {
-                let on = self.agents.include_workflows;
-                s.child(row().child(choice("include-workflows", "Apply to project workflows",on,Act::IncludeWorkflows(!on),cx)))
-                    .child(small(if on {
-                        "Project review instructions can go to the implementer. Gates, fixes, replays and combined branches keep independent review."
-                    } else { "Imported workflows keep a separate Codex review." }))
-            })
-    }
-
-    pub(super) fn research_choices(&self, cx: &Context<Self>) -> Div {
-        let scan = self.agents.research;
-        col().gap(px(8.))
-            .child(row().flex_wrap().gap(px(7.))
-                .child(choice("research-off","Off",!scan,Act::Research(false),cx))
-                .child(choice("research-on","Read-only scan",scan,Act::Research(true),cx)))
-            .child(hint(format!("{} finds relevant files first. Adds one call, up to 5 minutes. You can change this per task.",self.implementer.light_model())))
-    }
-
-    pub(super) fn foreman_choices(&self, cx: &Context<Self>) -> Div {
-        col().gap(px(8.))
-            .child(row().flex_wrap().gap(px(7.)).children([
-                ("foreman-local","Local only",Foreman::Local),
-                ("foreman-claude","Claude",Foreman::Claude),
-                ("foreman-codex","Codex",Foreman::Codex)
-            ].into_iter().map(|(id,name,mode)| choice(id,name,self.foreman==mode,Act::Foreman(mode),cx))))
-            .child(hint(if let Some(p) = self.foreman.provider() {
-                format!("Each question uses one {} call with queue status only. A busy provider stays on its task.",p.light_model())
-            } else {
-                "Live status is free. Choose a provider to ask questions while the other provider works.".into()
-            }))
-    }
-
     pub(super) fn foreman_panel(&self, cx: &Context<Self>) -> Div {
         let Ok(brief) = self.state.brief(self.online, None, now()) else {
             return col().child(hint("Unable to load status."));

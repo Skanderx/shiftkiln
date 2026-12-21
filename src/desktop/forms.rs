@@ -3,7 +3,7 @@ use super::*;
 use crate::Project;
 use gpui::{Div, Role};
 
-fn columns(width: f32, left: Div, right: Div) -> Div {
+pub(super) fn columns(width: f32, left: Div, right: Div) -> Div {
     if width >= 820. {
         row()
             .items_start()
@@ -329,7 +329,6 @@ impl Panel {
     }
 
     pub(super) fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
-        let policy = "Running calls can go over. Recheck after reset.";
         let saved = self.state.preferences();
         let saved_hours = saved
             .schedule
@@ -341,64 +340,49 @@ impl Panel {
             "One task at a time"
         };
         let left = col()
-            .gap(px(if width < 430. { 8. } else { 12. }))
+            .gap(px(8.))
             .child(section_title("01", "Implementer for new tasks"))
+            .child(self.implementer_choices(cx))
+            .child(line())
             .child(
                 row()
                     .flex_wrap()
-                    .gap(px(8.))
-                    .child(choice(
-                        "implement-claude",
-                        "Claude Code",
-                        self.implementer == Provider::Claude,
-                        Act::Implementer(Provider::Claude),
-                        cx,
-                    ))
-                    .child(choice(
-                        "implement-codex",
-                        "Codex",
-                        self.implementer == Provider::Codex,
-                        Act::Implementer(Provider::Codex),
-                        cx,
-                    )),
+                    .gap(px(10.))
+                    .child(section_title("02", "Review"))
+                    .child(small("Local checks still apply.")),
             )
-            .child(hint("Queued tasks keep their agent choices."))
-            .child(line())
-            .child(section_title("02", "Review"))
             .child(self.review_choices(cx))
             .child(line())
-            .child(section_title("03", "Codebase research"))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(section_title("03", "Codebase research"))
+                    .child(small("You can change this per task.")),
+            )
             .child(self.research_choices(cx))
             .child(line())
             .child(section_title("04", "Foreman"))
-            .child(self.foreman_choices(cx));
+            .child(self.foreman_choices(cx))
+            .when(
+                self.compare_settings || self.foreman != Foreman::Local,
+                |s| {
+                    s.child(small(
+                        "Questions need an idle provider. Local status is always available.",
+                    ))
+                },
+            );
         let range = self.draft_hours(cx);
         let right = col()
-            .gap(px(if width < 430. { 8. } else { 12. }))
+            .gap(px(8.))
             .child(section_title("05", "Independent tasks"))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(choice(
-                        "serial-tasks",
-                        "One at a time",
-                        !self.parallel,
-                        Act::Parallel(false),
-                        cx,
-                    ))
-                    .child(choice(
-                        "parallel-tasks",
-                        "Up to two",
-                        self.parallel,
-                        Act::Parallel(true),
-                        cx,
-                    )),
-            )
-            .child(hint("One check and one call per provider at a time."))
+            .child(self.parallel_choices(cx))
+            .when(self.parallel || self.compare_settings, |s| {
+                s.child(small("One check and one call per provider at a time."))
+            })
             .child(line())
             .child(section_title("06", "Usage limits"))
-            .child(hint("Pause at this percentage in any usage window."))
+            .child(small("Each provider waits if any usage window hits its limit."))
             .child(
                 row()
                     .items_start()
@@ -407,28 +391,14 @@ impl Panel {
                     .child(self.limit_field(Provider::Claude, cx))
                     .child(self.limit_field(Provider::Codex, cx)),
             )
-            .child(hint(policy))
+            .child(self.limit_guidance(
+                Self::draft_limit(&self.form.claude_limit, cx),
+                Self::draft_limit(&self.form.codex_limit, cx),
+            ))
+            .child(small("Calls can run over. Shiftkiln rechecks after reset."))
             .child(line())
             .child(section_title("07", "Daily hours"))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(choice(
-                        "always",
-                        "All hours",
-                        !self.custom,
-                        Act::Hours(false),
-                        cx,
-                    ))
-                    .child(choice(
-                        "hours",
-                        "Set hours",
-                        self.custom,
-                        Act::Hours(true),
-                        cx,
-                    )),
-            )
+            .child(self.hours_choices(cx))
             .when(self.custom, |s| {
                 s.child(small(
                     "Use local 24-hour time. A step may finish after closing.",
@@ -473,12 +443,12 @@ impl Panel {
                 }
             })
             .child(hint(
-                "Hours, limits and slots apply to queued work. Keep the Mac and worker running.",
+                "Hours, limits and parallel work apply to queued tasks. Keep the Mac and worker running.",
             ));
         let changed = self.settings_start != saved && self.error.is_none();
         let title = row()
             .flex_wrap()
-            .gap(px(10.))
+            .gap(px(6.))
             .child(heading("Settings"))
             .when(self.dirty(cx), |s| {
                 s.child(
@@ -488,13 +458,30 @@ impl Panel {
                         .aria_label("Unsaved changes"),
                 )
             });
-        let summary = col().gap(px(4.)).child(title).child(hint(format!(
-            "Saved · {saved_hours} · {slots} · {} implements · {}",
-            saved.implementer.label(),
-            saved.agents.review.label()
-        )));
+        let summary = col()
+            .gap(px(4.))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(title)
+                    .child(self.compare_button(cx)),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .justify_between()
+                    .child(hint(format!(
+                        "Saved · {saved_hours} · {slots} · {} implements · {}",
+                        saved.implementer.label(),
+                        saved.agents.review.label()
+                    )))
+                    .child(small("Queued tasks keep their agent choices.")),
+            );
         col()
-            .gap(px(if width < 430. { 14. } else { 22. }))
+            .gap(px(if width < 430. { 12. } else { 16. }))
             .child(summary)
             .when(changed, |s| {
                 let why = "Settings changed elsewhere. Save keeps changes to fields you left alone. Reload discards your edits.";
@@ -530,6 +517,7 @@ impl Panel {
                         .child(icon(ADD, 15., TEAL)),
                     ),
             )
+            .child(self.repository_guide(width))
             .when(self.state.projects.is_empty(), |s| {
                 s.child(hint(
                     "Connect a local Git project to queue your first task.",

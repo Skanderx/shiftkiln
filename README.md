@@ -87,6 +87,8 @@ Check each step and choose **Accept**, or select **Needs a fix** to describe a p
 
 ## Choose how agents work
 
+In **Settings**, each choice shows a pro and a con. **Compare all** shows the alternatives, including repository checks and failure hints, while keeping your draft intact. **Show selected** returns to the shorter view.
+
 Choose **Settings → Review** for new tasks. **Independent** keeps a separate Codex review. **Same session** asks Claude or Codex to inspect and fix its own edits in the implementation call. **By risk** uses self-review for small documentation edits and keeps independent review for other changes. Local checks still run. Imported workflows keep independent review unless you opt in separately. Gated work always retains a second reviewer.
 
 Use **Research first** on a task that needs a map of the codebase. It adds a short read-only call using Haiku or GPT-6 Luna. Open **Foreman** in the queue for an instant local brief. Choose a provider in Settings to ask a question while the other provider works. Each question uses a call. [Agent settings, tradeoffs and examples](docs/agent-settings.md)
@@ -220,6 +222,9 @@ cargo run --locked --features desktop --bin shiftkiln-app
 cargo run --locked --features ui-tests --example verify-ui -- target/screens
 # Only the workflow and benchmark exercise
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --factory-only
+
+# Only Settings comparisons, draft guidance and usage limits
+cargo run --locked --features ui-tests --example verify-ui -- target/screens --settings-only
 
 # Only agent settings, draft recipients and the live brief
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --agents-only

@@ -12,6 +12,7 @@ mod panels;
 mod print;
 mod replies;
 mod review;
+mod settings;
 mod shift;
 
 use crate::{
@@ -179,6 +180,7 @@ enum Act {
     Foreman(Foreman),
     AskForeman(Provider),
     CopyBrief,
+    CompareSettings,
     ReloadSettings,
     CancelForm,
     Close,
@@ -331,6 +333,7 @@ struct Panel {
     reveal_command: std::cell::Cell<Option<gpui::EntityId>>,
     invalid_command: Option<gpui::EntityId>,
     share_hints: bool,
+    compare_settings: bool,
     settings_start: Preferences,
     settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
@@ -400,6 +403,7 @@ impl Panel {
             reveal_command: Default::default(),
             invalid_command: None,
             share_hints: false,
+            compare_settings: false,
             settings_start: State::default().preferences(),
             settings_validation: None,
             implementer: Provider::Codex,
@@ -796,6 +800,9 @@ impl Panel {
                     .cloned(),
             });
         }
+        if screen == Screen::Settings {
+            self.compare_settings = false;
+        }
         self.enter(screen, w, cx);
     }
 
@@ -1137,10 +1144,13 @@ impl Panel {
             }
             cmd
         };
-        self.error = None;
-        self.invalid_command = None;
-        self.review_ui.failed_launch = None;
-        self.notice = None;
+        // Comparing choices is a view change. Keep any validation or save error visible.
+        if !matches!(cmd, Act::CompareSettings) {
+            self.error = None;
+            self.invalid_command = None;
+            self.review_ui.failed_launch = None;
+            self.notice = None;
+        }
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
             if self.screen == Screen::Repository && self.invalid_command.is_some() {
@@ -1220,6 +1230,7 @@ impl Panel {
                 self.review_ui.guide_open = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
+            Act::CompareSettings => self.compare_settings = !self.compare_settings,
             Act::ReloadSettings => {
                 self.read();
                 if self.error.is_none() {

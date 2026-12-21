@@ -2,6 +2,10 @@
 
 Open [**Settings → Review**](interface/settings.png). The choice applies to new tasks. Existing tasks keep their settings through waits, repairs and restarts. Local verification and human acceptance gates still apply.
 
+Use [**Compare all**](interface/settings-compare.png) to read the pros and cons of each option without changing your choices. **Show selected** returns to your draft. Only **Save settings** applies edits.
+
+The usage example updates as you type. An 80% Claude limit aims to leave 20% of that plan for you. A 100% limit leaves no planned reserve. A call already in progress can exceed the target.
+
 | Review | Use it for | A successful first attempt |
 | --- | --- | --- |
 | **Independent** (default) | Code that benefits from a second opinion | Implementation, then a fresh read-only Codex call |

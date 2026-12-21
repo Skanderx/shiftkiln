@@ -495,6 +495,12 @@ fn main() -> Result<()> {
             "Could not create sample repository"
         );
     }
+    if std::env::args().any(|s| s == "--settings-only" || s == "--sweep") {
+        verify_settings_guide(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--settings-only") {
+        return Ok(());
+    }
     if std::env::args().any(|s| s == "--agents-only" || s == "--sweep") {
         verify_agents(tmp.path(), &repository, &out)?;
     }
@@ -571,7 +577,12 @@ fn main() -> Result<()> {
                 && ui.require("serial-tasks")?.checked() == Some(false),
             "Parallel work choice missing toggle state"
         );
+        ensure!(
+            ui.require("hours")?.bounds().bottom() <= ui.require("main")?.bounds().bottom(),
+            "Set hours must clear the settings footer"
+        );
         ui.click("hours")?;
+        ensure!(ui.require("hours")?.checked() == Some(true));
         ui.shot("settings")?;
         ensure!(
             ui.require("implement-claude")?.checked() == Some(true)
@@ -641,6 +652,11 @@ fn main() -> Result<()> {
             "Conflict saved part of the draft"
         );
         ui.shot("settings-conflict")?;
+        // Expanding the guide must leave the conflict and its recovery visible.
+        ui.click("compare-settings")?;
+        ui.require("reload")?;
+        ui.require("dismiss")?;
+        ui.click("compare-settings")?;
         ui.require("dismiss")?;
         ui.click("reload")?;
         ui.require("stay")?;
@@ -2256,6 +2272,208 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
         store.read()?.task(3)?.acceptance_gate().is_some(),
         "Reselecting the same repository reset the design workflow"
     );
+    Ok(())
+}
+
+// A comparison is a read-only view of the current draft. Check the native
+// controls and rendered notes, including options that start below the fold.
+fn verify_settings_guide(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let workflow = shiftkiln::Factory::init("demo/orchard", &tmp.join("guide-roles"))?;
+    for (width, height) in [(320, 454), (396, 690), (1072, 1020)] {
+        let store = Store::open(Some(tmp.join(format!("guidance-{width}"))))?;
+        store.register(repo, "cargo test", Some("cargo fmt --check"))?;
+        store.set_factory(repo, Some(workflow.clone()), Some(""))?;
+        store.set_implementer(Provider::Claude)?;
+        store.set_provider_limit(Provider::Claude, 80)?;
+        store.set_limit(85)?;
+        let file = store.home().join("queue.json");
+        let saved = fs::read(&file)?;
+        let mut ui = Screen::new(&store, width as f32, height as f32, out)?;
+        ui.key("cmd-,")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(false));
+        ui.absent("guide-implement-codex")?;
+        ui.tab_to_setting("Compare all")?;
+        ui.key("space")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(true));
+        ui.shot(&format!("compare-{width}"))?;
+        for choice in [
+            "implement-claude",
+            "implement-codex",
+            "review-independent",
+            "review-session",
+            "review-risk",
+            "workflow-off",
+            "workflow-on",
+            "research-off",
+            "research-on",
+            "foreman-local",
+            "foreman-claude",
+            "foreman-codex",
+            "serial-tasks",
+            "parallel-tasks",
+            "lower-limits",
+            "higher-limits",
+            "always",
+            "hours",
+            "connect",
+            "full-check",
+            "quick-check",
+            "try-command",
+            "share-hints",
+            "project-factory",
+        ] {
+            let id = format!("guide-{choice}");
+            ui.reach(id.clone())?;
+            let note = ui.require(id)?;
+            let label = note.label().unwrap_or_default();
+            ensure!(
+                note.role() == Some(gpui::Role::Note)
+                    && label.contains("Pro. ")
+                    && label.contains("Con. "),
+                "Missing tradeoff for {choice} at {width}"
+            );
+            let page = ui.require("main")?.bounds();
+            let b = note.bounds();
+            ensure!(
+                b.left() >= page.left()
+                    && b.right() <= page.right()
+                    && b.top() >= page.top()
+                    && b.bottom() <= page.bottom(),
+                "Clipped comparison for {choice} at {width}: {b:?}"
+            );
+            if choice == "review-risk" && width < 1072 {
+                ui.shot(&format!("compare-review-{width}"))?;
+            }
+        }
+        ui.shot(&format!("compare-projects-{width}"))?;
+        ui.reach("settings-repo")?;
+        ui.click("settings-repo")?;
+        ui.click("back")?;
+        ui.require("settings-repo")?;
+        ui.scroll(6000.)?;
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.absent("guide-review-risk")?;
+        ui.key("escape")?;
+        ui.require("foreman")?;
+        ensure!(
+            fs::read(&file)? == saved,
+            "Reading the comparison changed the queue"
+        );
+
+        ui.key("cmd-,")?;
+        ui.reach("implement-codex")?;
+        ui.click("implement-codex")?;
+        ui.absent("guide-implement-claude")?;
+        let choice = ui.require("implement-codex")?;
+        let description = choice.description().unwrap_or_default();
+        ensure!(description.contains("Pro. ") && description.contains("Con. "));
+        ui.reach("guide-implement-codex")?;
+        ensure!(
+            ui.require("guide-implement-codex")?
+                .label()
+                .is_some_and(|s| s.contains(description))
+        );
+        ui.reach("review-session")?;
+        ui.click("review-session")?;
+        ui.reach("guide-workflow-off")?;
+        ui.reach("include-workflows")?;
+        ui.click("include-workflows")?;
+        ui.absent("guide-workflow-off")?;
+        ui.reach("guide-workflow-on")?;
+        ui.reach("research-on")?;
+        ui.click("research-on")?;
+        ui.reach("guide-research-on")?;
+        ensure!(
+            ui.require("guide-research-on")?
+                .label()
+                .unwrap()
+                .contains(Provider::Codex.light_model())
+        );
+        ui.reach("foreman-claude")?;
+        ui.click("foreman-claude")?;
+        ui.reach("guide-foreman-claude")?;
+        ensure!(
+            ui.require("guide-foreman-claude")?
+                .label()
+                .unwrap()
+                .contains("Anthropic")
+        );
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.reach("implement-codex")?;
+        ensure!(ui.require("implement-codex")?.checked() == Some(true));
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("20% of Claude and 15% of Codex")
+        );
+        ui.shot(&format!("limit-guide-{width}"))?;
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("100")?;
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("Claude has no quota set aside")
+        );
+        ui.tab_to_setting("Codex usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("100")?;
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("no quota in reserve")
+        );
+        ui.key("shift-tab")?;
+        ui.key("cmd-a")?;
+        ui.insert("101")?;
+        ui.absent("guide-limits")?;
+        ui.reach("guide-lower-limits")?;
+        ui.key("cmd-a")?;
+        ui.insert("65")?;
+        ui.reach("guide-limits")?;
+        let corrected = ui.require("guide-limits")?;
+        let text = corrected.label().unwrap_or_default();
+        ensure!(text.contains("35% of Claude") && text.contains("Codex has no quota set aside"));
+        ui.click("back")?;
+        ui.click("discard")?;
+        ensure!(
+            fs::read(&file)? == saved,
+            "Comparing changed the draft or saved settings"
+        );
+
+        let original = store.read()?.preferences();
+        let mut preferences = original.clone();
+        preferences.parallel = true;
+        preferences.agents.review = shiftkiln::ReviewMode::SameSession;
+        preferences.agents.include_workflows = true;
+        store.configure(&original, preferences.clone())?;
+        ui.key("cmd-,")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(false));
+        ui.shot(&format!("settings-guide-{width}"))?;
+        ui.reach("guide-workflow-on")?;
+        ensure!(
+            ui.require("guide-workflow-on")?
+                .label()
+                .unwrap_or_default()
+                .contains("Anthropic")
+        );
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.click("save")?;
+        ensure!(
+            store.read()?.preferences() == preferences,
+            "Comparing rewrote the saved choices"
+        );
+    }
     Ok(())
 }
 
