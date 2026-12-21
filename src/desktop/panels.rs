@@ -42,7 +42,7 @@ fn scrollable(id: &'static str, handle: &ScrollHandle, content: Div) -> Div {
 fn category(status: Status) -> Filter {
     match status {
         Status::Queued => Filter::Current,
-        Status::Held => Filter::Held,
+        Status::Held => Filter::Decisions,
         _ => Filter::Finished,
     }
 }
@@ -319,24 +319,27 @@ impl Panel {
         let compact = width < 465.;
         let items = [
             ("current", "Queue", Filter::Current),
-            ("held", "Held", Filter::Held),
+            ("held", "Needs you", Filter::Decisions),
             ("finished", "Finished", Filter::Finished),
         ];
         // Reserve space for multi-digit counts before shortening the action.
         let items = items.map(|(id, title, filter)| {
-            let count = self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| category(t.status) == filter)
-                .count();
+            let count = if filter == Filter::Decisions {
+                self.inbox.count()
+            } else {
+                self.state
+                    .tasks
+                    .iter()
+                    .filter(|t| category(t.status) == filter)
+                    .count()
+            };
             (id, title, filter, count)
         });
         let extra_digits: usize = items
             .iter()
             .map(|(_, _, _, n)| n.to_string().len() - 1)
             .sum();
-        let room = width - 8. * extra_digits as f32;
+        let room = width - 29. - 8. * extra_digits as f32;
         let tight = room < 305.;
         let stacked = room < 264.;
         let height = if stacked {
@@ -391,7 +394,7 @@ impl Panel {
                     count.to_string(),
                     if active {
                         PAPER
-                    } else if filter == Filter::Held && count > 0 {
+                    } else if filter == Filter::Decisions && count > 0 {
                         AMBER
                     } else {
                         MUTED
@@ -415,7 +418,7 @@ impl Panel {
             16.
         }))
         .text_size(px(if compact { 13. } else { 14. }))
-        .when(room >= 420. || stacked, |s| s.child(icon(ADD, 14., WHITE)))
+        .when(room >= 420., |s| s.child(icon(ADD, 14., WHITE)))
         .child(copy);
         row()
             .w_full()
@@ -582,17 +585,47 @@ impl Panel {
         })
     }
 
-    fn task_list(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn filtered_tasks(&self) -> Vec<&Task> {
+        if self.filter == Filter::Decisions {
+            return self
+                .inbox
+                .visible()
+                .filter_map(|d| self.state.task(d.id).ok())
+                .collect();
+        }
         let mut tasks = self
             .state
             .tasks
             .iter()
             .filter(|t| category(t.status) == self.filter)
             .collect::<Vec<_>>();
-        if self.filter != Filter::Current {
+        if self.filter == Filter::Finished {
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         }
+        tasks
+    }
+
+    fn task_list(&self, width: f32, cx: &Context<Self>) -> Div {
+        let decisions = self.filter == Filter::Decisions;
+        let tasks = self.filtered_tasks();
         let mut list = col().w_full();
+        if decisions {
+            let later = self.inbox.rows.len() - self.inbox.count();
+            if later > 0 {
+                let caption = format!(
+                    "{} {later} in main or deferred",
+                    if self.inbox.later { "Hide" } else { "Show" }
+                );
+                list = list.child(
+                    row().pb(px(7.)).child(
+                        button("toggle-later", caption.clone(), Act::ToggleLater, cx)
+                            .aria_expanded(self.inbox.later)
+                            .text_color(rgb(TEAL))
+                            .child(caption),
+                    ),
+                );
+            }
+        }
         let attention = if self.filter == Filter::Current {
             self.attention(width, cx)
         } else {
@@ -674,7 +707,22 @@ impl Panel {
                 Status::Held if t.blocker.is_some() => (t.status_label(false), AMBER),
                 Status::Held => ("Held", RED),
             };
-            let detail = if let Some(reason) = waiting {
+            let decision = decisions
+                .then(|| self.inbox.rows.get(i))
+                .flatten()
+                .filter(|d| d.id == t.id);
+            let status = decision.map_or(status, |d| d.action.label());
+            let detail = if t.status == Status::Done && t.finished_commit().is_err() {
+                "Commit unavailable".into()
+            } else if self.inbox.merged(t) {
+                if t.human.deferred {
+                    "In main · Deferred".into()
+                } else {
+                    "In local main".into()
+                }
+            } else if t.human.deferred {
+                "Deferred".into()
+            } else if let Some(reason) = waiting {
                 reason
             } else if t.can_check_edits() {
                 "Check existing edits".into()
@@ -700,11 +748,18 @@ impl Panel {
             } else {
                 t.implementer.label().to_string()
             };
+            let detail = if let Some(d) = decision
+                && !d.downstream.is_empty()
+            {
+                format!("{} downstream · {detail}", d.downstream.len())
+            } else {
+                detail
+            };
             let project = self.queue_project(t);
             let selected = self.screen == Screen::Detail(t.id);
             let id = format!("#{}", t.id);
             let title = bold(t.title.clone(), 15., INK).truncate();
-            let secondary = if compact && (active || delayed) {
+            let secondary = if compact && (active || delayed || decisions) {
                 format!("{id}  ·  {detail}  ·  {project}")
             } else if compact {
                 format!("{id}  ·  {project}  ·  {detail}")
@@ -742,7 +797,7 @@ impl Panel {
                         |s| s.bg(rgb(ink)),
                     ),
             );
-            if compact || t.status == Status::Held || delayed {
+            if compact || t.status == Status::Held || delayed || decisions {
                 b = b.child(
                     col().flex_1().gap(px(3.)).child(title).child(
                         small(if compact {
@@ -765,13 +820,24 @@ impl Panel {
                     row()
                         .justify_end()
                         .flex_none()
-                        .when(!compact, |s| s.w(px(85.)))
+                        .when(!compact, |s| s.w(px(if decisions { 124. } else { 85. })))
                         .child(bold(status, 13., ink)),
                 ),
             );
         }
         if tasks.is_empty() && offset == 0 {
-            let waiting = self.state.to_review();
+            let waiting = self
+                .inbox
+                .rows
+                .iter()
+                .filter(|r| {
+                    !r.later
+                        && self
+                            .state
+                            .task(r.id)
+                            .is_ok_and(|t| t.status == Status::Done)
+                })
+                .count();
             if self.filter == Filter::Current && waiting > 0 {
                 let label = if waiting == 1 {
                     "1 result ready to review".to_string()
@@ -790,7 +856,7 @@ impl Panel {
                             .child(secondary(
                                 "see-finished",
                                 "Review results",
-                                Act::Pick(Filter::Finished),
+                                Act::Pick(Filter::Decisions),
                                 cx,
                             )),
                     )
@@ -801,9 +867,9 @@ impl Panel {
                     "No tasks queued",
                     "Choose New task or run shiftkiln add in Terminal.",
                 ),
-                Filter::Held => (
-                    "Nothing on hold",
-                    "Tasks that need attention will appear here.",
+                Filter::Decisions => (
+                    "Nothing needs your attention",
+                    "Questions, reviews and integrations appear here.",
                 ),
                 Filter::Finished => (
                     "No finished tasks",
@@ -1003,12 +1069,7 @@ impl Panel {
         let n = if self.screen == Screen::Activity {
             self.state.events.len().min(self.per_page)
         } else {
-            self.state
-                .tasks
-                .iter()
-                .filter(|t| category(t.status) == self.filter)
-                .take(self.per_page)
-                .count()
+            self.filtered_tasks().len().min(self.per_page)
                 + usize::from(self.filter == Filter::Current && self.attention_task().is_some())
         };
         if n == 0 {

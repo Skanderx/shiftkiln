@@ -531,3 +531,76 @@ impl Benchmark {
             "first_pass":first_pass,"accepted":accepted})
     }
 }
+
+/// Deliberately separate from the active workflow and from queueing a replay.
+/// Only the title, explicit criteria and owner-entered Try steps enter the case.
+impl Store {
+    pub fn draft_regression(&self, id: u64) -> Result<PathBuf> {
+        use serde_json::json;
+        let state = self.read()?;
+        let t = state.task(id)?;
+        ensure!(
+            matches!(t.status, Status::Done | Status::Held) && !t.base.is_empty(),
+            "Choose a held or completed task with a known starting revision"
+        );
+        worktree::require_commit(&t.project.root, &t.base)?;
+        let factory = state
+            .factories
+            .get(&t.project.root)
+            .context("Import a project factory before saving a regression case")?;
+        let route = t
+            .factory
+            .as_ref()
+            .map_or("default", |f| f.route.name.as_str());
+        let suite = format!("regression-{id}");
+        let case = format!("task-{id}");
+        let criteria = t
+            .acceptance
+            .as_deref()
+            .or_else(|| t.steps.first().map(|s| s.as_str()))
+            .unwrap_or("Describe one observable result before using this draft.");
+        let manifest = json!({"name":format!("Regression {id}"),"scopeMode":"task","tasks":[case]});
+        let spec = json!({"title":t.title,"prompt":t.title,"successCriteria":criteria,
+            "startingRepoRefs":[format!("github.com:{}@{}",factory.repository,t.base)],
+            "x-shiftkiln":{"route":route,"steps":t.steps}});
+        let files = Files::from([
+            (
+                format!("benchmarks/{suite}/suite.yaml"),
+                serde_json::to_string_pretty(&manifest)?,
+            ),
+            (
+                format!("benchmarks/{suite}/tasks/{case}.yaml"),
+                serde_json::to_string_pretty(&spec)?,
+            ),
+        ]);
+        // Reject an unavailable route or invalid case before creating anything.
+        parse(
+            &files,
+            &factory.repository,
+            &factory.routes,
+            &mut BTreeSet::new(),
+        )?;
+        let notes = json!({
+            "source_task":id,"base":t.base,"candidate":t.tree,"result_commit":t.commit,
+            "checks_fingerprint":checks(&t.project),"factory":factory.fingerprint,
+            "source_factory":t.factory.as_ref().map(|f| &f.fingerprint),
+            "reason":t.verification.repeat().unwrap_or_else(|| if t.human.fix_id.is_some() {"correction"} else if t.status==Status::Held {"held"} else {"owner_selection"}),
+            "attempts":t.attempts,"last_check":t.verification.last_check().map(|r|r.summary()),
+            "next":"Describe the observed problem and one expected result. Reproduce on the base, confirm on the fix, and inspect the case before copying the benchmarks subfolder into the project workflow. Replays need separate approval."
+        });
+        let dir = self.home().join("regressions");
+        crate::store::private_dir(&dir)?;
+        let prepared = tempfile::Builder::new()
+            .prefix(&format!("{suite}-"))
+            .tempdir_in(dir)?;
+        super::files::write_new(&files, &prepared.path().join("draft"))?;
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut note = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(prepared.path().join("notes.json"))?;
+        note.write_all(&serde_json::to_vec_pretty(&notes)?)?;
+        Ok(prepared.keep())
+    }
+}

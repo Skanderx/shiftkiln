@@ -1,5 +1,9 @@
 //! Shiftkiln's CLI and native app share the same queue, dispatch policy and worker.
 mod activity;
+mod decisions;
+mod evidence;
+pub use decisions::*;
+pub use evidence::{CheckAlert, CheckRecord, Verification};
 mod capture;
 mod check;
 mod claude;

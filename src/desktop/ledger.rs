@@ -83,7 +83,7 @@ fn session_tokens(s: &crate::SessionStats) -> String {
 }
 
 fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
-    let phases = [
+    let mut phases = [
         Phase::Prepare,
         Phase::Integration,
         Phase::Implement,
@@ -92,6 +92,9 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
         Phase::Review,
         Phase::Commit,
     ];
+    if t.review_first() {
+        phases.swap(4, 5);
+    }
     let mut rail = row().gap(px(5.));
     let mut index = 0;
     let mut total = 0;
@@ -167,6 +170,29 @@ impl Panel {
                     .child(eyebrow(total, TEAL)),
             )
             .child(hint(sentence));
+        if stats.checks > 0 {
+            let time = |ms| {
+                if ms > 0 && ms < 1000 {
+                    format!("{ms} ms")
+                } else {
+                    duration(ms / 1000)
+                }
+            };
+            let parts = [
+                ("Implement", stats.implementation_ms),
+                ("Quick", stats.quick_check_ms),
+                ("Review", stats.review_ms),
+                ("Full", stats.full_check_ms),
+                ("Integration", stats.integration_ms),
+            ]
+            .into_iter()
+            .filter(|(_, ms)| *ms > 0)
+            .map(|(name, ms)| format!("{name} {}", time(ms)))
+            .collect::<Vec<_>>();
+            if !parts.is_empty() {
+                report = report.child(small(parts.join(" · ")));
+            }
+        }
         if stats.legacy_steps > 0 {
             report = report.child(small(format!(
                 "Timing only for {}.",
@@ -714,6 +740,17 @@ impl Panel {
                     format!("{} implements  ·  Codex reviews", t.implementer.label())
                 })),
         );
+        if self.inbox.merged(t) {
+            body = body.child(small(if t.human.deferred {
+                "In local main · Personal review deferred."
+            } else if t.human.status() == crate::HumanStatus::Pending {
+                "In local main · Your review is still open."
+            } else {
+                "Commit found in local main."
+            }));
+        } else if t.human.deferred {
+            body = body.child(small("Personal review deferred."));
+        }
         if recovering {
             body = body.gap(px(9.)).child(self.held(t, cx));
         }
@@ -742,6 +779,9 @@ impl Panel {
             ));
         }
         body = body.child(phase_rail(t, active, width < 535.));
+        if let Some(panel) = self.evidence_panel(t, cx) {
+            body = body.child(panel);
+        }
         if t.status != Status::Held && !t.note.is_empty() {
             body = body.child(if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
                 replies::markdown("repair-note", &t.note)

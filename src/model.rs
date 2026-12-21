@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr};
 
 use crate::{Event, Meter};
 
-pub(crate) const QUEUE_VERSION: u32 = 6;
+pub(crate) const QUEUE_VERSION: u32 = 7;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -250,6 +250,8 @@ pub struct Task {
     pub base: String,
     #[serde(default)]
     pub local_failure: String,
+    #[serde(default)]
+    pub verification: crate::Verification,
     pub tree: String,
     pub commit: Option<String>,
     pub note: String,
@@ -294,7 +296,7 @@ impl Task {
         self.role().map(|role| role.provider)
     }
     // Avoid creating idle worktrees when an implementer is known to be unavailable.
-    fn required_provider(&self) -> Option<Provider> {
+    pub(crate) fn required_provider(&self) -> Option<Provider> {
         if self.phase == Phase::Prepare {
             Some(self.implementer)
         } else {
@@ -372,14 +374,14 @@ impl Default for Quota {
     }
 }
 
-enum Gate {
+pub(crate) enum Gate {
     Ready,
     Wait(i64, String),
     Blocked(String),
 }
 
 impl Quota {
-    fn gate(&self, at: i64) -> Gate {
+    pub(crate) fn gate(&self, at: i64) -> Gate {
         if let Some(reason) = &self.blocker {
             return Gate::Blocked(reason.clone());
         }
@@ -695,14 +697,7 @@ impl State {
         let busy = self.task(active.id).ok()?;
         let ready =
             |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
-        let checking =
-            |phase| matches!(phase, Phase::QuickCheck | Phase::Check | Phase::Integration);
-        let git = |phase| matches!(phase, Phase::Prepare | Phase::Commit);
-        let compatible = |other: &&Task| {
-            !(busy.provider().is_some() && busy.provider() == other.required_provider()
-                || checking(busy.phase) && checking(other.phase)
-                || git(busy.phase) && git(other.phase))
-        };
+        let compatible = |other: &&Task| busy.conflict(other).is_none();
         // Even a conflicting ready draft prevents opening a third worktree.
         let mut candidates = self.tasks.iter().filter(ready);
         let mut prepared = candidates

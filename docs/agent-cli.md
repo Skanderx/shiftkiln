@@ -24,6 +24,8 @@ The plain command `shiftkiln audit` shows the same findings. Both read one queue
 | `recovery` | `offline_claim` means a recorded claim may need recovery. Have the owner inspect worker status. |
 | `anomaly` | `missing_task`, `claim_not_queued`, `claim_phase_mismatch` and `done_without_commit` identify inconsistent records. `check_conflict`, `git_conflict` and `provider_conflict` identify both claims on an exclusive resource. Refer the numbers to the owner. |
 
+Repeated failures appear as `unchanged_failure` or `recurring_failure` when consecutive results of the same check have the same command, nonempty diagnostic and exit code. The first means the tree matches. The second means the tree changed. The bounded `history` list includes up to 16 recent matches with `resolved_at` when the same check later passed. Inspect a match locally before attributing a cause. A provider wait, schedule, pause or question alone cannot produce a match.
+
 ## Plan independent work first
 
 Start with `shiftkiln --json plan`. Look for two useful changes that can each pass checks on the same committed base. Give them separate titles, acceptance criteria and idempotency keys. Choose separate files or stable interfaces where possible. Keep changes that need the same evolving interface together.
@@ -40,6 +42,8 @@ shiftkiln --json add 'Restore keyboard focus after search' --key search/focus
 shiftkiln --json add 'Reject empty export filenames' --key export/empty
 shiftkiln --json plan
 ```
+
+Use `shiftkiln --json plan --explain` to trace the first unresolved prerequisite and see the occupied Git, check and provider slots. `downstream` counts each dependent once across all unfinished branches. An answer may leave other prerequisites, usage gates or scheduling constraints. `next_step` applies the actual dispatcher policy. A free slot does not imply a worker is online. `probe_before_call` means a new reading is required.
 
 The owner can enable **Settings → Independent tasks → Up to two** or run `shiftkiln parallel on`. One worker may then overlap implementation with checks or with a different provider’s session. It runs at most one call per provider, one check and one Git operation at a time. A planning agent should leave limits, pause, schedule and parallelism under owner control.
 
@@ -92,6 +96,10 @@ A successful `--json` operation emits a single JSON value on stdout. Errors emit
 | Command | Result |
 | --- | --- |
 | `audit` | Redacted `findings` array. Each item has `class`, `reason`, nullable `task` and `phase`, nullable `related` and `related_phase`, and a fixed `next` inspection hint. |
+| `plan --explain` | Adds `capacity` and per-task `explanation` with `reason`, `resource`, `provider`, `related`, `first_blocker`, `next_at` and `downstream`. |
+| `inbox [--all]` | Cross-project `items` ordered by downstream count and age. `later` counts optional reviews already in local main or set aside. Use `--all` to include them. |
+| `proof ID` | Tree, commit, recorded checks, local folders, approval, Try guide and missing evidence. Does not open attachments. |
+| `bench draft ID` | Owner action. Writes a new private case directory. It leaves the workflow and queue unchanged. |
 | `plan` | Open tasks and branches with `base`, `dependencies`, `factory`, `benchmark`, `after`, `waiting_for`, `waiting_on` and `state`. `ready` lists dependency-ready IDs with no known quota wait. `next_step` also checks pause, hours and available slots. It describes eligibility if the worker is running. |
 | `status` | `worker` has `mode`, `reason`, `next_at`, `task_id`, `provider` and `worker_online`. Top-level fields include `version`, `paused`, `implementer`, `reviewer`, `providers`, `schedule`, `queued`, `held`, `needs_input`, `done`, `active` and `projects`. |
 | `add`, `retry`, `cancel` | One summary with `id`, `title`, `project`, `key`, `after`, `status`, `phase`, `needs_input`, `implementer`, `reviewer`, `provider`, `waiting_on`, `attempts`, `commit` and `updated_at`. |
@@ -100,7 +108,7 @@ A successful `--json` operation emits a single JSON value on stdout. Errors emit
 | `stats [ID]` | Local counts, durations and token coverage for all retained events or one task. The ID is optional. |
 | `usage --provider claude` · `usage --provider codex` | A fresh reading with `provider`, `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
 
-In queue versions 2 through 6, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
+In queue versions 2 through 7, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
 
 Since v5, `status.parallel` is off by default. `status.running` contains all active steps. The original `active` is the oldest current claim. `show ID` reports only that task’s activity. `parallel off` lets both active steps finish. A normal `run` can overlap tasks. `run --once` always stays on one task. `run --until UNIX_SECONDS` persists a pause at that instant and exits after current steps finish. It schedules no future run.
 
@@ -113,6 +121,8 @@ When `can_check_edits` is true, Claude stopped to request host verification. The
 On task summaries, `provider` names the model provider for the current phase and is null for local steps. `waiting_on` identifies a provider whose usage prevents progress. This can occur even before the worker creates a worktree. `worker.provider` identifies the active or next model step, or the provider blocking it. Other independent tasks may still run.
 
 Read `status` without contacting a model. Honor `paused`, `pausing`, `scheduled`, `limited`, `offline`, `blocked` and `attention`. For a known wait, use `next_at` as a hint. The worker handles waking and rechecking. Do not loop on `usage` or resubmit held work under a different key.
+
+Run `shiftkiln --json proof ID` for the current tree, check history, local attachments and any `review_focus` suggestion. A pending full check still blocks the commit after an approved review. If the host exits with `75`, inspect the environment and partial log. Leave the decision to resume that same step with the owner. Retrying an incomplete check without a note preserves the remaining repair allowance. If the task already used its repair, a failing rerun stays held.
 
 Only `done` with a commit identifies a result that passed the worker's checks and independent review. Since v4, `status.to_review` counts finished results still awaiting a decision, including private drafts. Summary `human_review` is `null` for unfinished or cancelled tasks. Completed tasks report `pending`, `draft`, `accepted` or `changes_requested`. `show ID` includes `task.human` with the steps, one-based `passed` indices, `revision`, `saved`, `accepted_at`, `has_screenshot` and `fix_id`. It omits private draft text and screenshot paths. A workflow's optional acceptance gate blocks dependents until the owner accepts the relevant commit. Other work remains eligible.
 
@@ -130,7 +140,7 @@ shiftkiln --json stats 7
 The window is the last 256 recorded events **across the queue**, filtered afterwards by task when requested. It can start partway through a task. `steps` includes `legacy_steps`, which contribute duration only. `elapsed_ms` excludes schedule waits and usage probes. An interrupted step with no measured duration contributes zero.
 
 - `commits` counts approved local commits. `revisions` counts automatic repair requests. `revision_limits` counts cases held after a further failure. `needs_input` here counts requests, including those already answered.
-- `checks` and `check_ms` cover quick and full check steps. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
+- `checks` and `check_ms` cover quick, full and integration checks. Compare `implementation_ms`, `quick_check_ms`, `review_ms`, `full_check_ms` and `integration_ms` across the same set of steps. They sum activity and may overlap in wall time. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
 - `providers.claude` and `providers.codex` each give `attempts`, `reviews` (a subset), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
 
 Use `show ID` for each event's `phase`, `outcome`, `provider`, `elapsed_ms` and optional `tokens`. Treat unknown fields as extensions. Logs and prompts are unnecessary for computing these totals.

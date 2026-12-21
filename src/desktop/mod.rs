@@ -5,6 +5,7 @@ mod controls;
 mod factory;
 mod forms;
 mod human;
+mod inbox;
 mod ledger;
 mod panels;
 mod print;
@@ -130,7 +131,7 @@ enum Screen {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Filter {
     Current,
-    Held,
+    Decisions,
     Finished,
 }
 #[derive(Clone, Copy)]
@@ -156,6 +157,9 @@ enum Act {
     CheckEdits(u64),
     RetryNote,
     Reveal(u64, bool),
+    RevealProof(u64, usize, i64),
+    Regression(u64),
+    ToggleLater,
     Copy(u64),
     Dismiss,
     Start,
@@ -289,6 +293,7 @@ struct Panel {
     online: bool,
     screen: Screen,
     filter: Filter,
+    inbox: inbox::Inbox,
     history: Vec<Location>,
     pending: Option<Act>,
     return_focus: Option<FocusHandle>,
@@ -351,6 +356,7 @@ impl Panel {
             online: false,
             screen: Screen::Queue,
             filter: Filter::Current,
+            inbox: Default::default(),
             history: Vec::new(),
             pending: None,
             return_focus: None,
@@ -456,6 +462,7 @@ impl Panel {
         .detach();
         app.read();
         if live {
+            app.scan_main(cx);
             app.start();
             cx.spawn_in(w, async move |this, cx| {
                 loop {
@@ -534,6 +541,7 @@ impl Panel {
                         }
                     }
                 }
+                self.inbox.update(&s);
                 self.state = s;
             }
             Err(e) => {
@@ -570,7 +578,23 @@ impl Panel {
         let changed =
             self.modified() != self.stamp || self.online != self.store.online().unwrap_or(false);
         if changed {
-            self.read()
+            let done = self
+                .state
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Done)
+                .count();
+            self.read();
+            if self
+                .state
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Done)
+                .count()
+                != done
+            {
+                self.scan_main(cx);
+            }
         }
         let minute = now().div_euclid(60);
         if changed || self.state.active.is_some() || minute != self.displayed_minute {
@@ -1251,6 +1275,10 @@ impl Panel {
                     self.go(Screen::Queue, w, cx);
                 }
                 self.filter = filter;
+                self.inbox.later = false;
+                if filter != Filter::Current && self.live {
+                    self.scan_main(cx);
+                }
                 self.per_page = 30;
             }
             Act::Cancel(id) => {
@@ -1302,6 +1330,21 @@ impl Panel {
                 );
                 cx.reveal_path(&path);
             }
+            Act::ToggleLater => {
+                self.inbox.later = !self.inbox.later;
+            }
+            Act::RevealProof(id, index, at) => {
+                let task = self.state.task(id)?;
+                let path = task
+                    .verification
+                    .recent
+                    .get(index)
+                    .filter(|r| r.at == at)
+                    .and_then(|r| self.store.proof_dir(id, r))
+                    .context("Check files unavailable. Inspect the check logs.")?;
+                cx.reveal_path(&path);
+            }
+            Act::Regression(id) => self.create_regression(id, cx),
             Act::More => self.per_page += 30,
             _ => {}
         }

@@ -68,10 +68,22 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
             }
             serde_json::from_value(old)?
         }
-        2..=5 => serde_json::from_slice(bytes)?,
+        2..=6 => serde_json::from_slice(bytes)?,
         QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
     };
+    // The previous worker ran the full check before review. Finish its current
+    // candidate in that order, without repeating checks or losing approvals.
+    for t in &mut state.tasks {
+        t.verification = Default::default();
+        t.verification.legacy_order = matches!(
+            t.phase,
+            Phase::QuickCheck | Phase::Check | Phase::Review | Phase::Commit
+        );
+    }
+    if version == 6 {
+        return Ok(state);
+    }
     state.factories.clear();
     for t in &mut state.tasks {
         t.factory = None;
@@ -591,6 +603,7 @@ impl Store {
             base: String::new(),
             tree: String::new(),
             local_failure: String::new(),
+            verification: Default::default(),
             commit: None,
             note: String::new(),
             blocker: None,
@@ -747,9 +760,22 @@ impl Store {
                 }
                 t.feedback.clear();
                 t.tree.clear();
+                t.verification.reset();
                 t.review.clear();
             }
-            t.revised = false;
+            // Retrying an interrupted check is a local operation. A failed
+            // rerun must not silently replenish a spent model repair.
+            let local_rerun = note.trim().is_empty()
+                && matches!(t.phase, Phase::QuickCheck | Phase::Check)
+                && t.verification.last_check().is_some_and(|r| {
+                    r.phase == t.phase
+                        && r.attempt == t.attempts
+                        && r.tree == t.tree
+                        && r.outcome() == "incomplete"
+                });
+            if !local_rerun {
+                t.revised = false;
+            }
             t.interrupted = false;
             t.blocker = None;
             t.status = Status::Queued;

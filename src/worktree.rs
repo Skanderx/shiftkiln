@@ -80,6 +80,20 @@ pub fn root(dir: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(top)?)
 }
 
+/// One local walk per project. Only positive matches are evidence. A squash,
+/// missing ref or truncated history tells us nothing about personal acceptance.
+pub(crate) fn recent_main(repo: &Path) -> std::collections::HashSet<String> {
+    read(
+        repo,
+        &["rev-list", "--max-count=4096", "refs/heads/main", "--"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|sha| oid(sha).is_ok())
+    .map(str::to_owned)
+    .collect()
+}
+
 pub fn source_commit(repo: &Path) -> Result<String> {
     let commit = read(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     oid(&commit)?;

@@ -69,6 +69,25 @@ impl Screen {
         let image = self.app.capture_screenshot(self.window)?;
         let path = self.out.join(format!("{name}.png"));
         image.save(&path)?;
+        // Reuse the existing synthetic captures as local check evidence.
+        // No second render and no real project data in the screenshots.
+        if matches!(
+            name,
+            "queue"
+                | "held"
+                | "detail"
+                | "activity"
+                | "settings"
+                | "try"
+                | "add"
+                | "verification"
+                | "factory-preview"
+        ) && let Some(folder) = std::env::var_os("SHIFTKILN_PROOF_DIR")
+        {
+            let file = PathBuf::from(folder).join(format!("{name}.png"));
+            let mut dest = fs::File::create_new(file)?;
+            std::io::copy(&mut fs::File::open(&path)?, &mut dest)?;
+        }
         println!("Captured {name} {:?}", image.dimensions());
         self.app.update_window(self.window, |_, w, _| {
             for item in test_support::snapshots(w) {
@@ -792,6 +811,12 @@ fn main() -> Result<()> {
     ensure!(!store.read()?.paused, "Resume failed");
     ui.click("pause")?;
     ensure!(store.read()?.paused, "Pause failed");
+    ensure!(
+        ui.require("held")?
+            .label()
+            .unwrap_or_default()
+            .contains("Needs you")
+    );
     ui.click("held")?;
     ui.shot("held")?;
     ui.click(("task", 4_u64))?;
@@ -1774,10 +1799,41 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     t.commit = Some(git(&dir, &["rev-parse", "HEAD"])?);
     t.status = Status::Done;
     t.phase = Phase::Commit;
-    t.review = "The alignment checks passed.".into();
+    t.review =
+        "The alignment checks passed.\nVERIFY: Rotate the paper while holding the ruler.".into();
+    t.attempts = 1;
+    t.verification.attempt = 1;
+    t.verification.tree = t.tree.clone();
+    t.verification.full_ms = Some(8200);
+    t.verification.reviewed = true;
+    let folder = store.logs(1).join("proof-example");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("ruler.txt"), "Synthetic check output")?;
+    t.verification
+        .recent
+        .push(serde_json::from_value(serde_json::json!({
+            "phase":"check", "attempt":1, "tree":t.tree, "elapsed_ms":8200,
+            "at":now(), "exit":0, "files":1, "proof":"proof-example"
+        }))?);
     let path = store.home().join("queue.json");
     fs::write(&path, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1100., 808., out)?;
+    ui.click("held")?;
+    ui.click(("task", 1_u64))?;
+    ui.reach(("proof", 0_usize))?;
+    ui.shot("verification")?;
+    ui.reach("defer-review")?;
+    ui.click("defer-review")?;
+    ensure!(store.read()?.task(1)?.human.deferred);
+    ui.key("escape")?;
+    ui.require("toggle-later")?;
+    ui.absent(("task", 1_u64))?;
+    ui.click("toggle-later")?;
+    ui.click(("task", 1_u64))?;
+    ui.reach("defer-review")?;
+    ui.click("defer-review")?;
+    ensure!(!store.read()?.task(1)?.human.deferred);
+    ui.key("escape")?;
     ui.click("finished")?;
     ui.click(("task", 1_u64))?;
     ui.click("setup-try")?;

@@ -1,5 +1,7 @@
 #[path = "cli/audit.rs"]
 mod audit;
+#[path = "cli/decisions.rs"]
+mod decisions;
 #[path = "cli/factory.rs"]
 mod factory_cli;
 use anyhow::{Context, Result, ensure};
@@ -100,7 +102,19 @@ enum Action {
     /// Pin an existing combined commit for a task with several prerequisites.
     Integrate { id: u64, commit: String },
     /// Show independent branches, their pinned bases and unfinished prerequisites.
-    Plan,
+    Plan {
+        /// Include the first blocker, downstream tasks and resource availability.
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Decisions across repositories, ordered by downstream work then age.
+    Inbox {
+        /// Include optional reviews already in local main or set aside.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect local verification and evidence for a task.
+    Proof { id: u64 },
     /// Allow two independent Git tasks to overlap. One call per provider and one check at a time.
     Parallel {
         #[arg(value_parser = ["on", "off"])]
@@ -176,6 +190,10 @@ enum ReviewAction {
     Accept,
     /// Clear the decision and replay this guide.
     Restart,
+    /// Set an optional review aside without accepting it.
+    Defer,
+    /// Return a deferred review to the inbox.
+    Restore,
     /// Pin this guide in the new task form for the same repository.
     SaveGuide,
     /// Remove this guide from the new task form.
@@ -219,9 +237,10 @@ fn summary(t: &Task, s: &State) -> serde_json::Value {
         "phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
 
-fn plan(store: &Store, as_json: bool) -> Result<()> {
+fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
     let s = store.read()?;
     let at = now();
+    let graph = explain.then(|| shiftkiln::WaitGraph::new(&s));
     let mut items = Vec::new();
     let mut ready = Vec::new();
     let mut lines = Vec::new();
@@ -270,11 +289,15 @@ fn plan(store: &Store, as_json: bool) -> Result<()> {
             t.branch(),
             t.title
         ));
-        items.push(
-            json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
+        let mut item = json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
             "title":t.title,"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
-            "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)}),
-        );
+            "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)});
+        if let Some(graph) = &graph {
+            let info = s.explain(t, at, graph);
+            lines.push(decisions::explanation(&info));
+            item["explanation"] = serde_json::to_value(info)?;
+        }
+        items.push(item);
     }
     let next = s.next_step(at);
     let mode = if s.parallel {
@@ -298,12 +321,12 @@ fn plan(store: &Store, as_json: bool) -> Result<()> {
     if !s.parallel && ready.len() + s.running().count() > 1 {
         output.push_str("\nUse shiftkiln parallel on to overlap independent tasks.");
     }
-    emit(
-        as_json,
-        &json!({"parallel":s.parallel,"paused":s.paused,"next_step":next,
-        "ready":ready,"running":s.running().map(|a|a.id).collect::<Vec<_>>(),"tasks":items}),
-        output,
-    )
+    let mut report = json!({"parallel":s.parallel,"paused":s.paused,"next_step":next,
+        "ready":ready,"running":s.running().map(|a|a.id).collect::<Vec<_>>(),"tasks":items});
+    if explain {
+        report["capacity"] = decisions::capacity(&s, store.online()?, at, &mut output);
+    }
+    emit(as_json, &report, output)
 }
 
 fn status(store: &Store, as_json: bool) -> Result<()> {
@@ -394,7 +417,7 @@ fn review_view(t: &Task) -> serde_json::Value {
     json!({
         "id": t.id, "commit": t.commit, "status": t.human.status(),
         "revision": t.human.revision, "steps": t.guide(), "passed": t.human.passed,
-        "saved": t.human.saved, "accepted_at": t.human.accepted_at,
+        "saved": t.human.saved, "accepted_at": t.human.accepted_at, "deferred":t.human.deferred,
         "has_screenshot": t.human.has_screenshot(), "fix_id": t.human.fix_id,
     })
 }
@@ -451,6 +474,8 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
         Some(ReviewAction::Uncheck { step }) => Some(ReviewEdit::Step(step, false)),
         Some(ReviewAction::Accept) => Some(ReviewEdit::Accept),
         Some(ReviewAction::Restart) => Some(ReviewEdit::Restart),
+        Some(ReviewAction::Defer) => Some(ReviewEdit::Defer(true)),
+        Some(ReviewAction::Restore) => Some(ReviewEdit::Defer(false)),
         Some(ReviewAction::SaveGuide) => Some(ReviewEdit::SaveGuide(true)),
         Some(ReviewAction::UnsaveGuide) => Some(ReviewEdit::SaveGuide(false)),
         None => None,
@@ -476,6 +501,9 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
     if let Some(fix) = task.human.fix_id {
         lines.push(format!("Correction · shiftkiln show {fix}"));
     }
+    if task.human.deferred {
+        lines.push(format!("Deferred · shiftkiln review {id} restore"));
+    }
     if task.human.saved {
         lines.push(format!("Guide saved · add --guide-from {id}"));
     }
@@ -496,6 +524,11 @@ fn execute(cli: Cli) -> Result<()> {
     let auditing = matches!(cli.command, Some(Action::Audit));
     let store = if auditing {
         Store::inspect(cli.home).map_err(|_| anyhow::anyhow!("audit_unavailable"))?
+    } else if matches!(
+        cli.command,
+        Some(Action::Inbox { .. } | Action::Proof { .. } | Action::Plan { explain: true })
+    ) {
+        Store::inspect(cli.home)?
     } else {
         Store::open(cli.home)?
     };
@@ -591,7 +624,9 @@ fn execute(cli: Cli) -> Result<()> {
                 ),
             )
         }
-        Action::Plan => plan(&store, j),
+        Action::Plan { explain } => plan(&store, j, explain),
+        Action::Inbox { all } => decisions::inbox(&store, j, all),
+        Action::Proof { id } => decisions::proof(&store, j, id),
         Action::Parallel { mode } => {
             store.set_parallel(mode == "on")?;
             status(&store, j)
@@ -623,6 +658,14 @@ fn execute(cli: Cli) -> Result<()> {
                     stats.checks,
                     stats.failed_checks,
                     stats.check_ms as f64 / 1000.
+                ),
+                format!(
+                    "Implement {:.1}s · Quick {:.1}s · Review {:.1}s · Full {:.1}s · Integration {:.1}s",
+                    stats.implementation_ms as f64 / 1000.,
+                    stats.quick_check_ms as f64 / 1000.,
+                    stats.review_ms as f64 / 1000.,
+                    stats.full_check_ms as f64 / 1000.,
+                    stats.integration_ms as f64 / 1000.
                 ),
                 format!(
                     "Provider limits {} · Step errors {} · Interruptions {}",

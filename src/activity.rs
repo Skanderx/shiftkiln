@@ -71,6 +71,16 @@ pub struct Stats {
     pub checks: usize,
     pub failed_checks: usize,
     pub check_ms: u64,
+    #[serde(default)]
+    pub implementation_ms: u64,
+    #[serde(default)]
+    pub review_ms: u64,
+    #[serde(default)]
+    pub quick_check_ms: u64,
+    #[serde(default)]
+    pub full_check_ms: u64,
+    #[serde(default)]
+    pub integration_ms: u64,
     pub providers: Providers,
 }
 
@@ -124,6 +134,17 @@ impl Stats {
             StepOutcome::Failed => stats.failures += 1,
             StepOutcome::Interrupted => stats.interruptions += 1,
             StepOutcome::Passed => {}
+        }
+        let stage = match event.phase {
+            Phase::Implement => Some(&mut stats.implementation_ms),
+            Phase::Review => Some(&mut stats.review_ms),
+            Phase::QuickCheck => Some(&mut stats.quick_check_ms),
+            Phase::Check => Some(&mut stats.full_check_ms),
+            Phase::Integration => Some(&mut stats.integration_ms),
+            _ => None,
+        };
+        if let Some(duration) = stage {
+            *duration = duration.saturating_add(ms);
         }
         if matches!(
             event.phase,

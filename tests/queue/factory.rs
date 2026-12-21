@@ -54,7 +54,7 @@ fn factory_import_pins_worker_text_and_keeps_local_policy_in_charge() {
     assert!(!implementation.contains("Report concrete problems"));
     assert!(review.contains("Report concrete problems"));
     assert!(!review.contains("Preserve existing behavior"));
-    assert!(f.calls().contains("quick\nfull"));
+    assert!(f.calls().contains("quick\nusage\nreview\nfull"));
 }
 
 fn workflow(f: &Fixture) {
@@ -210,6 +210,13 @@ fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
     f.ok(&["run", "--once"]);
     let calls = f.calls();
     assert_eq!(f.ok(&["plan"])["tasks"][0]["state"], "integration");
+    assert!(
+        f.ok(&["inbox"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == 3 && row["action"] == "integrate")
+    );
     let left = f.ok(&["show", "1"])["task"]["commit"]
         .as_str()
         .unwrap()
@@ -238,7 +245,7 @@ fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
     assert_eq!(result["task"]["status"], "done");
     assert!(
         f.calls()[calls.len()..]
-            .starts_with("full\nusage\nimplement\nquick\nfull\nusage\nreview\n")
+            .starts_with("full\nusage\nimplement\nquick\nusage\nreview\nfull\n")
     );
     assert_eq!(
         fs::read_to_string(f.repo.join("README")).unwrap(),
@@ -441,7 +448,7 @@ fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
     assert_eq!(now["task"]["implementer"], "claude");
     assert_eq!(now["task"]["human"]["passed"], serde_json::json!([1]));
     assert_eq!(f.ok(&["status"])["parallel"], true);
-    assert_eq!(f.ok(&["status"])["version"], 6);
+    assert_eq!(f.ok(&["status"])["version"], 7);
 }
 
 #[test]
@@ -679,14 +686,15 @@ fn claude_replay_uses_its_pinned_specialist_after_settings_change_and_waits_for_
     let report = f.ok(&["bench", "report", "--score"]);
     let trial = &report["trials"][0];
     assert_eq!(trial["model_calls"], 1);
-    assert_eq!(trial["stats"]["checks"], 2);
+    assert_eq!(trial["stats"]["checks"], 1);
     assert!(trial["score"]["verified"].is_null());
     f.set("used", "1");
     f.ok(&["usage", "--provider", "codex"]);
     assert_eq!(f.once()["task"]["status"], "done");
     let calls = f.calls();
     assert_eq!(calls.matches("claude-implement").count(), 1);
-    assert_eq!(calls.matches("quick\nfull").count(), 1);
+    assert_eq!(calls.matches("quick\n").count(), 1);
+    assert!(calls.ends_with("review\nfull\n"));
     assert_eq!(calls.matches("review").count(), 1);
     let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
     assert!(review.contains("Consider the smallest window"));
@@ -736,4 +744,67 @@ fn audit_tracks_approval_and_cancelled_correction_without_a_worker() {
     assert_eq!(rows[0]["class"], "wait");
     assert_eq!(rows[0]["reason"], "cancelled_dependency");
     assert!(f.calls().is_empty());
+}
+
+#[test]
+fn gated_approval_stays_visible_in_main_and_drafts_are_local_importable_cases() {
+    let f = Fixture::new();
+    workflow(&f);
+    let base = git(&f.repo, &["rev-parse", "HEAD"]);
+    f.set("mode", "ok");
+    f.ok(&[
+        "add",
+        "fixture task",
+        "--route",
+        "ui",
+        "--prompt",
+        "PRIVATE brief",
+        "--step",
+        "Check the button",
+        "--accept",
+        "Tapping \"OK\" saves the current row.",
+    ]);
+    f.ok(&["add", "next fixture task", "--after", "1"]);
+    f.ok(&["resume"]);
+    let task = f.once();
+    let sha = task["task"]["commit"].as_str().unwrap();
+    git(&f.repo, &["merge", "--ff-only", sha]);
+    let row = &f.ok(&["inbox"])["items"][0];
+    assert_eq!(row["action"], "accept");
+    assert_eq!(row["downstream"], serde_json::json!([2]));
+    assert_eq!(row["in_local_main"], true);
+    f.bad(&["review", "1", "defer"]);
+    let path = f.home.join("queue.json");
+    let before = fs::read(&path).unwrap();
+    let calls = f.calls();
+    let output = f.ok(&["bench", "draft", "1"]);
+    let dir = Path::new(output["directory"].as_str().unwrap());
+    assert!(dir.starts_with(f.home.join("regressions")));
+    assert_eq!(output["activated"], false);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(calls, f.calls());
+    assert!(!f.repo.join(".shiftkiln/benchmarks").exists());
+    let case =
+        fs::read_to_string(dir.join("draft/benchmarks/regression-1/tasks/task-1.yaml")).unwrap();
+    assert!(!case.contains("PRIVATE"));
+    assert!(case.contains(&base));
+    assert!(!case.contains(sha));
+    let notes: Value = serde_json::from_slice(&fs::read(dir.join("notes.json")).unwrap()).unwrap();
+    assert_eq!(notes["base"], base);
+    assert_eq!(notes["result_commit"], sha);
+    assert!(notes["checks_fingerprint"].is_string());
+    fs::rename(
+        dir.join("draft/benchmarks"),
+        f.repo.join(".shiftkiln/benchmarks"),
+    )
+    .unwrap();
+    f.ok(&["factory", "import"]);
+    let plan = f.ok(&["bench", "plan", "regression-1"]);
+    assert_eq!(plan["tasks"][0]["base"], base);
+    assert_eq!(plan["tasks"][0]["route"], "ui");
+    assert_eq!(
+        f.ok(&["plan", "--explain"])["tasks"][0]["explanation"]["reason"],
+        "approval"
+    );
+    assert_eq!(calls, f.calls());
 }

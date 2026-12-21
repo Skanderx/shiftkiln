@@ -52,6 +52,7 @@ impl Worker {
                 "Usage check interrupted. Measurement will restart.".to_string()
             } else if task.phase == Phase::Commit
                 && !task.review.is_empty()
+                && task.check_prerequisites().is_ok()
                 && let Ok(Some(hash)) = worktree::committed(
                     &self.store.worktree(task.id),
                     task.id,
@@ -213,7 +214,7 @@ impl Worker {
         let id = task.id;
         let phase = task.phase;
         let worktree = self.store.worktree(id);
-        let preflight = match phase {
+        let preflight = task.check_prerequisites().and_then(|()| match phase {
             Phase::Implement => worktree::check_base(&worktree, id, &task.base).and_then(|_| {
                 if let Some(cmd) = &task.project.quick {
                     check::checked_args(cmd, Some(&worktree))
@@ -226,7 +227,7 @@ impl Worker {
             Phase::Review => worktree::verify(&worktree, id, &task.base, &task.tree)
                 .context("The checked tree changed. Inspect the worktree and retry with a note."),
             _ => Ok(()),
-        };
+        });
         let provider = task.provider();
         let budget = if preflight.is_ok()
             && let Some(p) = provider
@@ -244,6 +245,9 @@ impl Worker {
         let outcome =
             preflight.and_then(|_| self.execute(&mut task, parent.as_deref(), budget, &mut tokens));
         let elapsed = start.elapsed();
+        if phase == Phase::Implement && matches!(outcome, Ok(Change::Next(..))) {
+            task.verification.implementation_ms = Some(elapsed.as_millis() as u64);
+        }
         let limited = provider.filter(|_| matches!(outcome, Ok(Change::Limited)));
         let meter_guard = limited.map(|p| self.store.meter_lock(p)).transpose()?;
         if let Some(guard) = &meter_guard {
@@ -419,25 +423,43 @@ impl Worker {
                 } else {
                     (t.project.check.as_str(), "check", 1800)
                 };
+                let cmd = cmd.to_owned();
                 let logs = self.store.logs(t.id);
                 private_dir(&logs)?;
+                let started = Instant::now();
                 let outcome = check::run_local(
                     &dir,
-                    cmd,
+                    &cmd,
                     &logs.join(format!("{}-{label}.log", t.attempts)),
                     Duration::from_secs(seconds),
                     t.project.share_check_hints,
                     None,
-                    t.benchmark.as_ref(),
-                )?;
-                verify().context(
+                    Some(t),
+                );
+                let unchanged = verify().context(
                     "Files changed during the check. Inspect the worktree and retry with a note.",
-                )?;
+                );
+                t.checked(
+                    started.elapsed().as_millis() as u64,
+                    outcome.as_ref().ok().filter(|_| unchanged.is_ok()),
+                );
+                unchanged?;
+                let outcome = outcome?;
                 // Local output may contain private environment details. It never
                 // becomes part of either prompt.
                 t.local_failure.clear();
                 if outcome.exit != 0 {
-                    t.local_failure = clean(&outcome.tail, 2048);
+                    t.local_failure = if outcome.tail.is_empty() {
+                        format!("Check exited with code {} and no output.", outcome.exit)
+                    } else {
+                        clean(&outcome.tail, 2048)
+                    };
+                    if outcome.exit == check::TEMPORARY_FAILURE {
+                        bail!(
+                            "{} could not finish (exit 75). Inspect the host and log. Retry this step without a note to keep the changes.",
+                            t.phase.label()
+                        );
+                    }
                     let mut reason =
                         format!("{} failed ({cmd}, exit {}).", t.phase.label(), outcome.exit);
                     if integration {
@@ -454,8 +476,10 @@ impl Worker {
                 Ok(Change::Next(
                     if integration {
                         Phase::Implement
-                    } else if quick {
+                    } else if quick && !t.review_first() {
                         Phase::Check
+                    } else if !quick && t.review_first() {
+                        Phase::Commit
                     } else {
                         Phase::Review
                     },
@@ -475,9 +499,19 @@ impl Worker {
                     )),
                     Reply::Approved(summary) => {
                         t.review = report(&summary);
+                        ensure!(!t.review.is_empty(), "Missing review verdict");
+                        t.verification.reviewed = true;
                         Ok(Change::Next(
-                            Phase::Commit,
-                            format!("{} read-only review approved.", harness::REVIEWER.label()),
+                            if t.review_first() {
+                                Phase::Check
+                            } else {
+                                Phase::Commit
+                            },
+                            if t.review_first() {
+                                "Codex approved the staged diff. Full verification pending.".into()
+                            } else {
+                                format!("{} read-only review approved.", harness::REVIEWER.label())
+                            },
                         ))
                     }
                     Reply::Revise(findings) => Ok(Change::Revise(report(&findings))),
@@ -562,6 +596,7 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
             task.phase = Phase::Implement;
             task.interrupted = false;
             task.review.clear();
+            task.verification.reviewed = false;
             if task.revised {
                 task.status = Status::Held;
                 (

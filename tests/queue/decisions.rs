@@ -1,0 +1,358 @@
+use super::*;
+use serde_json::json;
+use std::os::unix::fs::symlink;
+
+fn host(f: &Fixture, code: &str) {
+    f.set(
+        "fixture-check",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+echo "$1" >> "$here/calls"
+test -d "$SHIFTKILN_PROOF_DIR"
+test -n "$SHIFTKILN_CHECK_DEADLINE_AT"
+test -n "$SHIFTKILN_IMPLEMENTATION_MS"
+if test "$1" = quick; then test -z "${{SHIFTKILN_QUICK_PASSED:-}}"; else test "$SHIFTKILN_QUICK_PASSED" = 1; fi
+echo private-check-marker > "$SHIFTKILN_PROOF_DIR/report.txt"
+if test "$1" = full; then
+{code}
+fi
+"#
+        ),
+    );
+}
+
+#[test]
+fn decision_views_do_not_create_a_missing_queue() {
+    let f = Fixture::new();
+    let missing = f.home.join("absent");
+    for args in [["plan", "--explain"], ["inbox", "--all"], ["proof", "1"]] {
+        let out = f
+            .cmd(&args)
+            .env("SHIFTKILN_HOME", &missing)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(!missing.exists());
+    }
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn approval_does_not_skip_full_and_a_temporary_hold_can_resume_it_locally() {
+    let f = Fixture::new();
+    host(&f, "test -f \"$here/up\" || exit 75");
+    f.set("capture", "yes");
+    f.ready("ok");
+    let hold = f.once();
+    let task = &hold["task"];
+    assert_eq!(task["status"], "held");
+    assert_eq!(task["phase"], "check");
+    assert_eq!(task["revised"], false);
+    assert_eq!(task["verification"]["reviewed"], true);
+    assert!(task["commit"].is_null());
+    assert!(task["note"].as_str().unwrap().contains("exit 75"));
+    assert_eq!(f.calls(), "usage\nimplement\nquick\nusage\nreview\nfull\n");
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(review.contains("full check (fixture-check full) is pending"));
+    let before = f.calls();
+    let report = f.ok(&["proof", "1"]);
+    assert_eq!(report["checks"][1]["result"], "incomplete");
+    assert_eq!(report["checks"][0]["files"], 1);
+    assert!(!report.to_string().contains("private-check-marker"));
+    assert!(
+        Path::new(report["checks"][0]["folder"].as_str().unwrap())
+            .join("report.txt")
+            .is_file()
+    );
+    f.set("up", "1");
+    f.ok(&["retry", "1"]);
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(f.calls(), format!("{before}full\n"));
+    let report = f.ok(&["proof", "1"]);
+    assert_eq!(report["checks"][2]["tree"], task["tree"]);
+    assert_ne!(report["checks"][1]["folder"], report["checks"][2]["folder"]);
+    assert_eq!(report["missing"], json!(["personal_review"]));
+    let stats = f.ok(&["stats", "1"]);
+    assert_eq!(
+        stats["check_ms"].as_u64(),
+        Some(stats["quick_check_ms"].as_u64().unwrap() + stats["full_check_ms"].as_u64().unwrap())
+    );
+    assert!(stats["implementation_ms"].as_u64().unwrap() > 0);
+    assert!(stats["review_ms"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn resuming_incomplete_checks_does_not_buy_a_second_repair() {
+    let f = Fixture::new();
+    host(
+        &f,
+        r#"
+if ! test -f "$here/failed-once"; then touch "$here/failed-once"; exit 1; fi
+if ! test -f "$here/timed-out"; then touch "$here/timed-out"; exit 75; fi
+exit 1
+"#,
+    );
+    f.ready("ok");
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["revised"], true);
+    assert!(held["task"]["note"].as_str().unwrap().contains("exit 75"));
+    let calls = f.calls();
+    f.ok(&["retry", "1"]);
+    let rerun = f.once();
+    assert_eq!(rerun["task"]["status"], "held");
+    assert_eq!(rerun["task"]["attempts"], 2);
+    assert_eq!(f.calls(), format!("{calls}full\n"));
+}
+
+#[test]
+fn a_changed_full_failure_requires_fresh_approval_and_the_watchdog_does_not_retry() {
+    let f = Fixture::new();
+    host(
+        &f,
+        "echo 'failed test keyboard' >&2; test -f \"$here/up\" || exit 31",
+    );
+    f.ready("ok");
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert!(held["task"]["review"].as_str().unwrap().is_empty());
+    assert_eq!(
+        f.calls(),
+        "usage\nimplement\nquick\nusage\nreview\nfull\n".repeat(2)
+    );
+    let before = f.calls();
+    let audit = f.ok(&["audit"]);
+    assert_eq!(audit["findings"][0]["reason"], "recurring_failure");
+    assert_eq!(audit["history"][0]["reason"], "recurring_failure");
+    assert!(!audit.to_string().contains("keyboard"));
+    assert_eq!(f.ok(&["inbox"])["items"][0]["alert"], "recurring_failure");
+    assert_eq!(f.calls(), before);
+    f.set("up", "yes");
+    f.ok(&["retry", "1"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+    let audit = f.ok(&["audit"]);
+    assert_eq!(audit["findings"][0]["class"], "idle");
+    assert!(audit["history"][0]["resolved_at"].is_number());
+    assert_eq!(f.calls().matches("review").count(), 3);
+}
+
+#[test]
+fn drift_or_missing_receipts_cannot_commit_an_approved_tree() {
+    for case in ["drift", "tree", "review", "full"] {
+        let f = Fixture::new();
+        host(&f, "test -f \"$here/up\" || exit 75");
+        f.ready("ok");
+        assert_eq!(f.once()["task"]["phase"], "check");
+        let before = f.calls();
+        f.set("up", "yes");
+        f.edit_state(|s| {
+            let t = &mut s["tasks"][0];
+            match case {
+                "drift" => fs::write(f.home.join("work/1/example.txt"), "drift").unwrap(),
+                "tree" => t["verification"]["tree"] = json!("wrong-tree"),
+                "review" => t["verification"]["reviewed"] = json!(false),
+                "full" => t["phase"] = json!("commit"),
+                _ => unreachable!(),
+            }
+        });
+        f.ok(&["retry", "1"]);
+        let result = f.once();
+        assert_eq!(result["task"]["status"], "held", "{case}");
+        assert!(result["task"]["commit"].is_null());
+        assert_eq!(before, f.calls());
+        assert_eq!(
+            git(&f.repo, &["rev-parse", "shiftkiln/task-1"]),
+            git(&f.repo, &["rev-parse", "main"])
+        );
+    }
+}
+
+#[test]
+fn v6_already_at_review_does_not_repeat_a_legacy_suite() {
+    let f = Fixture::new();
+    f.ready("review_blocked");
+    assert_eq!(f.once()["task"]["phase"], "review");
+    // Reconstruct the pre-upgrade state after a v6 host checked the same tree.
+    f.edit_state(|s| {
+        s["version"] = json!(6);
+        s["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("verification");
+    });
+    let before = f.calls();
+    f.set("mode", "ok");
+    f.ok(&["retry", "1"]);
+    let result = f.once();
+    assert_eq!(result["task"]["status"], "done");
+    assert_eq!(f.calls(), format!("{before}usage\nreview\n"));
+    assert_eq!(f.ok(&["proof", "1"])["missing"][0], "legacy_receipts");
+}
+
+#[test]
+fn local_history_filters_optional_work_and_never_approves_it() {
+    let f = Fixture::new();
+    f.ready("ok");
+    let result = f.once();
+    assert_eq!(f.ok(&["inbox"])["count"], 1);
+    assert_eq!(f.ok(&["review", "1", "defer"])["deferred"], true);
+    assert_eq!(f.ok(&["inbox"])["later"], 1);
+    f.ok(&["review", "1", "restore"]);
+    let commit = result["task"]["commit"].as_str().unwrap();
+    git(&f.repo, &["merge", "--ff-only", commit]);
+    let path = f.home.join("queue.json");
+    let before = fs::read(&path).unwrap();
+    let calls = f.calls();
+    assert_eq!(f.ok(&["inbox"])["count"], 0);
+    let row = &f.ok(&["inbox", "--all"])["items"][0];
+    assert_eq!(row["in_local_main"], true);
+    assert_eq!(row["human_review"], "pending");
+    assert_eq!(f.ok(&["review", "1"])["status"], "pending");
+    assert_eq!(before, fs::read(path).unwrap());
+    assert_eq!(calls, f.calls());
+    f.ok(&["review", "1", "draft", "--step", "1", "--note", "PRIVATE"]);
+    let inbox = f.ok(&["inbox"]);
+    assert_eq!(inbox["items"][0]["action"], "draft");
+    assert!(!inbox.to_string().contains("PRIVATE"));
+    f.bad(&["review", "1", "defer"]);
+}
+
+#[test]
+fn blockers_are_distinct_and_plan_explains_the_same_next_step_as_dispatch() {
+    let f = Fixture::new();
+    f.ready("blocked");
+    f.ok(&["add", "second fixture task", "--after", "1"]);
+    f.ok(&["add", "third fixture task", "--after", "2"]);
+    f.ok(&["add", "join fixture task", "--after", "3", "--after", "1"]);
+    f.ok(&["add", "another fixture task"]);
+    assert_eq!(f.once()["task"]["status"], "held");
+    let before = f.calls();
+    let inbox = f.ok(&["inbox"]);
+    assert_eq!(inbox["items"][0]["downstream"], json!([2, 3, 4]));
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["next_step"], f.ok(&["plan"])["next_step"]);
+    assert_eq!(plan["next_step"], 5);
+    assert_eq!(plan["tasks"][2]["explanation"]["first_blocker"], 1);
+    assert_eq!(plan["tasks"][4]["explanation"]["reason"], "next");
+    assert_eq!(plan["capacity"]["free_slots"], 1);
+    assert_eq!(before, f.calls());
+}
+
+#[test]
+fn proof_directories_reject_links_and_unsafe_entries() {
+    let f = Fixture::new();
+    host(
+        &f,
+        "ln -s \"$here/calls\" \"$SHIFTKILN_PROOF_DIR/data.txt\"",
+    );
+    f.ready("ok");
+    f.once();
+    let result = f.ok(&["proof", "1"]);
+    assert!(result["checks"][1]["folder"].is_null());
+    let original = result["checks"][0]["folder"].as_str().unwrap();
+    fs::rename(original, f.home.join("moved")).unwrap();
+    symlink(&f.bin, original).unwrap();
+    assert!(f.ok(&["proof", "1"])["checks"][0]["folder"].is_null());
+    f.edit_state(|s| s["tasks"][0]["verification"]["recent"][0]["proof"] = json!("../../bin"));
+    assert!(f.ok(&["proof", "1"])["checks"][0]["folder"].is_null());
+}
+
+#[test]
+fn explain_respects_gates_and_serial_resources_without_probing_any_account() {
+    let f = Fixture::new();
+    for title in ["parser", "layout", "navigation"] {
+        f.ok(&["add", title]);
+    }
+    f.ok(&["parallel", "on"]);
+    assert_eq!(
+        f.ok(&["plan", "--explain"])["tasks"][0]["explanation"]["reason"],
+        "paused"
+    );
+    f.ok(&["resume"]);
+    f.edit_state(|s| {
+        s["tasks"][0]["phase"] = json!("quick_check");
+        s["tasks"][1]["phase"] = json!("check");
+        s["tasks"][2]["phase"] = json!("implement");
+        s["active"] = json!({"id":1,"phase":"quick_check","since":now(),"probing":false});
+    });
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["capacity"]["check_in_use_by"], 1);
+    assert_eq!(plan["capacity"]["free_slots"], 1);
+    assert_eq!(plan["next_step"], 3);
+    assert_eq!(plan["tasks"][1]["explanation"]["reason"], "check_busy");
+    f.edit_state(|s| {
+        s["tasks"][0]["phase"] = json!("review");
+        s["active"]["phase"] = json!("review");
+    });
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["next_step"], 2);
+    assert_eq!(plan["tasks"][2]["explanation"]["reason"], "provider_busy");
+    assert_eq!(plan["capacity"]["providers"]["codex"]["busy"], 1);
+    let reset = now() + 7200;
+    f.edit_state(|s| {
+        s["active"] = Value::Null;
+        s["usage"] =
+            json!({"checked_at":now(),"windows":[{"name":"5h","used":100,"resets_at":reset}]});
+    });
+    let next = f.ok(&["plan", "--explain"]);
+    assert_eq!(next["tasks"][2]["explanation"]["reason"], "provider_wait");
+    assert_eq!(next["tasks"][2]["explanation"]["next_at"], reset);
+    assert_eq!(next["next_step"], 2);
+    assert_eq!(f.ok(&["audit"])["findings"][0]["class"], "wait");
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn identical_silent_exit_codes_are_not_evidence_of_the_same_failure() {
+    let f = Fixture::new();
+    host(&f, "exit 1");
+    f.ready("ok");
+    assert_eq!(f.once()["task"]["status"], "held");
+    let audit = f.ok(&["audit"]);
+    assert_eq!(audit["findings"][0]["reason"], "held");
+    assert!(audit["history"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn matching_diagnostics_require_a_real_failure_and_include_the_check_identity() {
+    let f = Fixture::new();
+    host(&f, "echo 'same failed test' >&2; exit 34");
+    f.ready("ok");
+    assert_eq!(f.once()["task"]["status"], "held");
+    f.edit_state(|s| {
+        let v = &mut s["tasks"][0]["verification"]["recent"];
+        v[1]["tree"] = v[3]["tree"].clone();
+    });
+    assert_eq!(
+        f.ok(&["audit"])["findings"][0]["reason"],
+        "unchanged_failure"
+    );
+    f.edit_state(|s| {
+        // Simulate a different diagnostic on the previous attempt.
+        s["tasks"][0]["verification"]["recent"][1]["signature"] = json!("other");
+    });
+    assert_eq!(f.ok(&["audit"])["findings"][0]["reason"], "held");
+    assert!(f.ok(&["audit"])["history"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn review_suggestions_can_never_accept_or_change_the_guide() {
+    let f = Fixture::new();
+    f.ok(&["add", "fixture task", "--step", "Try one press"]);
+    f.set("mode", "ok");
+    f.ok(&["resume"]);
+    f.once();
+    f.edit_state(|s| {
+        s["tasks"][0]["review"] = json!("Approved\nVERIFY: Try a second press");
+    });
+    let row = &f.ok(&["inbox"])["items"][0];
+    assert_eq!(row["review_focus"], "Try a second press");
+    assert_eq!(row["human_review"], "pending");
+    let proof = f.ok(&["proof", "1"]);
+    assert_eq!(proof["guide"], json!(["Try one press"]));
+    assert_eq!(proof["review_focus"], "Try a second press");
+    f.bad(&["review", "1", "accept"]);
+}

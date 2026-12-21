@@ -47,6 +47,12 @@ The [shared review model](../src/review.rs) and [launcher](../src/launch.rs) kee
 
 [Try, Guide and feedback](human-review.md) use the existing desktop and CLI. Synchronized before-and-after playback remains outside this release.
 
+## Verification cost and owner decisions
+
+A project can register a cheap first command and a separate full command. Preserve independent review and the entire suite on every accepted tree. Run the cheap check first and move the full suite behind approval. When either a check or reviewer requests a change, start a fresh verification record for the next tree. An incomplete check holds the current step. Measure per-phase duration, repair count and repeat failures with the same input instead of estimating from model responses.
+
+[Needs you](human-review.md) ranks decisions by distinct downstream tasks, with older decisions first on ties. A local main history match can set aside optional reviews. Acceptance, integration, retry and publication always require separate decisions. [Regression drafts](open-factory.md#save-a-regression-draft) preserve a starting point without running a model. The [read-only planner](agent-cli.md#plan-independent-work-first) and audit use the same quota, prerequisite and resource policies as the worker.
+
 ## Two-provider acceptance criteria
 
 - Pin the implementer at enqueue and keep it through retries, one permitted repair and changes to the default. Treat version 1 tasks as Codex tasks. Test duplicate keys and a default change while drafting.
@@ -60,7 +66,7 @@ Provider operations and their permissions are compiled into the app. Workflows s
 
 Use `scripts/check` to exercise the [offline scenarios](../tests/queue.rs) with real Git trees and deterministic provider responses. Compare outcomes, model attempts and checks for each case. The two CLI fixtures log the operations they receive, so the assertions can catch an unwanted call even if it fails.
 
-- Complete work should pass the checks and one review. One genuine check failure can trigger one repair. Identical quick and full commands should run once.
+- A rejected draft with a quick check should run zero full suites. An approved candidate needs a full pass before commit. One genuine check failure can trigger one repair and requires fresh approval after edits. Identical quick and full commands run once.
 - An implementation asking a question after a partial edit must stay held with zero checks or reviews. A blocked review should be able to resume without a second implementation.
 - Missing host tools should cost no model attempt. A check stopped by a signal must leave the checked files available for retry.
 - Older events and missing token reports must stay distinguishable from measured zeroes. `shiftkiln --json stats ID` gives the [local measurements](agent-cli.md#read-recent-results-without-a-provider-call) for one task.

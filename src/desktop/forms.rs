@@ -590,7 +590,7 @@ impl Panel {
                 s.child(bold("Review the suggested full check for this folder.", 14., INK))
             })
             .child(small(
-                "Quick check runs first if set. Use one command per field or a trusted script for multiple steps.",
+                "With a quick check, Codex reviews before the full check. Use one command per field or a trusted script.",
             ));
         let launcher = col()
             .gap(px(6.))

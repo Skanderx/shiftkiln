@@ -3,7 +3,10 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::{
+    fs::{MetadataExt, PermissionsExt},
+    process::CommandExt,
+};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,12 +15,52 @@ use std::time::{Duration, Instant};
 const LOG_LIMIT: usize = 128 * 1024;
 const TAIL_LIMIT: usize = 2048;
 const HINT_LIMIT: u64 = 1024;
+// EX_TEMPFAIL is reserved for trusted checks that could not finish.
+pub(crate) const TEMPORARY_FAILURE: i32 = 75;
 
 #[derive(Debug)]
 pub struct Outcome {
     pub exit: i32,
     pub hint: Option<String>,
     pub tail: String,
+    pub proof: Option<String>,
+    pub files: usize,
+}
+
+// Checks may leave a small local demonstration alongside the log. We never
+// interpret the contents, follow links, or pass these files to a provider.
+fn evidence(dir: Option<tempfile::TempDir>) -> (Option<String>, usize) {
+    let Some(dir) = dir else { return (None, 0) };
+    if dir.path().is_symlink() {
+        return (None, 0);
+    }
+    let mut count = 0;
+    if let Ok(files) = dir.path().read_dir() {
+        for file in files.take(17) {
+            let Ok(file) = file else { return (None, 0) };
+            if count == 16
+                || !file.file_type().is_ok_and(|f| f.is_file())
+                || !file
+                    .metadata()
+                    .is_ok_and(|m| m.nlink() == 1 && m.len() <= 12 * 1024 * 1024)
+                || !matches!(
+                    file.path().extension().and_then(|e| e.to_str()),
+                    Some("png" | "jpg" | "jpeg" | "mp4" | "mov" | "json" | "txt")
+                )
+            {
+                return (None, 0);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return (None, 0);
+    }
+    let name = dir
+        .keep()
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned());
+    (name, count)
 }
 
 fn arguments(command: &str) -> Result<Vec<String>> {
@@ -113,7 +156,7 @@ pub(crate) fn run_local(
     timeout: Duration,
     share_hints: bool,
     trial: Option<(&crate::Trial, &AtomicBool)>,
-    benchmark: Option<&crate::Benchmark>,
+    task: Option<&crate::Task>,
 ) -> Result<Outcome> {
     let kind = if trial.is_some() {
         "Try command"
@@ -124,6 +167,10 @@ pub(crate) fn run_local(
     ensure!(!timeout.is_zero(), "{kind} timeout must be positive");
     let folder = log.parent().context("missing log folder")?;
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    let proof = trial
+        .is_none()
+        .then(|| tempfile::Builder::new().prefix("proof-").tempdir_in(folder))
+        .transpose()?;
     let hint = share_hints
         .then(|| tempfile::NamedTempFile::new_in(folder))
         .transpose()?;
@@ -167,13 +214,30 @@ pub(crate) fn run_local(
         .stdout(output.try_clone()?)
         .stderr(output)
         .process_group(0);
-    if let Some(b) = benchmark {
+    if let Some(t) = task {
+        let v = &t.verification;
+        if v.tree == t.tree && v.attempt == t.attempts && !t.tree.is_empty() {
+            if let Some(ms) = v.implementation_ms {
+                cmd.env("SHIFTKILN_IMPLEMENTATION_MS", ms.to_string());
+            }
+            if t.phase == crate::Phase::Check && v.quick_ms.is_some() {
+                cmd.env("SHIFTKILN_QUICK_PASSED", "1");
+            }
+        }
+    }
+    if let Some(b) = task.and_then(|t| t.benchmark.as_ref()) {
         cmd.env("SHIFTKILN_BENCHMARK_SUITE", &b.suite)
             .env("SHIFTKILN_BENCHMARK_CASE", &b.case)
             .env("SHIFTKILN_BENCHMARK_VARIANT", &b.variant);
     }
     if let Some(file) = &hint {
         cmd.env("SHIFTKILN_HINT_FILE", file.path());
+    }
+    if let Some(dir) = &proof {
+        cmd.env("SHIFTKILN_PROOF_DIR", dir.path()).env(
+            "SHIFTKILN_CHECK_DEADLINE_AT",
+            (crate::now() + timeout.as_secs() as i64).to_string(),
+        );
     }
     if let Some((trial, stop)) = trial {
         ensure!(!stop.load(Ordering::Relaxed), "Try stopped");
@@ -247,18 +311,18 @@ pub(crate) fn run_local(
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
+    let (proof, files) = evidence(proof);
     Ok(Outcome {
+        proof,
+        files,
         exit,
         hint: if exit == 0 {
             None
         } else {
             hint.as_ref().and_then(read_hint)
         },
-        tail: if tail.is_empty() {
-            status.to_string()
-        } else {
-            tail[tail.ceil_char_boundary(tail.len().saturating_sub(TAIL_LIMIT))..].to_owned()
-        },
+        // A silent exit has no diagnostic to match across attempts.
+        tail: tail[tail.ceil_char_boundary(tail.len().saturating_sub(TAIL_LIMIT))..].to_owned(),
     })
 }
 

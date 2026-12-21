@@ -109,6 +109,17 @@ Assume the new task is 9. Once both prerequisites are approved, the plan says `i
 
 Git must find every prerequisite commit in that history. A squash or cherry-pick lacks the required ancestry. Shiftkiln runs the full registered check on the combined tree before asking a model to work. A failure holds the task with an integration log. Fix the environment and retry without a note, or cancel and requeue with a different base. After implementation, the usual checks and independent review still run.
 
+## Save a regression draft
+
+When a defect recurs, open the held or completed task and choose **Save regression draft**. The CLI equivalent is `shiftkiln bench draft 7`. The project needs an active factory, a matching route and a locally available starting commit. A draft cannot change your workflow, start a replay or submit another task.
+
+The new private directory contains two parts.
+
+- `notes.json` records the source task, starting commit, candidate tree, result commit when available, reason, last check and workflow and check fingerprints. Keep these notes local.
+- `draft/benchmarks/regression-7/` contains a validated suite and one case. The prompt starts with the title. Success criteria come from the explicit acceptance text or first owner-entered step. A missing expectation gets a reminder to write one. The files use JSON syntax, which the YAML loader accepts. Original prompts, agent reports, fix notes, screenshots and logs stay out of the draft.
+
+Edit the case to describe one observable outcome. Check that the failure happens at the pinned starting commit and that the fix resolves it. Review all text for private material before copying the suite into your project definition. If you decide to adopt the case, validate and preview that definition before importing it. Plan a replay separately and review the pinned provider and check command before spending usage.
+
 ## Replay a historical case
 
 Start with a small case whose behavior you can verify. Capture its **starting** commit locally, before the fix. Keep the registered check independent of the change where possible. For the design example above, create `.shiftkiln/benchmarks/layout/suite.yaml`.

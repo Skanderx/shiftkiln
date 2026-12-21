@@ -8,7 +8,7 @@ A local coding task queue with a native [GPUI](https://github.com/zed-industries
 
 <!-- Task flow, safety invariants and default policy from src/worker.rs, src/model.rs and src/worktree.rs -->
 
-Each task starts in a separate Git worktree. Your chosen CLI implements the change and handles any revision. Your local checks run before a fresh read-only Codex session reviews the staged diff. Shiftkiln commits only the tree that passed those steps. [Try the finished change](docs/human-review.md), check it against a guide and send a correction from that commit. You decide what to merge or push.
+Each task starts in a separate Git worktree. Your chosen CLI implements the change and handles any revision. With a distinct quick check, Shiftkiln runs it first, asks Codex to review the staged diff in a fresh read-only session, then runs the expensive suite only on approval. With one check, that check runs before review. Both paths require a full pass and approval on the same Git tree before commit. [Try the finished change](docs/human-review.md), check it against a guide and send a correction from that commit. You decide what to merge or push.
 
 Keep project workflows and regression cases in Git with the [Open Factory profile](docs/open-factory.md). Choose specialized instructions per task, hold dependent work for human approval and replay a change from its original commit. Planning, preview and reporting run locally.
 
@@ -35,7 +35,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.7 uses the same v6 queue as 0.6. When upgrading from v1 through v5, your assignments, review decisions and existing parallel setting carry over. Starting the worker or changing a legacy queue saves it as v6. Clients older than 0.6 cannot read v6. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.8 reads queue versions 1 through 7. Starting a worker or changing an older queue saves it as v7. Upgrade both clients together. Existing candidates finish in their original check order. Earlier releases cannot read v7. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
 
 **CLI only**
 
@@ -97,13 +97,28 @@ Check each step and choose **Accept**, or select **Needs a fix** to describe a p
 - **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check and each model turn have separate 30-minute deadlines. Shiftkiln shows the real session deadline to the model and in the queue. When you register identical quick and full commands, only the full check runs.
 - **Held** means the task needs attention. One automatic revision is allowed after a failed check or review. Further failures, unexpected changes and interrupted work stop that task. Other independent tasks can proceed. Open the task to see the reason, local logs, worktree and retry controls.
 
+## Keep verification light
+
+Pick a quick check that catches likely mistakes in seconds. Reserve simulator runs, release builds and broad suites for the full check. Claude has file tools only. Codex implementers can run targeted probes and are asked to leave registered checks to the host. A summary from an agent cannot substitute for a check.
+
+Use **Activity** or `shiftkiln stats` to compare implementation, quick check, review and full check time. **Queue → Needs you** puts decisions with the most downstream work first. Open a result to try it, inspect local evidence or save a private regression draft. Choose **Later** to set aside an optional review.
+
+```sh
+shiftkiln plan --explain
+shiftkiln inbox
+shiftkiln proof 7
+shiftkiln audit
+```
+
+A check that cannot finish because of a temporary host problem can exit with **75**. That holds the same step without requesting a code repair. After resolving the problem, retry without a note. [Check evidence and recovery](docs/provider.md#verification-and-local-evidence) covers the script contract.
+
 ## When a task stops
 
 <!-- Task criteria and reporting from src/harness.rs, src/provider.rs, src/worker.rs, src/store.rs, src/desktop/panels.rs and src/desktop/ledger.rs -->
 
 Give the agent a goal and, optionally, a reason and **acceptance criteria**. The implementer, any repair session and the reviewer all see the same criteria.
 
-Open the task in **Held** to see why it stopped. Shiftkiln keeps the edits on the task branch and shows the next action above the agent's report.
+Open the task in **Queue → Needs you** to see why it stopped. Shiftkiln keeps the edits on the task branch and shows the next action above the agent's report.
 
 - **Needs input** means the agent has a question. Choose **Answer**, enter the decision and select **Send and restart**. The CLI equivalent is `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. Your answer goes to implementation and review.
 - **Awaiting checks** means Claude needs Shiftkiln to run a project check. Claude has file tools only. Choose **Check existing edits** to queue the changes for the project's checks and independent Codex review. This skips another implementation call. Pause, work hours and usage limits still apply.
