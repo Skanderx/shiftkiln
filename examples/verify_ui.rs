@@ -190,7 +190,7 @@ impl Screen {
                 let item =
                     test_support::find(w, &[], &id).unwrap_or_else(|| panic!("Missing {id:?}"));
                 let b = item.bounds();
-                // Use the actual scroll viewport. The housing, tabs and pinned
+                // Use the actual scroll viewport. The tabs and pinned
                 // form footer can all hide the centre of a partially visible key.
                 let page = test_support::find(w, &[], &"main".into())
                     .expect("Missing scroll viewport")
@@ -321,6 +321,35 @@ XCTAssertEqual(preview.angle, 30)
         store.read()?.task(t.id)?.phase == shiftkiln::Phase::Check && store.read()?.paused,
         "Check action should queue the snapshot without resuming the worker"
     );
+    Ok(())
+}
+
+// The scroll viewport fills the window below the tabs. Only the controls keep a reading inset.
+fn fills_window(ui: &mut Screen, with_queue: bool) -> Result<()> {
+    let viewport = ui
+        .app
+        .update_window(ui.window, |_, w, _| w.viewport_size())?;
+    let page = ui.require("main")?.bounds();
+    let tabs = ui.require("queue")?.bounds();
+    ensure!(
+        page.left() == px(0.)
+            && page.right() == viewport.width
+            && page.top() == tabs.bottom()
+            && page.bottom() == viewport.height,
+        "Unexpected frame around the page: {page:?} in {viewport:?}"
+    );
+    if with_queue {
+        let first = ui.require("current")?.bounds();
+        let last = ui.require("new-task")?.bounds();
+        let pause = ui.require("pause")?.bounds();
+        ensure!(
+            first.left() > px(0.)
+                && first.left() <= px(24.)
+                && first.left() == viewport.width - last.right()
+                && last.right() == pause.right(),
+            "Queue and toolbar must use the same window margins at {viewport:?}"
+        );
+    }
     Ok(())
 }
 
@@ -474,6 +503,7 @@ fn main() -> Result<()> {
     {
         let mut ui = Screen::new(&store, 1072., 736., &out)?;
         ui.shot("welcome")?;
+        fills_window(&mut ui, false)?;
         ui.absent("pause")?;
         ui.key("cmd-2")?;
         ui.shot("empty-activity")?;
@@ -716,6 +746,7 @@ fn main() -> Result<()> {
     fs::write(&state, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1072., 736., &out)?;
     ui.shot("queue")?;
+    fills_window(&mut ui, true)?;
     ui.click("usage-claude")?;
     ui.require("refresh-claude")?;
     ui.shot("usage")?;
@@ -1209,6 +1240,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         };
         let mut ui = Screen::new(store, width as f32, height, out)?;
         ui.shot(&format!("queue-{width}"))?;
+        fills_window(&mut ui, true)?;
         rows_line_up(&mut ui)?;
         let first = ui.require("question")?.bounds();
         ensure!(
@@ -1230,6 +1262,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         if [320, 396, 768, 920, 1280].contains(&width) {
             ui.key("cmd-2")?;
             ui.shot(&format!("activity-{width}"))?;
+            fills_window(&mut ui, false)?;
             ui.key("cmd-,")?;
             ui.shot(&format!("settings-{width}"))?;
             ui.require("save")?;
@@ -1341,6 +1374,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     for width in [320, 396, 840, 1072] {
         let mut ui = Screen::new(store, width as f32, 682., out)?;
         ui.shot(&format!("stress-{width}"))?;
+        fills_window(&mut ui, true)?;
         rows_line_up(&mut ui)?;
         ui.click("usage-claude")?;
         ui.shot(&format!("resets-{width}"))?;

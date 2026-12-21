@@ -42,7 +42,7 @@ B takes more layout work and reserves less width for long titles during inspecti
 
 ![Queue with a paused shift, work hours, two provider readings and a question above three tasks](queue.png)
 
-The [slate controls](../src/desktop/brick.rs) sit over a [staggered ecru wall](../assets/wall.svg). Courses are 48 points high. Four brick lengths tile across the window. Each button keeps a fixed hit area while the face moves. Tabs sit six points apart, and the selected tab meets the reading surface. The palette draws on Sanzo Wada’s color combinations 167 and 296.
+The slate toolbar and cream workspace fill the window. Queue and Activity expand with it. The scroll area reaches both sides and the bottom edge, with padding inside for controls and text. Forms stay centered at a comfortable reading width. Each [raised button](../src/desktop/brick.rs) keeps a fixed hit area while its face moves. Tabs sit six points apart, and the selected tab meets the reading surface. The palette draws on Sanzo Wada’s color combinations 167 and 296.
 
 ### Native screens
 
@@ -82,9 +82,10 @@ All five original findings were addressed. During verification a separate access
 
 ## Verification
 
-- `scripts/check` passed on macOS for version 0.7.0 with formatting, Clippy, three offline simulator tests, 49 unit tests and 88 integration tests. The separate CLI-only configuration passed 33 unit tests and the same 88 integration tests.
+- `scripts/check` passed on macOS for version 0.7.1 with formatting, Clippy, three offline simulator tests, 46 unit tests and 88 integration tests. The separate CLI-only configuration passed 33 unit tests and the same 88 integration tests.
 - Build with `cargo build --locked --features ui-tests --example verify-ui`, then run `target/debug/examples/verify-ui target/screens --sweep`. With a custom Cargo target directory, use its `debug/examples` directory. The equivalent one-command run is in [Develop](../README.md#develop). The native Metal exercise passed with 187 captures at 16 window widths. The count represents scenes captured during interaction sequences.
 - The main Queue and detail pass sampled 320, 390, 396, 675, 768, 919, 920, 1024, 1100, 1280 and 1440 points. Additional scenes covered 640, 840, 850, 1040 and 1072. The two narrowest widths deliberately go below the Mac window minimum. Every captured button had a name, a target at least 24 points on each axis and horizontal bounds inside the window within one point. The first question action fit vertically throughout the main width pass.
+- The native exercise checks that the scroll area fills the window below the tabs and that Queue shares its side margins with the toolbar. A separate measurement pass covered 174 window sizes from 320 to 2560 points wide at heights of 454 and 790 points. Queue, Activity, Settings and New task reached both sides. Form actions stayed aligned with the narrower fields. All 187 captures showed the expected app surfaces at the four corners.
 - On a fresh queue, open Activity, start a connection, go back and register a temporary checkout. Submit an incomplete form, toggle hint sharing and complete the connection by keyboard. Switch the implementer while drafting. Submission remains disabled until the new recipient is confirmed. A concurrent edit to an unrelated preference survives saving. A conflicting change leaves the stored hours intact and exposes Reload settings.
 - Open a held question in one selection. Type a multiline answer. Try to navigate, keep editing, then explicitly discard. Test an actual retry, a cancelled task with two-step confirmation, opening a prerequisite and going back, and closing with unsaved work. In a queue of 52 tasks and 10 repositories, load more, inspect tasks 52 and 51 and press Escape. The original row returned to the same coordinates.
 - Inspect work outside scheduled hours, quota waits, active and pausing workers, a blocked provider, an imminent deadline, a failed check and closing the app. The fixture uses an isolated worker lease. Only the empty close exercise starts an idle worker. Real queue data and live provider calls are excluded. Tests cover overnight hours, spring and autumn clock changes, stale readings and incomplete token totals.
@@ -94,6 +95,6 @@ All five original findings were addressed. During verification a separate access
 
 **Project workflows.** Run `verify-ui` with `--factory-only` to open a synthetic repository, review and activate its definition, preview a case and queue it while paused. The exercise checks that the preview creates no tasks, submits a separate task with the selected gate and opens the recorded trial at 320 points. The full sweep includes this path.
 
-**Not verified** — Manual VoiceOver output, macOS display zoom, the Finder folder and screenshot pickers, physical phones and live subscription accounts. The tests use typed paths, synthetic readings and an offscreen renderer at 2× scale. The reviewed app uses one light theme and English copy.
+**Not verified** — Manual VoiceOver output, localized and right-to-left text, macOS display zoom, the Finder folder and screenshot pickers, physical phones and live subscription accounts. The tests use typed paths, synthetic readings and an offscreen renderer at 2× scale. The reviewed app uses one light theme and English copy.
 
 **Approve** for the inspected scope. No high-severity finding remains.

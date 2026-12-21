@@ -1027,10 +1027,9 @@ impl Panel {
     }
 
     fn content(&self, width: f32, wide: bool, cx: &Context<Self>) -> Div {
-        let layout_width = width.min(1324.);
         let split = matches!(self.screen, Screen::Detail(_)) && wide;
         let mut center = row().flex_1().min_h_0().w_full().items_stretch();
-        let mut page_width = layout_width;
+        let mut page_width = width;
         if split {
             let left = (width * 0.39).clamp(364., 500.);
             page_width = (width - left).min(880.);
@@ -1097,22 +1096,16 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = f32::from(w.viewport_size().width);
-        let shell = super::brick::Layout::new(view, f32::from(w.viewport_size().height));
-        let width = shell.width;
+        let viewport = w.viewport_size();
+        let width = f32::from(viewport.width);
+        let wide = width >= 920.;
         while self.list_focus.len() < self.per_page + 1 {
             self.list_focus.push(cx.focus_handle());
         }
         let app = col()
             .id("app")
             .size_full()
-            .relative()
-            .items_center()
-            .px(px(shell.gutter))
-            .pt(px(shell.top))
-            .pb(px(shell.top + 6.))
-            .bg(rgb(0xc2ae93))
-            .child(super::brick::wall(shell.top + 1.))
+            .bg(rgb(PAPER))
             .text_color(rgb(INK))
             .font_family(".SystemUIFont")
             .text_size(px(15.))
@@ -1137,20 +1130,10 @@ impl Render for Panel {
             }))
             .on_key_down(cx.listener(Self::list_keys));
         if self.closing {
-            return app.child(
-                shell
-                    .frame()
-                    .child(self.closing_panel(width).rounded(px(9.))),
-            );
+            return app.child(self.closing_panel(width));
         }
         if self.pending.is_some() {
-            return app.child(
-                shell.frame().pt(px(shell.rim)).child(
-                    self.discard_prompt(width, cx)
-                        .rounded(px(8.))
-                        .bg(rgb(PAPER)),
-                ),
-            );
+            return app.child(self.discard_prompt(width, cx));
         }
         // A refresh can dismiss the dialog outside an input action.
         if let Some(handle) = self.return_focus.take() {
@@ -1173,20 +1156,15 @@ impl Render for Panel {
                 self.reveal_command.set(command);
             }
         }
-        let content = self.content(width, view >= 920., cx);
-        if view >= 920.
-            && let Some(anchor) = self.reveal.take()
-        {
+        let content = self.content(width, wide, cx);
+        if wide && let Some(anchor) = self.reveal.take() {
             anchor.scroll_to(w, cx);
         }
         let paper = col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(8.))
             .overflow_hidden()
-            .bg(rgb(PAPER))
-            .shadow(lip(0xc9bfa3, 3.))
             .when_some(self.review_ui.running_task(), |s, id| {
                 s.child(
                     row()
@@ -1218,10 +1196,9 @@ impl Render for Panel {
                 |s| s.child(self.form_footer(width, cx)),
             );
         app.child(
-            shell
-                .frame()
-                .child(self.navigation(width, shell.short, cx))
-                .child(paper),
+            self.navigation(width, viewport.height < px(570.), cx)
+                .bg(rgb(NIGHT)),
         )
+        .child(paper)
     }
 }

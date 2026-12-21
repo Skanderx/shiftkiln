@@ -557,18 +557,20 @@ impl Panel {
                 },
             );
             let scroll = self.scroll.clone();
-            let anchor =
-                (reveal == Some(id)).then(|| gpui::ScrollAnchor::for_handle(scroll.clone()));
             div()
                 .min_w_0()
                 .flex_1()
-                .child(group.id(name).anchor_scroll(anchor.clone()))
-                .when_some(anchor, |s, anchor| {
-                    s.on_children_prepainted(move |children, w, cx| {
+                .child(group.id(name))
+                .when(reveal == Some(id), |s| {
+                    s.on_children_prepainted(move |children, w, _| {
                         let viewport = scroll.bounds();
                         let bounds = children[0];
                         if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
-                            anchor.scroll_to(w, cx);
+                            // Apply the measured offset now. A delayed scroll from a previous
+                            // field can otherwise undo a later Tab or folder change.
+                            let mut offset = scroll.offset();
+                            offset.y += viewport.top() - bounds.top();
+                            scroll.set_offset(offset);
                             w.on_next_frame(|w, _| w.refresh());
                         }
                     })

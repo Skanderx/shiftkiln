@@ -4,7 +4,7 @@ use super::*;
 use gpui::{Div, RenderImage, SvgRenderer, img, svg};
 use std::sync::LazyLock;
 
-pub(super) fn raster(bytes: &[u8], scale: f32) -> Option<Arc<RenderImage>> {
+fn raster(bytes: &[u8], scale: f32) -> Option<Arc<RenderImage>> {
     SvgRenderer::new(Arc::new(()))
         .render_single_frame(bytes, scale)
         .ok()
