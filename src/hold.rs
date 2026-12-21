@@ -123,6 +123,7 @@ impl Store {
                 "Only a file-only implementation waiting on host checks can hand off its edits"
             );
             task.stage_edits(&self.worktree(id))?;
+            task.verification.handoff = true;
             let report = task
                 .blocker
                 .take()

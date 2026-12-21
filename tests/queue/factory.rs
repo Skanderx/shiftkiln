@@ -448,7 +448,7 @@ fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
     assert_eq!(now["task"]["implementer"], "claude");
     assert_eq!(now["task"]["human"]["passed"], serde_json::json!([1]));
     assert_eq!(f.ok(&["status"])["parallel"], true);
-    assert_eq!(f.ok(&["status"])["version"], 7);
+    assert_eq!(f.ok(&["status"])["version"], 8);
 }
 
 #[test]
@@ -807,4 +807,44 @@ fn gated_approval_stays_visible_in_main_and_drafts_are_local_importable_cases() 
         "approval"
     );
     assert_eq!(calls, f.calls());
+}
+
+#[test]
+fn global_opt_in_cannot_remove_a_gate_or_combined_branch_review() {
+    let f = Fixture::new();
+    workflow(&f);
+    f.ok(&[
+        "agents",
+        "--include-workflows",
+        "on",
+        "--review",
+        "same-session",
+    ]);
+    let gated = f.ok(&[
+        "add",
+        "gated fixture task",
+        "--route",
+        "ui",
+        "--expect-review",
+        "independent",
+    ]);
+    assert_eq!(gated["review_path"], "independent");
+    assert!(gated["factory"]["gate"].is_string());
+    let normal = f.ok(&[
+        "add",
+        "plain fixture task",
+        "--expect-review",
+        "same-session",
+    ]);
+    assert_eq!(normal["review_path"], "same-session");
+    let joint = f.ok(&["add", "joined fixture task", "--after", "1", "--after", "2"]);
+    assert_eq!(joint["review_path"], "independent");
+    f.set("capture", "1");
+    f.ok(&["resume"]);
+    let reviewed = f.once();
+    assert_eq!(reviewed["task"]["verification"]["reviewed"], true);
+    let prompt = fs::read_to_string(f.bin.join("codex-workspace-write.txt")).unwrap();
+    assert!(!prompt.contains("smallest window") && !prompt.contains("SELF_REVIEW:"));
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["tasks"][1]["state"], "approval");
 }

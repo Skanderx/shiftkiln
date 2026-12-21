@@ -135,7 +135,15 @@ fn turn(answer: &str, review: bool) -> Result<Reply> {
         json!({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":answer}}),
         json!({"type":"turn.completed","usage":{"output_tokens":40}}),
     ];
-    Ok(result(events.into_iter().map(Ok), review)?.reply)
+    Ok(result(
+        events.into_iter().map(Ok),
+        if review {
+            Operation::Review
+        } else {
+            Operation::Implement
+        },
+    )?
+    .reply)
 }
 
 #[test]
@@ -182,7 +190,7 @@ fn only_completed_structured_review_can_approve() {
         ],
         vec![start, end],
     ] {
-        assert!(result(stream.into_iter().map(Ok), true).is_err());
+        assert!(result(stream.into_iter().map(Ok), Operation::Review).is_err());
     }
 }
 
@@ -196,7 +204,7 @@ fn separate_quota_from_transport_failure_and_model_text() {
     ] {
         let event = json!({"type":"turn.failed", "error":error});
         assert!(matches!(
-            result(std::iter::once(Ok(event)), false),
+            result(std::iter::once(Ok(event)), Operation::Implement),
             Ok(Response {
                 reply: Reply::Limited,
                 ..
@@ -204,7 +212,7 @@ fn separate_quota_from_transport_failure_and_model_text() {
         ));
     }
     let error = json!({"type":"error","message":"429 sensitive server details"});
-    let err = result(std::iter::once(Ok(error)), false).unwrap_err();
+    let err = result(std::iter::once(Ok(error)), Operation::Implement).unwrap_err();
     assert!(!format!("{err:#}").contains("sensitive"));
     assert!(matches!(
         turn("You’ve hit your usage limit.", false),

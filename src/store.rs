@@ -26,6 +26,9 @@ pub struct Submission<'a> {
     pub after: Option<u64>,
     pub also_after: &'a [u64],
     pub expected: Option<Provider>,
+    pub expect_review: Option<crate::ReviewMode>,
+    pub expect_research: Option<bool>,
+    pub research: Option<bool>,
     pub route: Option<&'a str>,
     /// Empty means the caller saw a repository without a definition.
     pub expect_factory: Option<&'a str>,
@@ -69,7 +72,9 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
             serde_json::from_value(old)?
         }
         2..=6 => serde_json::from_slice(bytes)?,
-        QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
+        // v7 already has tree-bound receipts. Keep them intact and default to
+        // separate review and no extra sessions on every existing task.
+        7 | QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
     };
     // The previous worker ran the full check before review. Finish its current
@@ -407,9 +412,21 @@ impl Store {
             after,
             also_after,
             expected,
+            expect_review,
+            expect_research,
+            research,
             route,
             expect_factory,
         } = input;
+        let check_agents = |t: &Task| -> Result<()> {
+            ensure!(
+                expect_review.is_none_or(|mode| mode == t.review_mode())
+                    && expect_research.is_none_or(|on| on == t.agents.research)
+                    && research.is_none_or(|on| on == t.agents.research),
+                "Review or research differs from the expected plan. Confirm the agent settings before submitting."
+            );
+            Ok(())
+        };
         let check_factory = |actual: Option<&str>| -> Result<()> {
             ensure!(
                 expect_factory.is_none_or(|p| p == actual.unwrap_or_default()),
@@ -528,6 +545,7 @@ impl Store {
                 "That key belongs to a different task. Inspect it or use a new key."
             );
             check_provider(t.implementer)?;
+            check_agents(t)?;
             check_factory(t.factory.as_ref().map(|f| f.fingerprint.as_str()))?;
             return Ok(t.clone());
         }
@@ -569,6 +587,15 @@ impl Store {
         let task = Task {
             id,
             implementer: s.implementer,
+            agents: if matches!(origin, Origin::New) {
+                crate::AgentSettings {
+                    research: research.unwrap_or(s.agents.research),
+                    ..s.agents
+                }
+            } else {
+                Default::default()
+            },
+            research_notes: String::new(),
             // Try uses the current registration, never a command from task data.
             project: Project {
                 try_command: None,
@@ -615,6 +642,7 @@ impl Store {
             revised: false,
             interrupted: false,
         };
+        check_agents(&task)?;
         s.tasks.push(task.clone());
         Ok(task)
     }
@@ -698,6 +726,22 @@ impl Store {
                 edited.claude_limit,
             )?;
             merge(&mut s.parallel, &original.parallel, edited.parallel)?;
+            merge(&mut s.foreman, &original.foreman, edited.foreman)?;
+            merge(
+                &mut s.agents.review,
+                &original.agents.review,
+                edited.agents.review,
+            )?;
+            merge(
+                &mut s.agents.research,
+                &original.agents.research,
+                edited.agents.research,
+            )?;
+            merge(
+                &mut s.agents.include_workflows,
+                &original.agents.include_workflows,
+                edited.agents.include_workflows,
+            )?;
             merge(&mut s.schedule, &original.schedule, edited.schedule)
         })
     }
@@ -749,7 +793,7 @@ impl Store {
             // implementation and fresh verification, never straight to commit.
             if !note.trim().is_empty() {
                 ensure!(t.phase!=Phase::Integration,"Retry the combined check without a note. To replace this base, cancel and requeue the task.");
-                if !t.base.is_empty() {
+                if !t.base.is_empty() && t.phase != Phase::Research {
                     t.phase = Phase::Implement;
                 }
                 t.guidance = note.trim().into();

@@ -495,6 +495,12 @@ fn main() -> Result<()> {
             "Could not create sample repository"
         );
     }
+    if std::env::args().any(|s| s == "--agents-only" || s == "--sweep") {
+        verify_agents(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--agents-only") {
+        return Ok(());
+    }
     if std::env::args().any(|s| s == "--factory-only" || s == "--sweep") {
         verify_factory(tmp.path(), &repository, &out)?;
     }
@@ -615,7 +621,12 @@ fn main() -> Result<()> {
         );
         store.set_limit(85)?;
         ui.click("settings")?;
+        ui.absent("reload")?;
         ui.click("always")?;
+        ensure!(
+            ui.require("always")?.checked() == Some(true),
+            "Expected all hours after choosing it"
+        );
         ui.tab_to_setting("Claude usage limit (%)")?;
         ui.key("cmd-a")?;
         ui.insert("60")?;
@@ -2245,5 +2256,96 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
         store.read()?.task(3)?.acceptance_gate().is_some(),
         "Reselecting the same repository reset the design workflow"
     );
+    Ok(())
+}
+
+fn verify_agents(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    use shiftkiln::{Foreman, ReviewMode};
+    let workflow = shiftkiln::Factory::init("demo/orchard", &tmp.join("agent-roles"))?;
+    for (width, height) in [(1072, 860), (396, 780), (320, 580)] {
+        let store = Store::open(Some(tmp.join(format!("agents-{width}"))))?;
+        store.register(repo, "cargo test", Some("cargo fmt --check"))?;
+        store.set_implementer(Provider::Claude)?;
+        if width != 396 {
+            store.set_factory(repo, Some(workflow.clone()), Some(""))?;
+        }
+        let mut ui = Screen::new(&store, width as f32, height as f32, out)?;
+        ui.click("foreman")?;
+        ui.shot(&format!("brief-{width}"))?;
+        ui.absent("ask-foreman")?;
+        ui.key("escape")?;
+        ui.click("settings")?;
+        ui.reach("review-independent")?;
+        ensure!(ui.require("review-independent")?.checked() == Some(true));
+        ui.click("review-risk")?;
+        ui.shot(&format!("risk-{width}"))?;
+        ui.reach("review-session")?;
+        ui.click("review-session")?;
+        if width != 396 {
+            ui.reach("include-workflows")?;
+            ensure!(ui.require("include-workflows")?.checked() == Some(false));
+            ui.click("include-workflows")?;
+            ensure!(ui.require("include-workflows")?.checked() == Some(true));
+            ui.shot(&format!("workflow-review-{width}"))?;
+        }
+        ui.reach("research-on")?;
+        ui.click("research-on")?;
+        ui.reach("foreman-codex")?;
+        ui.click("foreman-codex")?;
+        ensure!(ui.require("foreman-codex")?.checked() == Some(true));
+        ui.shot(&format!("agents-{width}"))?;
+        ui.click("save")?;
+        let state = store.read()?;
+        ensure!(state.agents.review == ReviewMode::SameSession && state.agents.research);
+        ensure!(state.foreman == Foreman::Codex && state.paused);
+        ensure!(state.agents.include_workflows == (width != 396));
+        ui.click("foreman")?;
+        ui.reach("ask-foreman")?;
+        ensure!(ui.require("ask-foreman")?.disabled() == Some(true));
+        ui.shot(&format!("foreman-{width}"))?;
+        ui.key("escape")?;
+        ui.key("cmd-n")?;
+        ui.insert("Find the plum tree")?;
+        let save = ui.require("save")?.bounds();
+        ensure!(
+            ui.app.update_window(ui.window, |_, w, _| {
+                test_support::snapshots(w).iter().any(|item| {
+                    item.label() == Some("Task title")
+                        && item.focused() == Some(true)
+                        && item.visible()
+                        && item.bounds().bottom() < save.top()
+                })
+            })?,
+            "New task hides the focused title at {width}"
+        );
+        ui.shot(&format!("new-session-{width}"))?;
+        let before = state.preferences();
+        let mut changed = before.clone();
+        changed.agents.review = ReviewMode::Independent;
+        store.configure(&before, changed)?;
+        ui.key("cmd-enter")?;
+        ensure!(
+            store.read()?.tasks.is_empty(),
+            "Changed recipients were accepted"
+        );
+        ensure!(ui.require("save")?.disabled() == Some(true));
+        ui.shot(&format!("review-changed-{width}"))?;
+        ui.click("adopt-implementer")?;
+        ui.reach("task-research")?;
+        ui.click("task-research")?;
+        ui.key("cmd-enter")?;
+        let saved = store.read()?;
+        let task = saved.task(1)?;
+        ensure!(task.review_mode() == ReviewMode::Independent && !task.agents.research);
+        ensure!(saved.agents.research, "A task edit changed global research");
+        ui.click("foreman")?;
+        ui.reach("brief-focus")?;
+        ui.shot(&format!("brief-task-{width}"))?;
+        ui.click("brief-focus")?;
+        ui.key("escape")?;
+        ui.reach("brief-back")?;
+        ui.click("brief-back")?;
+        ui.require("foreman")?;
+    }
     Ok(())
 }

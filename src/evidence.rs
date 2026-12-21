@@ -29,7 +29,11 @@ pub struct Verification {
     pub implementation_ms: Option<u64>,
     pub quick_ms: Option<u64>,
     pub full_ms: Option<u64>,
+    /// Only an independent reviewer can set this receipt.
     pub reviewed: bool,
+    pub self_reviewed: bool,
+    pub risk: Option<crate::ChangeRisk>,
+    pub handoff: bool,
     pub recent: Vec<CheckRecord>,
 }
 
@@ -118,11 +122,25 @@ impl Task {
         if self.phase == Phase::Commit || self.phase == Phase::Review && !self.review_first() {
             ensure!(proof.full_ms.is_some(), "Missing full check for this tree.");
         }
-        if self.phase == Phase::Commit || self.phase == Phase::Check && self.review_first() {
+        if self.review_path() == crate::ReviewMode::SameSession {
             ensure!(
-                proof.reviewed && !self.review.is_empty(),
-                "Missing independent approval for this tree."
+                proof.self_reviewed
+                    && !proof.reviewed
+                    && !self.review.trim().is_empty()
+                    && self.phase != Phase::Review,
+                "Invalid self-review for this tree."
             );
+        } else {
+            ensure!(
+                !proof.self_reviewed && self.review_path() == crate::ReviewMode::Independent,
+                "Missing review decision for this tree."
+            );
+            if self.phase == Phase::Commit || self.phase == Phase::Check && self.review_first() {
+                ensure!(
+                    proof.reviewed && !self.review.is_empty(),
+                    "Missing independent approval for this tree."
+                );
+            }
         }
         Ok(())
     }
@@ -281,7 +299,7 @@ impl Task {
             if self.project.quick.is_some() && v.quick_ms.is_none() {
                 missing.push("quick_check");
             }
-            if !v.reviewed {
+            if !v.reviewed && !v.self_reviewed {
                 missing.push("approval");
             }
             if v.full_ms.is_none() {

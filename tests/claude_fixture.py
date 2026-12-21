@@ -75,6 +75,27 @@ if args[-1] == '/usage':
           'local_command':'usage','duration_api_ms':0,
           'total_cost_usd':1 if mode == 'charged' else 0,
           'modelUsage':{},'result':'\n'.join(info)})
+if tools == "":
+    note("claude-foreman")
+    assert args[args.index('--model')+1] == 'haiku'
+    assert '--allowedTools' not in args
+    assert not list(Path.cwd().iterdir())
+    prompt = sys.stdin.read()
+    assert 'Status?' in prompt and 'Status snapshot' in prompt
+    assert 'fixture task' not in prompt and 'private-project-marker' not in prompt
+    send({'type':'result','subtype':'success','num_turns':1,'is_error':False,
+          'modelUsage':{},'stop_reason':'end_turn','permission_denials':[],
+          'result':"Task 1 is working."})
+if args[args.index('--model') + 1] == 'haiku':
+    note("claude-research")
+    assert tools == "Read,Glob,Grep"
+    assert args[args.index('--allowedTools') + 1] == tools
+    prompt = sys.stdin.read()
+    assert "5 min maximum" in prompt and "fixture task" in prompt
+    assert "SELF_REVIEW:" not in prompt
+    send({'type':'result','subtype':'success','num_turns':1,'is_error':False,
+          'modelUsage':{},'stop_reason':'end_turn','permission_denials':[],
+          'result':"Look in README for the green row" + "a" * 3000 + "end-of-long-report"})
 note('claude-implement')
 allowed = {"Read", "Glob", "Grep", "Edit", "Write"}
 assert set(tools.split(',')) == allowed
@@ -128,8 +149,11 @@ replies = {
     'host_request': 'BLOCKED\nCHECKS: Check that the preview has the correct angle.',
     'no_edits': 'BLOCKED\nCHECKS: Check the new preview.',
 }
+answer = replies.get(mode, 'Implemented with the Claude Code CLI')
+if "SELF_REVIEW:" in prompt and mode != 'missing_review' and not answer.startswith("BLOCKED"):
+    answer = 'SELF_REVIEW: Re-read the example and checked the green row.\n' + answer
 send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
       'modelUsage':usage,
       'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
       'permission_denials':['private-denial'] if mode == 'denied' else [],
-      'result':replies.get(mode, 'Implemented with the Claude Code CLI')})
+      'result':answer})

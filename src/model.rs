@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr};
 
 use crate::{Event, Meter};
 
-pub(crate) const QUEUE_VERSION: u32 = 7;
+pub(crate) const QUEUE_VERSION: u32 = 8;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -149,6 +149,7 @@ impl Project {
 pub enum Phase {
     Prepare,
     Integration,
+    Research,
     Implement,
     QuickCheck,
     Check,
@@ -182,7 +183,7 @@ impl Stage {
 impl Phase {
     pub fn stage(self) -> Stage {
         match self {
-            Self::Prepare | Self::Integration => Stage::Prepare,
+            Self::Prepare | Self::Integration | Self::Research => Stage::Prepare,
             Self::Implement => Stage::Implement,
             Self::QuickCheck | Self::Check | Self::Review => Stage::Verify,
             Self::Commit => Stage::Commit,
@@ -216,6 +217,7 @@ impl Phase {
         match self {
             Self::Prepare => "Prepare",
             Self::Integration => "Integration",
+            Self::Research => "Research",
             Self::Implement => "Implement",
             Self::QuickCheck => "Quick check",
             Self::Check => "Check",
@@ -272,6 +274,10 @@ pub struct Task {
     pub id: u64,
     /// Pin the recipient of the task text and repository when the owner queues it.
     pub implementer: Provider,
+    #[serde(default)]
+    pub agents: crate::AgentSettings,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) research_notes: String,
     pub project: Project,
     pub title: String,
     pub prompt: String,
@@ -472,6 +478,10 @@ pub struct State {
     pub paused: bool,
     pub schedule: Option<Schedule>,
     pub implementer: Provider,
+    #[serde(default)]
+    pub agents: crate::AgentSettings,
+    #[serde(default)]
+    pub foreman: crate::Foreman,
     // Keep Codex's original on-disk field names when upgrading a v1 queue.
     #[serde(flatten)]
     pub codex: Quota,
@@ -496,6 +506,8 @@ impl Default for State {
             paused: true,
             schedule: None,
             implementer: Provider::Codex,
+            agents: Default::default(),
+            foreman: Default::default(),
             codex: Quota::default(),
             claude: Quota::default(),
             projects: vec![],
@@ -555,6 +567,8 @@ pub struct Overview {
 pub struct Preferences {
     pub parallel: bool,
     pub implementer: Provider,
+    pub agents: crate::AgentSettings,
+    pub foreman: crate::Foreman,
     pub codex_limit: u8,
     pub claude_limit: u8,
     pub schedule: Option<Schedule>,
@@ -565,6 +579,8 @@ impl State {
         Preferences {
             parallel: self.parallel,
             implementer: self.implementer,
+            agents: self.agents,
+            foreman: self.foreman,
             codex_limit: self.codex.limit,
             claude_limit: self.claude.limit,
             schedule: self.schedule.clone(),

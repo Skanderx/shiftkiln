@@ -18,6 +18,7 @@ pub enum StepOutcome {
     #[default]
     Legacy,
     Passed,
+    SelfReviewed,
     Committed,
     Revision,
     RevisionLimit,
@@ -45,6 +46,10 @@ pub struct Event {
 pub struct SessionStats {
     pub attempts: usize,
     pub reviews: usize,
+    #[serde(default)]
+    pub self_reviews: usize,
+    #[serde(default)]
+    pub research: usize,
     pub elapsed_ms: u64,
     pub reports: usize,
     pub tokens: Option<Tokens>,
@@ -125,6 +130,8 @@ pub struct Stats {
     #[serde(default)]
     pub implementation_ms: u64,
     #[serde(default)]
+    pub research_ms: u64,
+    #[serde(default)]
     pub review_ms: u64,
     #[serde(default)]
     pub quick_check_ms: u64,
@@ -186,7 +193,7 @@ impl Stats {
             StepOutcome::Limited => stats.limits += 1,
             StepOutcome::Failed => stats.failures += 1,
             StepOutcome::Interrupted => stats.interruptions += 1,
-            StepOutcome::Passed => {}
+            StepOutcome::Passed | StepOutcome::SelfReviewed => {}
         }
         match event.phase {
             Phase::QuickCheck => stats.verification.quick.record(event.outcome),
@@ -196,6 +203,7 @@ impl Stats {
         }
         let stage = match event.phase {
             Phase::Implement => Some(&mut stats.implementation_ms),
+            Phase::Research => Some(&mut stats.research_ms),
             Phase::Review => Some(&mut stats.review_ms),
             Phase::QuickCheck => Some(&mut stats.quick_check_ms),
             Phase::Check => Some(&mut stats.full_check_ms),
@@ -225,6 +233,8 @@ impl Stats {
         };
         sessions.attempts += 1;
         sessions.reviews += usize::from(event.phase == Phase::Review);
+        sessions.research += usize::from(event.phase == Phase::Research);
+        sessions.self_reviews += usize::from(event.outcome == StepOutcome::SelfReviewed);
         sessions.elapsed_ms = sessions.elapsed_ms.saturating_add(ms);
         if let Some(tokens) = event.tokens {
             sessions.reports += 1;

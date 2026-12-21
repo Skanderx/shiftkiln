@@ -8,7 +8,7 @@ A local coding task queue with a native [GPUI](https://github.com/zed-industries
 
 <!-- Task flow, safety invariants and default policy from src/worker.rs, src/model.rs and src/worktree.rs -->
 
-Each task starts in a separate Git worktree. Your chosen CLI implements the change and handles any revision. With a distinct quick check, Shiftkiln runs it first, asks Codex to review the staged diff in a fresh read-only session, then runs the expensive suite only on approval. With one check, that check runs before review. Both paths require a full pass and approval on the same Git tree before commit. [Try the finished change](docs/human-review.md), check it against a guide and send a correction from that commit. You decide what to merge or push.
+Each task starts in a separate Git worktree. Your chosen CLI implements the change and handles any revision. By default, with a distinct quick check, Shiftkiln runs it first, asks Codex to review the staged diff in a fresh read-only session, then runs the expensive suite only on approval. With one check, that check runs before review. Every path requires the full check and a review receipt for the same Git tree before commit. [Try the finished change](docs/human-review.md), check it against a guide and send a correction from that commit. You decide what to merge or push.
 
 Keep project workflows and regression cases in Git with the [Open Factory profile](docs/open-factory.md). Choose specialized instructions per task, hold dependent work for human approval and replay a change from its original commit. Planning, preview and reporting run locally.
 
@@ -35,7 +35,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.8 reads queue versions 1 through 7. Starting a worker or changing an older queue saves it as v7. Upgrade both clients together. Existing candidates finish in their original check order. Earlier releases cannot read v7. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.9 reads queue versions 1 through 8. Starting a worker or changing an older queue saves it as v8. Upgrade both clients together. Existing tasks keep independent review, check receipts and their original check order. Earlier releases cannot read v8. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
 
 **CLI only**
 
@@ -85,21 +85,27 @@ Open **Queue → Finished** and select a completed task. Choose **Set up Try** o
 
 Check each step and choose **Accept**, or select **Needs a fix** to describe a problem. **Preview fix** saves a local draft. A screenshot stays on your Mac. Only **Queue fix** creates a new task based on this commit. **Save guide** makes a scenario reusable on later changes. [Review walkthrough and CLI examples](docs/human-review.md).
 
+## Choose how agents work
+
+Choose **Settings → Review** for new tasks. **Independent** keeps a separate Codex review. **Same session** asks Claude or Codex to inspect and fix its own edits in the implementation call. **By risk** uses self-review for small documentation edits and keeps independent review for other changes. Local checks still run. Imported workflows keep independent review unless you opt in separately. Gated work always retains a second reviewer.
+
+Use **Research first** on a task that needs a map of the codebase. It adds a short read-only call using Haiku or GPT-6 Luna. Open **Foreman** in the queue for an instant local brief. Choose a provider in Settings to ask a question while the other provider works. Each question uses a call. [Agent settings, tradeoffs and examples](docs/agent-settings.md)
+
 ## Run at your pace
 
 <!-- Admission, waits, recovery and checks implemented by src/worker.rs, src/check.rs, src/model.rs, src/codex.rs and src/claude.rs -->
 
 - **Pause** finishes the current step and persists across restarts. No new model call starts if you pause during a usage check.
 - **Work hours** shows the next 24 hours in local time. The filled band marks when new steps may start. Short white ticks show provider resets and a tall amber mark shows the next check, opening or session deadline. Select the timeline to edit hours.
-- **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. It needs a fresh reading before every implementation, revision and review.
-- **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a checked change waits for review. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
+- **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. Each model call needs a fresh reading.
+- **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a change needing independent review waits. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
 - **A running call can cross the threshold.** This setting cannot enforce a hard spending cap. Other sessions share capacity and your provider's credit settings still apply. Missing or inconsistent readings stop new calls. See [provider behavior](docs/provider.md).
-- **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check and each model turn have separate 30-minute deadlines. Shiftkiln shows the real session deadline to the model and in the queue. When you register identical quick and full commands, only the full check runs.
+- **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check, implementation and independent review have separate 30-minute deadlines. Shiftkiln shows the real session deadline to the model and in the queue. When you register identical quick and full commands, only the full check runs.
 - **Held** means the task needs attention. One automatic revision is allowed after a failed check or review. Further failures, unexpected changes and interrupted work stop that task. Other independent tasks can proceed. Open the task to see the reason, local logs, worktree and retry controls.
 
 ## Keep verification light
 
-The progress bar has four stages, **Prepare → Implement → Verify → Commit**. During Verify, open the task to see the exact step, its evidence and the action a retry will repeat. A combined base gets checked during Prepare.
+The progress bar has four stages, **Prepare → Implement → Verify → Commit**. During Verify, open the task to see the exact step, its evidence and the action a retry will repeat. A combined base gets checked during Prepare. Optional research runs in that stage too.
 
 Register a quick check when a cheap command catches mistakes early. A parser, a focused unit test or a whitespace check might take seconds. If the only useful check is already fast, leave the quick field empty. Reserve simulator runs, release builds and broad suites for the full check. Claude has file tools only. Codex implementers can run targeted probes and are asked to leave registered checks to the host. A summary from an agent cannot substitute for a check.
 
@@ -146,7 +152,10 @@ To investigate a wait, run `shiftkiln audit`. The [read-only audit](docs/agent-c
 | `shiftkiln review 1` | Inspect a human review, record steps and preview a correction. |
 | `shiftkiln pause` · `shiftkiln resume` | Save or lift a manual pause. |
 | `shiftkiln schedule 09:00-17:00` · `shiftkiln schedule off` | Set one daily interval or permit all hours. |
-| `shiftkiln implementer claude` · `shiftkiln implementer codex` | Choose the implementer for future tasks. Codex always reviews. |
+| `shiftkiln implementer claude` · `shiftkiln implementer codex` | Choose the implementer for future tasks. |
+| `shiftkiln agents` | Show the review, research, project and foreman settings. |
+| `shiftkiln agents --review same-session` | Ask the implementer to review in the same call. |
+| `shiftkiln foreman` · `shiftkiln foreman 12` | Read live status with no model call. |
 | `shiftkiln limit 80 --provider claude` | Set the threshold for one provider, from 1 to 100% used. Omit `--provider` for Codex. |
 | `shiftkiln usage --provider claude` · `shiftkiln usage --provider codex` | Check a subscription through its CLI. Plain `shiftkiln usage` checks Codex. |
 | `shiftkiln init . --check 'npm test'` | Register or update a repository for future tasks. |
@@ -211,6 +220,9 @@ cargo run --locked --features desktop --bin shiftkiln-app
 cargo run --locked --features ui-tests --example verify-ui -- target/screens
 # Only the workflow and benchmark exercise
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --factory-only
+
+# Only agent settings, draft recipients and the live brief
+cargo run --locked --features ui-tests --example verify-ui -- target/screens --agents-only
 
 # Only the launch, feedback and human review workflow
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --review-only

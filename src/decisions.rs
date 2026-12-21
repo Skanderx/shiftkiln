@@ -132,7 +132,7 @@ impl Task {
         match self.phase {
             Phase::Prepare | Phase::Commit => "git",
             Phase::Check | Phase::QuickCheck | Phase::Integration => "check",
-            Phase::Implement | Phase::Review => "provider",
+            Phase::Research | Phase::Implement | Phase::Review => "provider",
         }
     }
 

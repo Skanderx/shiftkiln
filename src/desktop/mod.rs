@@ -1,5 +1,6 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
+mod agents;
 mod brick;
 mod controls;
 mod factory;
@@ -14,8 +15,8 @@ mod review;
 mod shift;
 
 use crate::{
-    Mode, Preferences, Provider, Schedule, State, Status, Store, Submission, Worker, local_time,
-    now,
+    AgentSettings, Foreman, Mode, Preferences, Provider, ReviewMode, Schedule, State, Status,
+    Store, Submission, Worker, local_time, now,
 };
 use anyhow::{Context as _, Result, ensure};
 use controls::*;
@@ -119,6 +120,7 @@ pub fn mount(store: Store, live: bool, window: &mut Window, cx: &mut App) -> Ent
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Queue,
+    Foreman,
     Factory,
     Activity,
     Settings,
@@ -170,6 +172,13 @@ enum Act {
     Repositories,
     Dependency,
     Parallel(bool),
+    ReviewMode(ReviewMode),
+    IncludeWorkflows(bool),
+    Research(bool),
+    TaskResearch(bool),
+    Foreman(Foreman),
+    AskForeman(Provider),
+    CopyBrief,
     ReloadSettings,
     CancelForm,
     Close,
@@ -179,6 +188,7 @@ enum Act {
 
 struct Form {
     path: Entity<InputState>,
+    question: Entity<InputState>,
     check: Entity<InputState>,
     quick: Entity<InputState>,
     title: Entity<InputState>,
@@ -199,6 +209,7 @@ impl Form {
         use gpui::Focusable;
         [
             &self.title,
+            &self.question,
             &self.after,
             &self.check,
             &self.quick,
@@ -244,7 +255,7 @@ impl Form {
         let problem = text("What happened?", "What did you see instead?", 4);
         let retry = text(
             "Your answer or retry note",
-            "Add context for both agents",
+            "Add context for the next attempt",
             3,
         );
         let mut single = |name: &'static str, hint: &'static str| {
@@ -256,6 +267,7 @@ impl Form {
             })
         };
         Self {
+            question: single("Foreman question", "What needs my attention?"),
             path: single("Repository folder (required)", "/path/to/project"),
             check: single("Full check (required)", "cargo test --locked"),
             quick: single("Quick check (optional)", "cargo fmt --check"),
@@ -322,6 +334,11 @@ struct Panel {
     settings_start: Preferences,
     settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
+    agents: AgentSettings,
+    task_research: Option<bool>,
+    foreman: Foreman,
+    asking: bool,
+    answer: Option<String>,
     parallel: bool,
     measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
@@ -386,6 +403,11 @@ impl Panel {
             settings_start: State::default().preferences(),
             settings_validation: None,
             implementer: Provider::Codex,
+            agents: AgentSettings::default(),
+            task_research: None,
+            foreman: Foreman::Local,
+            asking: false,
+            answer: None,
             parallel: false,
             measurements: HashMap::new(),
             confirming: None,
@@ -443,8 +465,32 @@ impl Panel {
             })
             .detach();
         }
-        // The hours preview and retry label depend on the current edit.
+        cx.subscribe_in(
+            &app.form.question,
+            w,
+            |panel, field, event: &input::InputEvent, w, cx| {
+                if matches!(
+                    event,
+                    input::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && panel.screen == Screen::Foreman
+                    && panel.live
+                    && !panel.asking
+                    && let Some(provider) = panel.foreman.provider()
+                    && !field.read(cx).value().trim().is_empty()
+                    && panel.state.can_ask(provider, now()).is_ok()
+                {
+                    panel.act(Act::AskForeman(provider), w, cx);
+                }
+            },
+        )
+        .detach();
+        // Recompute live previews and actions on every edit.
         for field in [
+            &app.form.question,
+            &app.form.after,
             &app.form.start,
             &app.form.end,
             &app.form.claude_limit,
@@ -616,12 +662,17 @@ impl Panel {
                     || !self.form.acceptance.read(cx).value().is_empty()
                     || !self.form.steps.read(cx).value().is_empty()
                     || self.review_ui.guide_from.is_some()
+                    || self
+                        .task_research
+                        .is_some_and(|on| on != self.agents.research)
             }
             Screen::Launcher | Screen::Feedback => self.review_dirty(cx),
             Screen::Settings => {
                 let old = &self.settings_start;
                 old.implementer != self.implementer
                     || old.parallel != self.parallel
+                    || old.agents != self.agents
+                    || old.foreman != self.foreman
                     || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
                     || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
                     || old.schedule.is_some() != self.custom
@@ -725,7 +776,11 @@ impl Panel {
             self.per_page = 30;
         } else if matches!(
             self.screen,
-            Screen::Queue | Screen::Activity | Screen::Detail(_) | Screen::Settings
+            Screen::Queue
+                | Screen::Activity
+                | Screen::Detail(_)
+                | Screen::Settings
+                | Screen::Foreman
         ) {
             if matches!(self.screen, Screen::Queue | Screen::Activity) {
                 self.left_scroll = ScrollHandle::new();
@@ -795,6 +850,8 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.agents = self.state.agents;
+                self.foreman = self.state.foreman;
                 self.settings_validation = None;
                 self.parallel = self.state.parallel;
                 self.implementer = self.state.implementer;
@@ -810,8 +867,13 @@ impl Panel {
             }
             Screen::Launcher | Screen::Feedback => self.focus_review(w, cx),
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
+            Screen::Foreman => {
+                self.foreman = self.state.foreman;
+            }
             Screen::Add => {
                 self.implementer = self.state.implementer;
+                self.agents = self.state.agents;
+                self.task_research = None;
                 if self.project.is_none() {
                     self.project = self.state.projects.first().map(|p| p.root.clone());
                 }
@@ -902,7 +964,7 @@ impl Panel {
                 };
                 self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
-                self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
+                self.notice = Some("Settings saved. Queued tasks keep their agent choices.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
@@ -999,6 +1061,9 @@ impl Panel {
                         .then_some(self.factory_ui.route.as_str()),
                     expect_factory: Some(&self.factory_ui.expected),
                     expected: Some(self.implementer),
+                    expect_review: Some(self.draft_review(cx)),
+                    expect_research: Some(self.task_research.unwrap_or(self.agents.research)),
+                    research: self.task_research,
                     ..Default::default()
                 })?;
                 self.filter = Filter::Current;
@@ -1090,6 +1155,7 @@ impl Panel {
 
     fn show_claude(&self) -> bool {
         self.state.uses_claude()
+            || self.state.foreman == Foreman::Claude
             || (matches!(self.screen, Screen::Settings | Screen::Add)
                 && self.implementer == Provider::Claude)
     }
@@ -1131,7 +1197,19 @@ impl Panel {
 
     fn handle(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         match cmd {
-            Act::Go(screen) => self.go(screen, w, cx),
+            Act::Go(screen) => {
+                // A CLI edit can land just before a click, between refreshes.
+                // Start a new draft from the current snapshot without replacing an open one.
+                if screen != self.screen
+                    && matches!(screen, Screen::Settings | Screen::Add | Screen::Foreman)
+                {
+                    self.read();
+                    if self.error.is_some() {
+                        return Ok(());
+                    }
+                }
+                self.go(screen, w, cx);
+            }
             Act::Review(action) => self.handle_review(action, w, cx)?,
             Act::Factory(a) => self.handle_factory(a, w, cx)?,
             Act::Home if self.screen == Screen::Factory && self.factory_ui.nested() => {
@@ -1213,9 +1291,21 @@ impl Panel {
             }
             Act::Start => self.start(),
             Act::Parallel(enabled) => self.parallel = enabled,
+            Act::Research(enabled) => self.agents.research = enabled,
+            Act::TaskResearch(enabled) => self.task_research = Some(enabled),
+            Act::IncludeWorkflows(enabled) => self.agents.include_workflows = enabled,
+            Act::ReviewMode(mode) => self.agents.review = mode,
+            Act::Foreman(mode) => self.foreman = mode,
+            Act::AskForeman(provider) => self.ask_foreman(provider, w, cx)?,
+            Act::CopyBrief => {
+                let snapshot = self.state.brief(self.online, None, now())?;
+                cx.write_to_clipboard(ClipboardItem::new_string(snapshot.lines().join("\n")));
+                self.notice = Some("Brief copied. Task text and logs stay private.".into());
+            }
             Act::Implementer(provider) => {
                 self.implementer = provider;
                 if self.screen == Screen::Add {
+                    self.agents = self.state.agents;
                     // The confirmation button disappears. Return keyboard
                     // focus to the draft so Command-Return still submits it.
                     self.form.title.update(cx, |s, cx| s.focus(w, cx));
@@ -1228,9 +1318,7 @@ impl Panel {
                     self.refresh(Provider::Claude, cx);
                 }
             }
-            Act::Save
-                if self.screen == Screen::Add && self.implementer != self.state.implementer =>
-            {
+            Act::Save if self.screen == Screen::Add && self.changed_agents() => {
                 // The visible confirmation is also mandatory for Command-Return.
                 // A change between this check and submission is caught by Store.
             }

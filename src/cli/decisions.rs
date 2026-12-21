@@ -170,7 +170,7 @@ pub(super) fn proof(store: &Store, json: bool, id: u64) -> Result<()> {
         lines.push(format!("Inspect · {}", reason.replace('_', " ")));
     }
     if !t.review.is_empty() {
-        lines.push(format!("Reviewer · {}", t.review));
+        lines.push(format!("{} · {}", t.review_label(), t.review));
     }
     lines.push(format!("Check logs · {}", store.logs(id).display()));
     let guide = t.finished_commit().ok().map(|_| t.guide());
@@ -181,6 +181,8 @@ pub(super) fn proof(store: &Store, json: bool, id: u64) -> Result<()> {
         json,
         &json!({"id":id,"tree":t.tree,"base":t.base,"commit":t.commit,"attempt":t.attempts,
         "stage":t.phase.stage(),"phase":t.phase,"checks":checks,"last_check":s.last_local_check(t),"logs":store.logs(id),"missing":gaps,"alert":t.repeated_failure(),
+        "review_mode": t.review_mode(), "review_path": t.review_path(), "reviewer": t.reviewer(),
+        "risk":v.risk,"self_reviewed":v.self_reviewed,"independently_approved":v.reviewed,
         "review":t.review,"review_focus":t.review_focus(),"guide":guide,"implementation_ms":v.implementation_ms,
         "quick_ms":v.quick_ms,"full_ms":v.full_ms,"human_review":t.finished_commit().ok().map(|_| t.human.status())}),
         lines.join("\n"),

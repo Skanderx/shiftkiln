@@ -95,14 +95,27 @@ fn token_counts(usage: &Value) -> Option<Tokens> {
 }
 
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
-    const TOOLS: &str = "Read,Glob,Grep,Edit,Write";
-    let mut cmd = print_command(TOOLS)?;
-    cmd.current_dir(dir)
-        .args(["--model", "sonnet", "--allowedTools", TOOLS]);
+    run(dir, turn, "sonnet", "Read,Glob,Grep,Edit,Write")
+}
+
+pub(crate) fn research(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, "haiku", "Read,Glob,Grep")
+}
+
+pub(crate) fn foreman(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, "haiku", "")
+}
+
+fn run(dir: &Path, turn: Turn, model: &str, tools: &str) -> Result<Response> {
+    let mut cmd = print_command(tools)?;
+    cmd.current_dir(dir).args(["--model", model]);
+    if !tools.is_empty() {
+        cmd.args(["--allowedTools", tools]);
+    }
     let (data, ok) = invoke(cmd, Some(turn.prompt), turn.deadline)?;
     ensure!(
         data["type"] == "result" && data["local_command"].is_null(),
-        "Expected a Claude Code implementation result. Inspect the worktree."
+        "Expected a Claude Code session result. Inspect the worktree."
     );
     let tokens = token_counts(&data["modelUsage"]);
     let summary = data["result"].as_str().unwrap_or("").trim();
@@ -131,7 +144,7 @@ pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
             && data["stop_reason"] == "end_turn"
             && data["num_turns"].as_u64().is_some_and(|n| n > 0)
             && (1..=32_768).contains(&summary.len()),
-        "Claude Code did not finish the implementation. Inspect the worktree before retrying."
+        "Claude Code did not finish the session. Inspect the worktree before retrying."
     );
     Ok(Response {
         reply: Reply::implementation(summary.to_owned()),

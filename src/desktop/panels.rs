@@ -74,7 +74,7 @@ impl Panel {
         let screen = match self.screen {
             Screen::Detail(_) | Screen::Feedback | Screen::Launcher => self.origin(),
             Screen::Repository | Screen::Factory => Screen::Settings,
-            Screen::Add => Screen::Queue,
+            Screen::Add | Screen::Foreman => Screen::Queue,
             s => s,
         };
         let choices = [
@@ -261,7 +261,7 @@ impl Panel {
                 } else {
                     "Review the result"
                 },
-                "Shiftkiln runs checks and a separate Codex review before committing locally. You choose what to merge.",
+                "Shiftkiln checks and reviews edits before committing locally. You choose what to merge.",
             ),
         ];
         let journey = if narrow { col() } else { row().items_start() }
@@ -911,7 +911,7 @@ impl Panel {
     }
 
     fn flash(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.screen == Screen::Add && self.implementer != self.state.implementer {
+        if self.screen == Screen::Add && self.changed_agents() {
             return None;
         }
         let text = self.error.as_ref().or(self.notice.as_ref())?;
@@ -1128,6 +1128,7 @@ impl Panel {
         let inner = page_width - 2. * pad;
         let body = match self.screen {
             Screen::Queue => self.queue_panel(inner, false, cx),
+            Screen::Foreman => self.foreman_panel(cx),
             Screen::Activity => self.activity_panel(inner, false, cx),
             Screen::Settings => self.settings(inner, cx),
             Screen::Factory => self.factory_page(cx),

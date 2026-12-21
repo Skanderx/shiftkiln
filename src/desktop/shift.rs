@@ -226,6 +226,7 @@ impl Panel {
                     format!("Checking {provider} usage")
                 } else {
                     match a.phase {
+                        crate::Phase::Research => format!("{provider} is researching"),
                         crate::Phase::Implement => format!("{provider} is implementing"),
                         crate::Phase::Review => format!("{provider} is reviewing"),
                         crate::Phase::Prepare => "Preparing the worktree".into(),
@@ -481,6 +482,20 @@ impl Panel {
                         .test_support(),
                 ),
             );
+        let status = status.child(
+            super::brick::key(
+                button(
+                    "foreman",
+                    "Open foreman brief",
+                    Act::Go(Screen::Foreman),
+                    cx,
+                ),
+                super::brick::Finish::Tab,
+                true,
+            )
+            .px(px(10.))
+            .child(if width < 365. { "Brief" } else { "Foreman" }),
+        );
         let top = if stacked {
             col()
                 .gap(px(2.))

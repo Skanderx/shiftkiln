@@ -56,6 +56,8 @@ The slate toolbar and cream workspace fill the window. Queue and Activity expand
 
 ### Interaction changes
 
+In 0.9, [Settings](interface/settings.png) groups review, research and Foreman choices together. [New task](interface/add.png) shows the planned call count before submission. [Foreman](interface/foreman.png) opens a live brief without starting an agent. Run the native exercise with `--agents-only` to check these controls at compact and full widths. See [agent settings](agent-settings.md) for the review rules.
+
 The toolbar keeps Pause available while work is enabled. First launch has one main action, **Connect repository**. Once a task is waiting, **Resume** becomes the primary action on Queue. Work hours, reset times and deadlines share a local 24-hour strip. The workshop changes from daylight to moonlight when the worker waits for hours or quota. Its windows glow during a step. Each cone leans as its reading approaches the configured limit. Text gives the state, percentages, ages and times independently.
 
 - **Queue and task detail.** A question or held step opens directly from Queue. Held still lists all exceptions. A blank retry repeats the held step. Typing a multiline reply changes the button to **Send and restart**. Cancellation requires confirmation. At 920 points and above the source list stays beside the task. Below that, Back returns to the source list.

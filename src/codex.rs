@@ -246,14 +246,30 @@ const REVIEW_SCHEMA: &str = r#"{
 
 /// Dispatch one stage after the worker has checked a fresh `probe()` result.
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, false)
+    run(dir, turn, Operation::Implement)
 }
 
 pub(crate) fn review(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, true)
+    run(dir, turn, Operation::Review)
 }
 
-fn run(dir: &Path, turn: Turn, review: bool) -> Result<Response> {
+pub(crate) fn research(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, Operation::Research)
+}
+
+pub(crate) fn foreman(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, Operation::Foreman)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Operation {
+    Implement,
+    Review,
+    Research,
+    Foreman,
+}
+
+fn run(dir: &Path, turn: Turn, operation: Operation) -> Result<Response> {
     let mut cmd = command("exec")?;
     cmd.current_dir(dir).args([
         "--json",
@@ -272,13 +288,31 @@ fn run(dir: &Path, turn: Turn, review: bool) -> Result<Response> {
         "-c",
         "sandbox_workspace_write.exclude_tmpdir_env_var=true",
         "--sandbox",
-        if review {
+        if operation != Operation::Implement {
             "read-only"
         } else {
             "workspace-write"
         },
     ]);
-    let mut schema = review.then(tempfile::NamedTempFile::new).transpose()?;
+    if operation == Operation::Foreman {
+        cmd.args(["--skip-git-repo-check", "--ignore-rules"]);
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "computer_use",
+            "view_image",
+            "image_generation",
+            "multi_agent_v2",
+        ] {
+            cmd.args(["--disable", feature]);
+        }
+    }
+    if matches!(operation, Operation::Research | Operation::Foreman) {
+        cmd.args(["--model", "gpt-6-luna"]);
+    }
+    let mut schema = (operation == Operation::Review)
+        .then(tempfile::NamedTempFile::new)
+        .transpose()?;
     if let Some(file) = &mut schema {
         file.write_all(REVIEW_SCHEMA.as_bytes())?;
         cmd.arg("--output-schema").arg(file.path());
@@ -292,7 +326,7 @@ fn run(dir: &Path, turn: Turn, review: bool) -> Result<Response> {
         move |mut input, output| {
             input.write_all(prompt.as_bytes())?;
             drop(input);
-            result(messages(output, 16 * 1024 * 1024), review)
+            result(messages(output, 16 * 1024 * 1024), operation)
         },
     )?;
     ensure!(
@@ -317,7 +351,7 @@ fn hard_limit(error: &Value) -> bool {
         })
 }
 
-fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<Response> {
+fn result(events: impl Iterator<Item = Result<Value>>, operation: Operation) -> Result<Response> {
     let mut started = false;
     let mut completed = false;
     let mut tokens = None;
@@ -348,7 +382,10 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
                 let item = &mut event["item"];
                 let kind = item["type"].as_str().context("Malformed Codex item")?;
                 ensure!(
-                    kind != "mcp_tool_call" && !(review && kind == "file_change"),
+                    kind != "mcp_tool_call"
+                        && !(operation != Operation::Implement && kind == "file_change")
+                        && (operation != Operation::Foreman
+                            || matches!(kind, "reasoning" | "agent_message")),
                     "Unexpected tool use in Codex session"
                 );
                 if complete && kind == "agent_message" && item["phase"] != "commentary" {
@@ -381,7 +418,7 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
         "Invalid Codex answer length"
     );
     Ok(Response {
-        reply: answer_for(text, review)?,
+        reply: answer_for(text, operation == Operation::Review)?,
         tokens,
     })
 }

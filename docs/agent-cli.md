@@ -6,6 +6,10 @@ The owner registers each trusted repository, its checks and optional Try command
 
 Leave `try` and all review decisions to the human owner. Launch commands can execute project code. A private correction draft may contain information the owner has not agreed to send. Do not call `review ID preview` or confirm a draft from a planning agent.
 
+## Act as the foreground assistant
+
+Use `shiftkiln --json foreman` for a short local update while the worker runs. Add a task ID to focus on its wait, check receipts and reviewer. The brief leaves out titles, task text, paths and local output. It never starts a model. See [agent settings](agent-settings.md) for optional questions. Leave `--ask`, preference changes and extra research calls to the owner unless they request them.
+
 ## Review an unexplained stop with Codex
 
 For a real investigation, give a separate reviewing agent read-only access and allow only `shiftkiln --json audit`. Keep operational data out of tests. Use this one-shot instruction for Codex.
@@ -62,7 +66,11 @@ Use `bench plan`, `bench report` and `bench compare BASELINE CANDIDATE` to inspe
 
 ## Submit once
 
-Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives the independent review.
+Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives independent reviews. A same-session task uses its implementer for both roles.
+
+Read `agents` for future defaults. On `add`, pin the effective policy with `--expect-review independent|same-session|by-risk` and the scan choice with `--expect-research on|off`. They apply to the original plan on key reuse. An explicit `--research on|off` overrides only this submission. Never set a preference to get past a mismatch. Gated and combined work, corrections, replays and workflows without owner consent keep independent review.
+
+In queue v8, task summaries expose `agents`, effective `review_mode`, and `review_path` after routing. `reviewer` is nullable while the worker awaits a risk decision. Read `proof ID` for `self_reviewed`, `independently_approved`, and the optional local `risk` reason. Self-review is bundled into the implementation call. It never asserts a fresh independent verdict.
 
 ```sh
 shiftkiln --json status
@@ -93,7 +101,7 @@ Pass at most 12 single-line `--step` arguments of up to 512 UTF-8 bytes each. De
 
 A successful `--json` operation emits a single JSON value on stdout. Errors emit `{"error":"…"}` on stderr and exit nonzero. Help and version are plain text. Times are Unix seconds. Task IDs are positive integers local to one queue.
 
-Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `stage` alongside the exact `phase`. Use `phase` for logs, dependencies and recovery. The `prepare` stage covers preparation and integration. The `verify` stage covers `quick_check`, `review` and `check`. The other stages are `implement` and `commit`. Stage describes current work. Use status and evidence to determine whether it passed.
+Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `stage` alongside the exact `phase`. Use `phase` for logs, dependencies and recovery. The `prepare` stage covers preparation, integration and the optional `research` phase. The `verify` stage covers `quick_check`, `review` and `check`. The other stages are `implement` and `commit`. Stage describes current work. Use status and evidence to determine whether it passed.
 
 | Command | Result |
 | --- | --- |
@@ -110,7 +118,7 @@ Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `
 | `stats [ID]` | Local counts, durations and token coverage for all retained events or one task. The ID is optional. |
 | `usage --provider claude` · `usage --provider codex` | A fresh reading with `provider`, `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
 
-In queue versions 2 through 7, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
+In queue versions 2 through 8, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
 
 Since v5, `status.parallel` is off by default. `status.running` contains all active steps. The original `active` is the oldest current claim. `show ID` reports only that task’s activity. `parallel off` lets both active steps finish. A normal `run` can overlap tasks. `run --once` always stays on one task. `run --until UNIX_SECONDS` persists a pause at that instant and exits after current steps finish. It schedules no future run.
 
@@ -126,7 +134,7 @@ Read `status` without contacting a model. Honor `paused`, `pausing`, `scheduled`
 
 Run `shiftkiln --json proof ID` for the current tree, check history, local attachments and any `review_focus` suggestion. A pending full check still blocks the commit after an approved review. If the host exits with `75`, inspect the environment and partial log. Leave the decision to resume that same step with the owner. Retrying an incomplete check without a note preserves the remaining repair allowance. If the task already used its repair, a failing rerun stays held.
 
-Only `done` with a commit identifies a result that passed the worker's checks and independent review. Since v4, `status.to_review` counts finished results still awaiting a decision, including private drafts. Summary `human_review` is `null` for unfinished or cancelled tasks. Completed tasks report `pending`, `draft`, `accepted` or `changes_requested`. `show ID` includes `task.human` with the steps, one-based `passed` indices, `revision`, `saved`, `accepted_at`, `has_screenshot` and `fix_id`. It omits private draft text and screenshot paths. A workflow's optional acceptance gate blocks dependents until the owner accepts the relevant commit. Other work remains eligible.
+Only `done` with a commit identifies a result that passed the worker's checks and its pinned review policy. Since v4, `status.to_review` counts finished results still awaiting a decision, including private drafts. Summary `human_review` is `null` for unfinished or cancelled tasks. Completed tasks report `pending`, `draft`, `accepted` or `changes_requested`. `show ID` includes `task.human` with the steps, one-based `passed` indices, `revision`, `saved`, `accepted_at`, `has_screenshot` and `fix_id`. It omits private draft text and screenshot paths. A workflow's optional acceptance gate blocks dependents until the owner accepts the relevant commit. Other work remains eligible.
 
 `run --once` stops at the first wait, failure or completion. Its successful exit alone does not mean a task is done. `run` stays in the foreground until interrupted. Neither command overrides a pause.
 
@@ -143,7 +151,7 @@ The window is the last 256 recorded events **across the queue**, filtered afterw
 
 - `commits` counts approved local commits. `revisions` counts automatic repair requests. `revision_limits` counts cases held after a further failure. `needs_input` here counts requests, including those already answered.
 - `verification.quick`, `verification.review` and `verification.full` each report `passed`, `changes_requested` and `no_verdict`. The denominator in Activity is `passed + changes_requested`. Both revision requests and revision-limit stops count as requests. Questions, unavailable tools, usage stops and interruptions supply no verdict. Integration and older timing-only events are excluded. Each step can see a different subset of candidates. Never infer a defect count from these decisions.
-- `checks` and `check_ms` cover quick, full and integration checks. Compare `implementation_ms`, `quick_check_ms`, `review_ms`, `full_check_ms` and `integration_ms` across the same set of steps. They sum activity and may overlap in wall time. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
-- `providers.claude` and `providers.codex` each give `attempts`, `reviews` (a subset), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
+- `checks` and `check_ms` cover quick, full and integration checks. Compare `research_ms`, `implementation_ms`, `quick_check_ms`, `review_ms`, `full_check_ms` and `integration_ms` across the same set of steps. They sum activity and may overlap in wall time. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
+- `providers.claude` and `providers.codex` each give `attempts`, `reviews` (separate calls), `research` (separate calls), `self_reviews` (included in implementation), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
 
 Use `show ID` for each event's `phase`, `outcome`, `provider`, `elapsed_ms` and optional `tokens`. Treat unknown fields as extensions. Logs and prompts are unnecessary for computing these totals.

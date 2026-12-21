@@ -10,8 +10,8 @@ use factory_cli::{BenchAction, FactoryAction, bench, factory};
 use serde::Serialize;
 use serde_json::json;
 use shiftkiln::{
-    Provider, REVIEWER, ReviewEdit, Schedule, Screenshot, State, Status, Store, Submission, Task,
-    Worker, local_time, now,
+    Provider, ReviewEdit, Schedule, Screenshot, State, Status, Store, Submission, Task, Worker,
+    local_time, now,
 };
 use std::{
     io::{self, Read},
@@ -92,6 +92,15 @@ enum Action {
         /// Reject the task if the selected implementer differs from this provider.
         #[arg(long)]
         expect_implementer: Option<Provider>,
+        /// Require this effective review policy, including workflow restrictions.
+        #[arg(long, value_enum)]
+        expect_review: Option<shiftkiln::ReviewMode>,
+        /// Reject changes to the expected research selection.
+        #[arg(long, value_parser = ["on", "off"])]
+        expect_research: Option<String>,
+        /// Override light research for this task only. On spends a separate call.
+        #[arg(long, value_parser = ["on", "off"])]
+        research: Option<String>,
         /// Choose a named route in the imported factory (default if omitted).
         #[arg(long)]
         route: Option<String>,
@@ -144,7 +153,32 @@ enum Action {
     Resume,
     /// Set the daily local work window (22:00-07:00) or allow all hours (off).
     Schedule { range: String },
-    /// Choose who implements future tasks. Codex reviews every task.
+    /// Inspect a local, redacted live brief. A question requires a configured provider.
+    Foreman {
+        id: Option<u64>,
+        /// Ask a single status question. Use - to read it from stdin.
+        #[arg(long, requires = "provider")]
+        ask: Option<String>,
+        /// Must match the foreman in Settings.
+        #[arg(long, value_enum, requires = "ask")]
+        provider: Option<Provider>,
+    },
+    /// View or change the foreman and agent defaults for future tasks.
+    Agents {
+        /// Local status is free. Choose a provider to allow explicit questions.
+        #[arg(long, value_enum)]
+        foreman: Option<shiftkiln::Foreman>,
+        /// Independent starts a separate read-only Codex review. Same-session asks the builder to review its own edits.
+        #[arg(long, value_enum)]
+        review: Option<shiftkiln::ReviewMode>,
+        /// Start a separate five-minute read-only scan with Haiku or GPT-6 Luna.
+        #[arg(long, value_parser = ["on", "off"])]
+        research: Option<String>,
+        /// Let the implementer see project review instructions on ungated routes.
+        #[arg(long, value_parser = ["on", "off"])]
+        include_workflows: Option<String>,
+    },
+    /// Choose who implements future tasks.
     Implementer { provider: Provider },
     /// Stop starting calls to a provider at this percentage used.
     Limit {
@@ -231,7 +265,7 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
 fn summary(t: &Task, s: &State) -> serde_json::Value {
     json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
-        "implementer":t.implementer,"reviewer":REVIEWER,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+        "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
         "human_review":(t.status == Status::Done).then(||t.human.status()),
         "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
         "stage":t.phase.stage(),"phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
@@ -290,6 +324,7 @@ fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
             t.title
         ));
         let mut item = json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
+            "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),
             "title":t.title,"stage":t.phase.stage(),"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
             "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)});
         if let Some(graph) = &graph {
@@ -371,15 +406,17 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         "One task at a time"
     };
     let msg = format!(
-        "{} · {}{deadline}\nWorker {worker} · {hours} local · {concurrency}\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held{input} · {done} done · {to_review} to review",
+        "{} · {}{deadline}\nWorker {worker} · {hours} local · {concurrency}\nNew tasks · {} implements · {} · Foreman {}\n{usage}\n{queued} queued · {held} held{input} · {done} done · {to_review} to review",
         v.mode.label(),
         v.reason,
-        s.implementer.label()
+        s.implementer.label(),
+        s.agents.summary(),
+        s.foreman.label()
     );
     emit(
         as_json,
         &json!({"version":s.version,"worker":v,"factories":s.factories.iter().map(|(root,f)|json!({"root":root,"factory":f.summary()})).collect::<Vec<_>>(),"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
-        "implementer":s.implementer,"reviewer":REVIEWER,
+        "implementer":s.implementer,"reviewer":s.agents.review.reviewer(s.implementer),"agents":s.agents,"foreman":s.foreman,
         "providers":{"codex":s.codex,"claude":s.claude},
         "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"to_review":to_review,"active":s.active,"running":s.running().collect::<Vec<_>>(),"parallel":s.parallel,"projects":s.projects}),
         msg,
@@ -572,6 +609,9 @@ fn execute(cli: Cli) -> Result<()> {
             key,
             after,
             expect_implementer,
+            expect_review,
+            expect_research,
+            research,
             route,
             expect_factory,
             repo,
@@ -597,6 +637,9 @@ fn execute(cli: Cli) -> Result<()> {
                 after: after.first().copied(),
                 also_after: after.get(1..).unwrap_or_default(),
                 expected: expect_implementer,
+                expect_review,
+                expect_research: expect_research.map(|v| v == "on"),
+                research: research.map(|v| v == "on"),
                 route: route.as_deref(),
                 expect_factory: expect_factory.as_deref(),
             })?;
@@ -605,11 +648,11 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &summary(&t, &s),
                 format!(
-                    "#{} · {} · {} · {} implements · Codex reviews\n{}",
+                    "#{} · {} · {} · {}\n{}",
                     t.id,
                     t.status_label(s.is_active(t.id)),
                     t.title,
-                    t.implementer.label(),
+                    t.role_summary(),
                     s.overview(store.online()?, now()).reason
                 ),
             )
@@ -660,7 +703,8 @@ fn execute(cli: Cli) -> Result<()> {
                     stats.check_ms as f64 / 1000.
                 ),
                 format!(
-                    "Implement {:.1}s · Quick {:.1}s · Review {:.1}s · Full {:.1}s · Integration {:.1}s",
+                    "Research {:.1}s · Implement {:.1}s · Quick {:.1}s · Review {:.1}s · Full {:.1}s · Integration {:.1}s",
+                    stats.research_ms as f64 / 1000.,
                     stats.implementation_ms as f64 / 1000.,
                     stats.quick_check_ms as f64 / 1000.,
                     stats.review_ms as f64 / 1000.,
@@ -692,9 +736,9 @@ fn execute(cli: Cli) -> Result<()> {
                     },
                 );
                 lines.push(format!(
-                    "{label} · Attempts {} · Reviews {} · {:.1}s · {tokens}",
-                    p.attempts,
-                    p.reviews,
+                    "{label} · Calls {} · Research {} · Independent reviews {} · Self-reviews {} · {:.1}s · {tokens}",
+                    p.attempts, p.research,
+                    p.reviews, p.self_reviews,
                     p.elapsed_ms as f64 / 1000.
                 ));
             }
@@ -750,7 +794,7 @@ fn execute(cli: Cli) -> Result<()> {
                     t.attempts,
                     if t.attempts == 1 { "call" } else { "calls" }
                 ),
-                format!("{} implements · Codex reviews", t.implementer.label()),
+                t.role_summary(),
                 t.prompt.clone(),
                 format!(
                     "Branch {}\nWorktree {}\nCheck logs {}",
@@ -839,6 +883,7 @@ fn execute(cli: Cli) -> Result<()> {
             let mut task = serde_json::to_value(t)?;
             if let Some(fields) = task.as_object_mut() {
                 fields.remove("local_failure");
+                fields.remove("research_notes");
                 fields.remove("human");
                 fields.insert("stage".into(), json!(t.phase.stage()));
                 fields.insert(
@@ -867,7 +912,7 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &json!({
                     "task":task,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),
-                    "reviewer":REVIEWER, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+                    "reviewer":t.reviewer(),"review_path":t.review_path(),"review_mode":t.review_mode(), "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
                     "active":s.active_for(id),
                     "events":events,
                     "branch":t.branch(),
@@ -907,6 +952,56 @@ fn execute(cli: Cli) -> Result<()> {
                 Some(range.parse()?)
             })?;
             status(&store, j)
+        }
+        Action::Foreman { id, ask, provider } => {
+            if let (Some(mut question), Some(p)) = (ask, provider) {
+                if question == "-" {
+                    question.clear();
+                    io::stdin().take(1025).read_to_string(&mut question)?;
+                    ensure!(question.len() <= 1024, "Question too long.");
+                }
+                let answer = store.ask_foreman(p, id, &question)?;
+                emit(j, &answer, &answer.answer)
+            } else {
+                let brief = store.read()?.brief(store.online()?, id, now())?;
+                emit(j, &brief, brief.lines().join("\n"))
+            }
+        }
+        Action::Agents {
+            review,
+            research,
+            include_workflows,
+            foreman,
+        } => {
+            let before = store.read()?.preferences();
+            let mut edited = before.clone();
+            if let Some(v) = foreman {
+                edited.foreman = v;
+            }
+            if let Some(mode) = review {
+                edited.agents.review = mode;
+            }
+            if let Some(v) = research {
+                edited.agents.research = v == "on";
+            }
+            if let Some(v) = include_workflows {
+                edited.agents.include_workflows = v == "on";
+            }
+            if before != edited {
+                store.configure(&before, edited)?;
+            }
+            let state = store.read()?;
+            let mut agents = serde_json::to_value(state.agents)?;
+            agents["foreman"] = json!(state.foreman);
+            emit(
+                j,
+                &agents,
+                format!(
+                    "{} · Foreman {}",
+                    state.agents.summary(),
+                    state.foreman.label()
+                ),
+            )
         }
         Action::Implementer { provider } => {
             store.set_implementer(provider)?;

@@ -34,6 +34,7 @@ fn outcome(e: &Event, older: &[Event]) -> (&'static str, &'static str, u32) {
     }
     match e.outcome {
         StepOutcome::Passed => ("Passed", CHECK, TEAL),
+        StepOutcome::SelfReviewed => ("Self-reviewed", CHECK, TEAL),
         StepOutcome::Committed => ("Committed", BRANCH, TEAL),
         StepOutcome::Revision if check => ("Failed · repair requested", REFRESH, RED),
         StepOutcome::RevisionLimit if check => ("Failed · repair limit reached", ALERT, RED),
@@ -173,7 +174,16 @@ impl Panel {
                 return report;
             }
         }
-        if stats.checks > 0 || stats.review_ms > 0 {
+        let research = stats.providers.codex.research + stats.providers.claude.research;
+        let same = stats.providers.codex.self_reviews + stats.providers.claude.self_reviews;
+        if research + same > 0 {
+            report = report.child(small(format!(
+                "{} · {}",
+                count(same, "same-session review"),
+                count(research, "research call")
+            )));
+        }
+        if stats.checks > 0 || stats.review_ms > 0 || stats.research_ms > 0 {
             let time = |ms| {
                 if ms > 0 && ms < 1000 {
                     format!("{ms} ms")
@@ -182,6 +192,7 @@ impl Panel {
                 }
             };
             let parts = [
+                ("Research", stats.research_ms),
                 ("Implement", stats.implementation_ms),
                 ("Quick", stats.quick_check_ms),
                 ("Review", stats.review_ms),
@@ -453,6 +464,7 @@ impl Panel {
             match t.phase {
                 Phase::Check => "Retry full check",
                 Phase::QuickCheck => "Retry quick check",
+                Phase::Research => "Retry research",
                 Phase::Implement => "Retry implementation",
                 Phase::Review => "Retry review",
                 Phase::Integration => "Retry integration",
@@ -736,13 +748,25 @@ impl Panel {
                     t.project.name()
                 } else if t.status == Status::Done {
                     format!(
-                        "{} implemented  ·  Checks passed  ·  Codex approved",
-                        t.implementer.label()
+                        "{} implemented  ·  Checks passed  ·  {}",
+                        t.implementer.label(),
+                        if t.verification.self_reviewed {
+                            "Self-reviewed"
+                        } else {
+                            "Codex approved"
+                        }
                     )
                 } else {
-                    format!("{} implements  ·  Codex reviews", t.implementer.label())
+                    t.role_summary()
                 })),
         );
+        if let Some(risk) = t.verification.risk {
+            body = body.child(small(format!(
+                "{} · {}",
+                risk.explanation(),
+                t.review_label()
+            )));
+        }
         if self.inbox.merged(t) {
             body = body.child(small(if t.human.deferred {
                 "In local main · Personal review deferred."
@@ -874,7 +898,15 @@ impl Panel {
                 1600,
             ),
             ("Implementation", t.implementation.as_str(), 2400),
-            ("Codex review", t.review.as_str(), 2400),
+            (
+                if t.verification.self_reviewed {
+                    "Self-review"
+                } else {
+                    "Codex review"
+                },
+                t.review.as_str(),
+                2400,
+            ),
         ] {
             if !text.is_empty() {
                 body = body.child(replies::report(title, text, limit));

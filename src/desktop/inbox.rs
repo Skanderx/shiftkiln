@@ -130,6 +130,11 @@ impl Panel {
                         }),
                 );
             }
+            if v.self_reviewed && v.full_ms.is_none() {
+                panel = panel.child(small(
+                    "Same-session review recorded. Full verification is still pending.",
+                ));
+            }
             if v.reviewed && v.full_ms.is_none() {
                 panel = panel.child(small(
                     "Codex approved this diff. Full verification is still pending.",
