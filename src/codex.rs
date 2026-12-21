@@ -113,17 +113,19 @@ fn account(
     );
     writeln!(input, "{}", json!({"method":"initialized"}))?;
     let auth = request(&mut input, 2, "account/read", json!({"refreshToken":false}))?;
+    let profile = if std::env::var_os("CODEX_HOME").is_some() {
+        "Check the worker's CODEX_HOME profile"
+    } else {
+        "Check the worker's default Codex profile"
+    };
+    ensure!(
+        auth["requiresOpenaiAuth"] == true && auth["account"]["type"] == "chatgpt",
+        "Sign in to Codex with ChatGPT. {profile} with `codex login status`"
+    );
     let plan = auth["account"]["planType"].as_str().unwrap_or_default();
     ensure!(
-        auth["requiresOpenaiAuth"] == true
-            && auth["account"]["type"] == "chatgpt"
-            && matches!(plan, "go" | "plus" | "pro" | "prolite" | "promax"),
-        "Codex needs a personal ChatGPT subscription. {}",
-        if std::env::var_os("CODEX_HOME").is_some() {
-            "CODEX_HOME is set. Check that Shiftkiln and your terminal use the same profile"
-        } else {
-            "Check the default Codex profile with `codex login status`"
-        }
+        matches!(plan, "go" | "plus" | "pro" | "prolite" | "promax"),
+        "Codex is signed in. Shiftkiln could not verify a personal ChatGPT subscription. {profile}"
     );
     let report = request(&mut input, 3, "account/rateLimits/read", Value::Null)?;
     ensure!(

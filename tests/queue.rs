@@ -238,6 +238,8 @@ fn retry_usage_rechecks_the_workers_profile_before_resuming_review() {
     f.set("plan", "business");
     let blocked = f.ok(&["run", "--once"]);
     let reason = blocked["providers"]["codex"]["blocker"].as_str().unwrap();
+    assert!(reason.contains("signed in"), "{reason}");
+    assert!(reason.contains("personal ChatGPT subscription"), "{reason}");
     assert!(reason.contains("CODEX_HOME"), "{reason}");
     assert!(!reason.contains(f.home.to_str().unwrap()));
     assert!(!reason.contains("business"));
@@ -246,10 +248,14 @@ fn retry_usage_rechecks_the_workers_profile_before_resuming_review() {
     assert_eq!(f.ok(&["status"])["worker"]["mode"], "blocked");
     let calls = f.calls();
 
-    f.set("plan", "business");
+    f.set("plan", "self_serve_business_prolite");
     f.ok(&["retry-usage", "--provider", "codex"]);
     assert_eq!(f.calls(), calls);
-    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "blocked");
+    let retried = f.ok(&["run", "--once"]);
+    assert_eq!(retried["worker"]["mode"], "blocked");
+    let reason = retried["providers"]["codex"]["blocker"].as_str().unwrap();
+    assert!(reason.contains("signed in"), "{reason}");
+    assert!(!reason.contains("self_serve_business_prolite"));
     assert_eq!(f.calls(), format!("{calls}usage\n"));
 
     f.set("plan", "plus");
