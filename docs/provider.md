@@ -52,6 +52,12 @@ OpenAI documents [local and open-source app-server authentication](https://learn
 
 The worker rejects empty changes, some common credential filenames and private-key headers. This is a limited accident check. Use a trusted secret scanner for sensitive projects. Git hooks are disabled for the worker’s own Git operations. Put required verification in the registered command. The worker supports ordinary UTF-8 Git checkouts with an initial commit, no submodules and all needed objects available locally.
 
+### When a tool stops a task
+
+The task note distinguishes a denied Claude tool from a missing or invalid permission report. Codex stops on an MCP call in either role or a reported file change during read-only review. The note omits tool arguments, paths and event contents. A reported attempt does not establish whether files changed.
+
+Inspect the worktree first. For a review interruption with unchanged files, retry without a note to repeat only the review. If the instructions need correcting, a retry note requests fresh implementation and checks. Keep directions specific to each role. Claude has file tools only. Codex reviews with read-only shell commands.
+
 ## What a session receives
 
 Each implementation or review sees the goal, any context and acceptance criteria, the registered command names and arguments, and the latest owner clarification with its question when available. Do not put secrets in command arguments. The worker gives each session a UTC start and deadline corresponding to the 30-minute process timeout. The clock starts after admission. Subscription percentages decide when to start work. They cannot tell a model how many tokens are left for this task.

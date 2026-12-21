@@ -23,6 +23,7 @@ use std::{
 const SUBSCRIPTION: &str =
     "You are currently using your subscription to power your Claude Code usage";
 const MAX_OUTPUT: u64 = 1024 * 1024;
+pub(crate) const FILE_TOOLS: &str = "Read,Glob,Grep,Edit,Write";
 
 fn command() -> Result<Command> {
     let mut cmd = Provider::Claude.command()?;
@@ -95,10 +96,9 @@ fn token_counts(usage: &Value) -> Option<Tokens> {
 }
 
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
-    const TOOLS: &str = "Read,Glob,Grep,Edit,Write";
-    let mut cmd = print_command(TOOLS)?;
+    let mut cmd = print_command(FILE_TOOLS)?;
     cmd.current_dir(dir)
-        .args(["--model", "sonnet", "--allowedTools", TOOLS]);
+        .args(["--model", "sonnet", "--allowedTools", FILE_TOOLS]);
     let (data, ok) = invoke(cmd, Some(turn.prompt), turn.deadline)?;
     ensure!(
         data["type"] == "result" && data["local_command"].is_null(),
@@ -118,11 +118,12 @@ pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
             tokens,
         });
     }
+    let denials = data["permission_denials"].as_array().context(
+        "Claude Code returned no valid permission report. Check the CLI version and inspect the worktree before retrying.",
+    )?;
     ensure!(
-        data["permission_denials"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "Claude Code could not confirm file tool permissions. Inspect the worktree before retrying."
+        denials.is_empty(),
+        "Claude Code denied a tool request. Inspect the worktree and keep edits within the allowed file tools."
     );
     ensure!(
         ok && data["subtype"] == "success"

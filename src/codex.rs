@@ -353,8 +353,12 @@ fn result(events: impl Iterator<Item = Result<Value>>, review: bool) -> Result<R
                 let item = &mut event["item"];
                 let kind = item["type"].as_str().context("Malformed Codex item")?;
                 ensure!(
-                    kind != "mcp_tool_call" && !(review && kind == "file_change"),
-                    "Unexpected tool use in Codex session"
+                    kind != "mcp_tool_call",
+                    "Codex reported an MCP tool call. Inspect the worktree and retry with local tools only."
+                );
+                ensure!(
+                    !review || kind != "file_change",
+                    "Codex reported a file change during read-only review. Inspect the worktree before retrying."
                 );
                 if complete && kind == "agent_message" && item["phase"] != "commentary" {
                     ensure!(

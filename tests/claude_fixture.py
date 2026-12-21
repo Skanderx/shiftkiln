@@ -81,6 +81,7 @@ assert set(tools.split(',')) == allowed
 assert set(args[args.index('--allowedTools')+1].split(',')) == allowed
 assert args[args.index('--model')+1] == 'sonnet'
 prompt = sys.stdin.read()
+assert f"file tools only ({tools})" in prompt
 if (root / 'capture').exists():
     (root / ('claude' + '-' + 'implementation' + '.txt')).write_text(prompt)
 assert "fixture task" in prompt and "fixture task" not in " ".join(args)
@@ -131,5 +132,6 @@ replies = {
 send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
       'modelUsage':usage,
       'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
-      'permission_denials':['private-denial'] if mode == 'denied' else [],
+      'permission_denials':(['private-denial'] if mode == 'denied' else
+                            None if mode == 'missing_report' else []),
       'result':replies.get(mode, 'Implemented with the Claude Code CLI')})

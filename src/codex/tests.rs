@@ -187,6 +187,39 @@ fn only_completed_structured_review_can_approve() {
 }
 
 #[test]
+fn only_implementation_may_report_edits_and_neither_role_may_call_mcp() {
+    for stage in ["item.started", "item.updated", "item.completed"] {
+        for review in [true, false] {
+            for kind in ["mcp_tool_call", "file_change"] {
+                let text = if review {
+                    r#"{"verdict":"approve","summary":"covered"}"#
+                } else {
+                    "finished"
+                };
+                let stream = [
+                    json!({"type":"turn.started"}),
+                    json!({"type":stage,"item":{"type":kind,"arguments":"private-arguments"}}),
+                    json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+                    json!({"type":"turn.completed"}),
+                ];
+                let response = result(stream.into_iter().map(Ok), review);
+                if !review && kind == "file_change" {
+                    assert!(matches!(response.unwrap().reply, Reply::Complete(_)));
+                } else {
+                    let error = response.unwrap_err().to_string();
+                    assert!(!error.contains("private-arguments"));
+                    assert!(error.contains(if kind == "file_change" {
+                        "file change"
+                    } else {
+                        "MCP"
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn separate_quota_from_transport_failure_and_model_text() {
     for error in [
         json!({"message":"You've hit your usage limit. Check settings."}),

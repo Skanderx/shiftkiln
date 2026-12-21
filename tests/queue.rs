@@ -353,6 +353,34 @@ fn no_false_positive_for_empty_changes_failed_turns_or_bad_reviews() {
 }
 
 #[test]
+fn unexpected_review_tools_hold_the_checked_tree_without_persisting_private_events() {
+    for (mode, problem) in [("review_mcp", "MCP"), ("review_patch", "file change")] {
+        let f = Fixture::new();
+        f.ready(mode);
+        let held = f.once();
+        let t = &held["task"];
+        assert_eq!(t["status"], "held");
+        assert_eq!(t["phase"], "review");
+        assert!(t["commit"].is_null());
+        assert!(t["note"].as_str().unwrap().contains(problem), "{t}");
+        assert!(
+            !fs::read_to_string(f.home.join("queue.json"))
+                .unwrap()
+                .contains("private-")
+        );
+        let calls = f.calls();
+        f.once();
+        assert_eq!(f.calls(), calls);
+        f.set("mode", "ok");
+        f.ok(&["retry", "1"]);
+        let done = f.once();
+        assert_eq!(done["task"]["status"], "done");
+        assert_eq!(done["task"]["tree"], t["tree"]);
+        assert_eq!(f.calls(), format!("{calls}usage\nreview\n"));
+    }
+}
+
+#[test]
 fn mid_turn_refusal_saves_work_and_waits_for_a_new_measurement() {
     let f = Fixture::new();
     f.ready("hard");
@@ -976,12 +1004,19 @@ fn unknown_claude_resets_require_intervention_and_never_fall_back() {
 
 #[test]
 fn claude_does_not_pass_incomplete_denied_or_corrupt_work_to_review() {
-    for mode in ["malformed", "incomplete", "denied"] {
+    for mode in ["malformed", "incomplete", "denied", "missing_report"] {
         let f = Fixture::new();
         f.ok(&["implementer", "claude"]);
         f.set("claude_mode", mode);
         f.ready("ok");
-        assert_eq!(f.once()["task"]["status"], "held");
+        let held = f.once();
+        assert_eq!(held["task"]["status"], "held");
+        let note = held["task"]["note"].as_str().unwrap();
+        match mode {
+            "denied" => assert!(note.contains("denied a tool"), "{note}"),
+            "missing_report" => assert!(note.contains("permission report"), "{note}"),
+            _ => {}
+        }
         assert_eq!(f.calls(), "claude-auth\nclaude-usage\nclaude-implement\n");
         let raw = fs::read_to_string(f.home.join("queue.json")).unwrap();
         assert!(!raw.contains("private-"));
