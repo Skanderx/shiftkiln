@@ -1324,6 +1324,12 @@ fn implementation_and_review_can_see_their_actual_deadlines_and_only_relevant_co
     }
     assert!(!sent.contains("Implementation summary"));
     assert!(review.contains("Implemented with the Claude Code CLI"));
+    // The reviewer needs to inspect the diff. A VERIFY line is for the person trying the app.
+    assert!(review.contains("read-only shell commands") && review.contains("git diff --cached"));
+    assert!(review.contains("Do not rerun these checks"));
+    assert!(review.contains("Keep shell commands out of the VERIFY line"));
+    assert!(!review.contains("No commands."));
+    assert!(!sent.contains("read-only shell commands"));
     assert_eq!(f.ok(&["show", "1"])["task"]["status"], "done");
 }
 
