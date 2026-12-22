@@ -61,6 +61,9 @@ if args[-1] == '/usage':
         "Current session: " + setting('used','11') + "% used" + reset('reset', 7200, True),
         "Current week (all models): " + setting('week','27') + "% used" + reset('week_reset', 4 * 86400),
     ]
+    if mode == 'elapsed':
+        info[1] = info[1].replace(" · resets ", " · 3h of 5h · resets ")
+        info[2] = info[2].replace(" · resets ", " · day 3 of 7 · resets ")
     if mode == 'missing_week':
         info.pop()
     if mode == 'credits':

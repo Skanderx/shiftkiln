@@ -233,9 +233,16 @@ fn meters(report: &str, at: i64) -> Result<Vec<Meter>> {
         let resets_at = if reset.is_empty() {
             None
         } else {
-            let value = reset
-                .strip_prefix(" · resets ")
+            let (prefix, value) = reset
+                .split_once(" · resets ")
                 .context("Unknown Claude reset format")?;
+            ensure!(
+                prefix.is_empty()
+                    || prefix
+                        .strip_prefix(" · ")
+                        .is_some_and(|label| elapsed_label(name, label)),
+                "Unknown Claude reset format"
+            );
             Some(reset_time(value, at)?)
         };
         readings.push(Meter {
@@ -252,6 +259,41 @@ fn meters(report: &str, at: i64) -> Result<Vec<Meter>> {
         "Claude Code could not confirm included session and weekly usage. Check /usage"
     );
     Ok(readings)
+}
+
+// Claude Code 2.1.352 adds elapsed time before the explicit reset. Validate the
+// label against the window, but never infer availability or reset time from it.
+fn elapsed_label(window: &str, label: &str) -> bool {
+    fn number(s: &str) -> Option<u8> {
+        if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    if window != "5h" {
+        return label
+            .strip_prefix("day ")
+            .and_then(|s| s.strip_suffix(" of 7"))
+            .and_then(number)
+            .is_some_and(|day| (1..=7).contains(&day));
+    }
+    let Some(duration) = label.strip_suffix(" of 5h") else {
+        return false;
+    };
+    let (hours, minutes) = match duration.split_once('h') {
+        Some((h, "")) => (number(h), Some(0)),
+        Some((h, m)) => (
+            number(h),
+            m.strip_prefix(' ')
+                .and_then(|s| s.strip_suffix('m'))
+                .and_then(number),
+        ),
+        None => (Some(0), duration.strip_suffix('m').and_then(number)),
+    };
+    matches!(
+        (hours, minutes),
+        (Some(0..=4), Some(0..=59)) | (Some(5), Some(0))
+    )
 }
 
 /// Resolve a wall time only in the zone printed by the CLI. A session reset
@@ -337,6 +379,36 @@ mod tests {
         // Neither a nonexistent local hour nor an ambiguous hour grants capacity.
         assert!(reset_time("2:30am (America/New_York)", epoch("2026-03-08T06:40:00Z")).is_err());
         assert!(reset_time("1:30am (America/New_York)", epoch("2026-11-01T04:50:00Z")).is_err());
+    }
+
+    #[test]
+    fn elapsed_time_is_display_only_and_must_match_its_window() {
+        let at = epoch("2026-03-03T13:00:00Z");
+        let valid = format!(
+            "{SUBSCRIPTION}\nCurrent session: 31% used · 1h 50m of 5h · resets Mar 3 at 4:10pm (UTC)\nCurrent week (all models): 87% used · day 3 of 7 · resets Mar 8 at 10am (UTC)"
+        );
+        let windows = meters(&valid, at).unwrap();
+        assert_eq!(windows[0].used, 31);
+        assert_eq!(windows[0].resets_at, Some(epoch("2026-03-03T16:10:00Z")));
+        assert_eq!(windows[1].used, 87);
+        assert_eq!(windows[1].resets_at, Some(epoch("2026-03-08T10:00:00Z")));
+        for elapsed in ["0m", "43m", "1h", "3h 05m", "5h"] {
+            assert!(meters(&valid.replace("1h 50m", elapsed), at).is_ok());
+        }
+        for invalid in [
+            valid.replace("1h 50m", "1h 61m"),
+            valid.replace("1h 50m", "6h"),
+            valid.replace("1h 50m of 5h", "day 1 of 7"),
+            valid.replace("1h 50m of 5h", "1h of 6h"),
+            valid.replace("day 3 of 7", "day 0 of 7"),
+            valid.replace("day 3 of 7", "day 8 of 7"),
+            valid.replace("day 3 of 7", "day 1 of 30"),
+            valid.replace("day 3 of 7", "unknown · day 3 of 7"),
+            valid.replace(" · resets Mar 3 at 4:10pm (UTC)", ""),
+            valid.replace("day 3 of 7", "using usage credits"),
+        ] {
+            assert!(meters(&invalid, at).is_err(), "{invalid}");
+        }
     }
 
     #[test]

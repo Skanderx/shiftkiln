@@ -871,6 +871,31 @@ fn a_blocked_provider_does_not_stop_independent_work_or_redirect_it() {
 }
 
 #[test]
+fn claude_elapsed_labels_survive_refresh_without_bypassing_the_weekly_limit() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["limit", "80", "--provider", "claude"]);
+    f.set("claude_mode", "missing_week");
+    f.ready("ok");
+    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "blocked");
+    f.set("claude_mode", "elapsed");
+    f.set("claude_week", "82");
+    let report = f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(report["windows"][1]["used"], 82);
+    // Clear the old provider error explicitly. Resume must still respect the fresh reading.
+    let state = f.ok(&["resume"]);
+    assert_eq!(state["worker"]["mode"], "limited");
+    assert_eq!(
+        state["worker"]["next_at"],
+        report["windows"][1]["resets_at"]
+    );
+    assert!(!f.calls().contains("implement"));
+    f.set("claude_week", "20");
+    f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(f.once()["task"]["status"], "done");
+}
+
+#[test]
 fn claude_requires_a_local_report_and_a_supported_login_before_dispatch() {
     for (key, value) in [
         ("claude_mode", "model"),
