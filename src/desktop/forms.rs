@@ -3,6 +3,24 @@ use super::*;
 use crate::Project;
 use gpui::{Div, Role};
 
+/// Reveal on a focus change only, after the labels above the field wrap.
+/// Keeping the adjustment in this frame also lets a subsequent Tab win.
+pub(super) fn reveal_field(scroll: &ScrollHandle, group: impl IntoElement, reveal: bool) -> Div {
+    let scroll = scroll.clone();
+    div().min_w_0().child(group).when(reveal, |s| {
+        s.on_children_prepainted(move |children, w, _| {
+            let viewport = scroll.bounds();
+            let bounds = children[0];
+            if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
+                let mut offset = scroll.offset();
+                offset.y += viewport.top() - bounds.top();
+                scroll.set_offset(offset);
+                w.on_next_frame(|w, _| w.refresh());
+            }
+        })
+    })
+}
+
 pub(super) fn columns(width: f32, left: Div, right: Div) -> Div {
     if width >= 820. {
         row()
@@ -78,7 +96,6 @@ fn connected_project(
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
-                    .child(icon(PLAY, 14., TEAL))
                     .child(launch),
                 )
                 .child(
@@ -90,8 +107,18 @@ fn connected_project(
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
-                    .child(icon(BRANCH, 14., TEAL))
                     .child(factory),
+                )
+                .child(
+                    button(
+                        ("memory", index),
+                        format!("Project memory for {}", p.name()),
+                        Act::Memory(MemoryAct::Open(index)),
+                        cx,
+                    )
+                    .text_color(rgb(TEAL))
+                    .px(px(0.))
+                    .child("Memory"),
                 ),
         )
         .when_some(active, |s, f| {
@@ -573,25 +600,7 @@ impl Panel {
                     })
                 },
             );
-            let scroll = self.scroll.clone();
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(group.id(name))
-                .when(reveal == Some(id), |s| {
-                    s.on_children_prepainted(move |children, w, _| {
-                        let viewport = scroll.bounds();
-                        let bounds = children[0];
-                        if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
-                            // Apply the measured offset now. A delayed scroll from a previous
-                            // field can otherwise undo a later Tab or folder change.
-                            let mut offset = scroll.offset();
-                            offset.y += viewport.top() - bounds.top();
-                            scroll.set_offset(offset);
-                            w.on_next_frame(|w, _| w.refresh());
-                        }
-                    })
-                })
+            reveal_field(&self.scroll, group.id(name), reveal == Some(id)).flex_1()
         };
         let check = command("Full check (required)", &self.form.check);
         let quick = command("Quick check (optional)", &self.form.quick);
@@ -742,7 +751,8 @@ impl Panel {
                 "Acceptance criteria (optional)",
                 &self.form.acceptance,
                 cx,
-            ));
+            ))
+            .child(self.spec_picker(cx));
         let factory = self.selected_factory();
         let mut repository = self.selected_repository(cx);
         let mut header = row().flex_wrap().gap(px(10.)).child(heading("New task"));

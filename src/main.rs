@@ -4,6 +4,8 @@ mod audit;
 mod decisions;
 #[path = "cli/factory.rs"]
 mod factory_cli;
+#[path = "cli/memory.rs"]
+mod memory_cli;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use factory_cli::{BenchAction, FactoryAction, bench, factory};
@@ -38,6 +40,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Find local project sources. Nothing is sent to a provider.
+    Memory(memory_cli::Sources),
+    /// Read or revise a project requirement with its evidence.
+    Spec(memory_cli::Specs),
     /// Plan, queue or evaluate historical cases. Only queue creates work.
     Bench {
         #[command(subcommand)]
@@ -71,6 +77,9 @@ enum Action {
         /// Task context. Use - to read from stdin.
         #[arg(long)]
         prompt: Option<String>,
+        /// Attach a current spec ID to this task's model calls. Repeat up to 8 times.
+        #[arg(long = "spec")]
+        specs: Vec<i64>,
         /// What must be true for this change to count as done.
         #[arg(long)]
         accept: Option<String>,
@@ -267,6 +276,7 @@ fn summary(t: &Task, s: &State) -> serde_json::Value {
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
         "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
         "human_review":(t.status == Status::Done).then(||t.human.status()),
+        "spec_ids": t.specs.iter().map(|spec| spec.id).collect::<Vec<_>>(),
         "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
         "stage":t.phase.stage(),"phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
@@ -563,7 +573,13 @@ fn execute(cli: Cli) -> Result<()> {
         Store::inspect(cli.home).map_err(|_| anyhow::anyhow!("audit_unavailable"))?
     } else if matches!(
         cli.command,
-        Some(Action::Inbox { .. } | Action::Proof { .. } | Action::Plan { explain: true })
+        Some(
+            Action::Inbox { .. }
+                | Action::Proof { .. }
+                | Action::Plan { explain: true }
+                | Action::Memory(_)
+                | Action::Spec(_)
+        )
     ) {
         Store::inspect(cli.home)?
     } else {
@@ -571,6 +587,8 @@ fn execute(cli: Cli) -> Result<()> {
     };
     let j = cli.json;
     match cli.command.unwrap_or(Action::Status) {
+        Action::Memory(args) => args.run(&store, j),
+        Action::Spec(args) => args.run(&store, j),
         Action::Factory { action } => factory(&store, action, j),
         Action::Bench { action } => bench(&store, action, j),
         Action::Init {
@@ -603,6 +621,7 @@ fn execute(cli: Cli) -> Result<()> {
         Action::Add {
             title,
             prompt,
+            specs,
             accept,
             steps,
             guide_from,
@@ -630,6 +649,7 @@ fn execute(cli: Cli) -> Result<()> {
                 repo: repo.as_deref(),
                 title: &title,
                 prompt: &details,
+                specs: &specs,
                 acceptance: accept.as_deref(),
                 steps: &steps,
                 guide_from,
@@ -803,6 +823,12 @@ fn execute(cli: Cli) -> Result<()> {
                     logs.display()
                 ),
             ];
+            for spec in &t.specs {
+                lines.push(format!(
+                    "Attached spec {} #{}  {}\n{}",
+                    spec.key, spec.id, spec.title, spec.text
+                ));
+            }
             if let Some(f) = &t.factory {
                 lines.push(format!("{} · {} · {}", f.name, f.route.name, f.fingerprint));
                 if let Some(gate) = t.acceptance_gate() {

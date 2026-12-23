@@ -891,6 +891,31 @@ impl Panel {
                 )));
             }
         }
+        body = body.child(
+            row().child(
+                button(
+                    "remember-task",
+                    "Save task instructions and acceptance criteria to project memory",
+                    Act::Memory(MemoryAct::Capture(t.id)),
+                    cx,
+                )
+                .text_color(rgb(TEAL))
+                .px(px(0.))
+                .child("Save brief to memory"),
+            ),
+        );
+        for spec in &t.specs {
+            body = body.child(
+                col()
+                    .gap(px(5.))
+                    .child(bold(
+                        format!("Attached spec #{}  {}", spec.id, spec.title),
+                        14.,
+                        INK,
+                    ))
+                    .child(label(spec.text.clone(), 14., INK)),
+            );
+        }
         for (title, text, limit) in [
             (
                 "Previous question",

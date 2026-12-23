@@ -8,12 +8,19 @@ Identify independent outcomes before assigning task IDs. Fork two changes from a
 
 The [agent workflow](agent-cli.md#plan-independent-work-first) exposes branch bases and waiting tasks. The optional two-task setting lets one worker overlap checks with implementation or review. Keep one check at a time for projects that use a shared simulator or test database, and one model call per provider. Both slots use the same schedule, usage guards, manual pause and crash recovery. Default to one task on fresh installations and retain an existing parallel setting on upgrade.
 
+## Project memory
+
+[Project memory](memory.md) keeps originals outside Git, separately from bounded queue events. The current spec for a key is its latest active revision. A correction cites its evidence and expected predecessor in a single SQLite transaction. Search is read-only and returns IDs with excerpts. Use those IDs to inspect exact sources. Only explicit attachments enter task snapshots. Worker sessions consume the snapshots without opening the database.
+
+Acceptance checks cover a fresh process finding the original text, a superseded requirement remaining readable, a stale writer being rejected, and an unchanged task completing after the database becomes unavailable. Native checks exercise the same operations from compact and wide windows.
+
 ## What shaped the design
 
 A retrospective of long coding runs surfaced repeated repairs, long inactive periods, repeated expensive verification and ambiguity over what had actually finished. Historical logs stay private. The articles below shaped the design. They offer engineering ideas. Only [provider documentation](provider.md#provider-policy-decisions) informs the supported authentication path.
 
 | Reading | Applied decision |
 | --- | --- |
+| [The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) | Keep the original text. Search it locally, inspect nearby evidence and link current requirements to their sources. |
 | [So, you want to build a software factory](https://x.com/i/status/2115862731610107965) | Keep one queue, one work policy and a local record of what passed. Every task names a concrete result. |
 | [Addressing the code review bottleneck](https://x.com/i/status/2118411592627052937) | Ask a fresh reviewer about the checked diff. Require actionable findings and stop after one repair. |
 | [Optimizing Repositories for Coding Agents](https://x.com/i/status/2130963806859796921) | Use explicit task phases, a policy evaluated at a supplied time and a common check command for developers and CI. |

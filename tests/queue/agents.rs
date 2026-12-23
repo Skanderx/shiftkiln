@@ -331,7 +331,7 @@ fn v7_upgrade_keeps_check_receipts_and_independent_approvals_without_a_write_on_
     assert_eq!(f.ok(&["status"])["agents"]["review"], "same-session");
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()["version"],
-        8
+        9
     );
 }
 

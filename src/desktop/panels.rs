@@ -73,7 +73,7 @@ impl Panel {
         let compact = width < 650.;
         let screen = match self.screen {
             Screen::Detail(_) | Screen::Feedback | Screen::Launcher => self.origin(),
-            Screen::Repository | Screen::Factory => Screen::Settings,
+            Screen::Repository | Screen::Factory | Screen::Memory => Screen::Settings,
             Screen::Add | Screen::Foreman => Screen::Queue,
             s => s,
         };
@@ -969,6 +969,7 @@ impl Panel {
         let what = match self.screen {
             Screen::Settings => "Discard your settings changes?",
             Screen::Repository => "Discard the repository details?",
+            Screen::Memory => "Discard these edits to project memory?",
             Screen::Detail(_) => "Discard your reply?",
             Screen::Feedback => "Discard this feedback edit?",
             Screen::Launcher => "Discard the Try command change?",
@@ -1117,6 +1118,7 @@ impl Panel {
             Screen::Detail(_)
                 | Screen::Repository
                 | Screen::Factory
+                | Screen::Memory
                 | Screen::Add
                 | Screen::Settings
                 | Screen::Launcher
@@ -1132,6 +1134,7 @@ impl Panel {
             Screen::Activity => self.activity_panel(inner, false, cx),
             Screen::Settings => self.settings(inner, cx),
             Screen::Factory => self.factory_page(cx),
+            Screen::Memory => self.memory_page(cx),
             Screen::Repository => self.connect(inner, cx),
             Screen::Launcher => self.launcher_form(cx),
             Screen::Feedback => self.feedback_form(cx),
@@ -1185,6 +1188,9 @@ impl Render for Panel {
             .on_action(
                 cx.listener(|p, _: &Activity, w, cx| p.act(Act::Go(Screen::Activity), w, cx)),
             )
+            .on_action(
+                cx.listener(|p, _: &ProjectMemory, w, cx| p.act(Act::Go(Screen::Memory), w, cx)),
+            )
             .on_action(cx.listener(|p, _: &Submit, w, cx| p.act(Act::Save, w, cx)))
             .on_action(cx.listener(|p, _: &Refresh, w, cx| p.act(Act::Refresh(None), w, cx)))
             .on_action(cx.listener(|p, _: &TogglePause, w, cx| {
@@ -1209,6 +1215,19 @@ impl Render for Panel {
                 .into_iter()
                 .find(|field| field.focus_handle(cx).is_focused(w))
                 .map(|field| field.entity_id())
+        } else if self.screen == Screen::Memory {
+            use gpui::Focusable;
+            let f = &self.form;
+            [&f.lookup, &f.memory_title, &f.reference, &f.citations]
+                .into_iter()
+                .find(|field| field.focus_handle(cx).is_focused(w))
+                .map(|field| field.entity_id())
+                .or_else(|| {
+                    f.body
+                        .focus_handle(cx)
+                        .is_focused(w)
+                        .then_some(f.body.entity_id())
+                })
         } else {
             None
         };

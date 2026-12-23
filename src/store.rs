@@ -19,6 +19,8 @@ pub struct Submission<'a> {
     pub repo: Option<&'a Path>,
     pub title: &'a str,
     pub prompt: &'a str,
+    /// Exact revisions selected when drafting. Empty keeps project memory private.
+    pub specs: &'a [i64],
     pub acceptance: Option<&'a str>,
     pub steps: &'a [String],
     pub guide_from: Option<u64>,
@@ -37,7 +39,7 @@ pub struct Submission<'a> {
 /// Callers cannot bypass approval or override a Git base through Submission.
 /// Only a confirmed owner correction or a validated replay uses these paths.
 pub(crate) enum Origin<'a> {
-    New,
+    New(&'a Store),
     Correction,
     Replay {
         base: &'a str,
@@ -74,7 +76,7 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
         2..=6 => serde_json::from_slice(bytes)?,
         // v7 already has tree-bound receipts. Keep them intact and default to
         // separate review and no extra sessions on every existing task.
-        7 | QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
+        7 | 8 | QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
     };
     // The previous worker ran the full check before review. Finish its current
@@ -396,7 +398,7 @@ impl Store {
     }
 
     pub fn submit(&self, input: Submission<'_>) -> Result<Task> {
-        self.update(|s| Self::append(s, input, Origin::New))
+        self.update(|s| Self::append(s, input, Origin::New(self)))
     }
 
     pub(crate) fn append(s: &mut State, input: Submission<'_>, origin: Origin<'_>) -> Result<Task> {
@@ -407,6 +409,7 @@ impl Store {
             guide_from,
             title,
             prompt,
+            specs,
             acceptance,
             key,
             after,
@@ -532,6 +535,7 @@ impl Store {
             ensure!(
                 t.title == title
                     && t.prompt == prompt
+                    && t.specs.iter().map(|item| item.id).eq(specs.iter().copied())
                     && t.acceptance.as_deref() == acceptance
                     && t.steps == steps
                     && t.guide_from == guide_from
@@ -584,10 +588,16 @@ impl Store {
             .checked_add(1)
             .context("Task ID overflow")?;
         let at = now();
+        let pinned = match origin {
+            Origin::New(store) if !specs.is_empty() => {
+                crate::memory::Memory::pin(store, &project.root, specs)?
+            }
+            _ => Vec::new(),
+        };
         let task = Task {
             id,
             implementer: s.implementer,
-            agents: if matches!(origin, Origin::New) {
+            agents: if matches!(origin, Origin::New(_)) {
                 crate::AgentSettings {
                     research: research.unwrap_or(s.agents.research),
                     ..s.agents
@@ -603,6 +613,7 @@ impl Store {
             },
             title: title.into(),
             prompt: prompt.into(),
+            specs: pinned,
             acceptance: acceptance.map(str::to_owned),
             steps,
             guide_from,

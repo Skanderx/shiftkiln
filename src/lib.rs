@@ -17,6 +17,7 @@ pub use foreman::{Answer, Brief, Foreman};
 mod harness;
 mod hold;
 mod launch;
+pub mod memory;
 mod model;
 pub use launch::Trial;
 mod provider;

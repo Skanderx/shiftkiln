@@ -35,7 +35,7 @@ cd shiftkiln
 scripts/install-macos
 ```
 
-Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app and queue file, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.9 reads queue versions 1 through 8. Starting a worker or changing an older queue saves it as v8. Upgrade both clients together. Existing tasks keep independent review, check receipts and their original check order. Earlier releases cannot read v8. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
+Open **Shiftkiln** from your home Applications folder. The installer creates `~/Applications/Shiftkiln.app` and links `~/.local/bin/shiftkiln` to the bundled CLI. Put `~/.local/bin` on your PATH if needed. The app is locally signed and built from source. To upgrade the per-user installation, quit the app and all workers, run `scripts/package-macos`, then run `scripts/upgrade-macos`. If you already built the package, only the second command is needed. It verifies the bundled signature, refuses a busy queue, backs up the previous app, queue file and any project memory, and keeps the CLI link. It leaves the worker stopped. Use the same `SHIFTKILN_HOME` as your worker. Shiftkiln 0.10 reads queue versions 1 through 9. Starting a worker or changing an older queue saves it as v9. Upgrade both clients together. Existing tasks retain their agent settings, check receipts and check order. Earlier releases cannot read v9. [Back up before upgrading](docs/provider.md#local-state) if you might need to downgrade.
 
 **CLI only**
 
@@ -70,6 +70,17 @@ shiftkiln run
 ```
 
 Use `shiftkiln schedule off` to allow work at any hour. Hours follow the machine’s local clock and can run overnight. **Resume** permits work. A running app or foreground worker and an awake machine are required for automatic starts and restarts. Closing the app stops its own worker after the current step. It installs no background service.
+
+## Remember project decisions
+
+Open **Project Memory** with **⌘3** or choose **Settings → Repositories → Memory**. Save the original wording of a decision, link a short spec to its sources and revise it when the decision changes. In **New task**, attach the exact specs you want the agents to receive. Each task keeps those versions across retries.
+
+```sh
+shiftkiln spec list --repo "$PWD"
+shiftkiln memory search 'delivery window' --repo "$PWD"
+```
+
+[Find original evidence, update a spec and control what goes to an agent](docs/memory.md). Search and editing run locally.
 
 ## Give a project its own workflow
 
@@ -220,6 +231,9 @@ scripts/check
 # On macOS with Metal
 cargo run --locked --features desktop --bin shiftkiln-app
 cargo run --locked --features ui-tests --example verify-ui -- target/screens
+# Only project memory, revision history and explicit attachments
+cargo run --locked --features ui-tests --example verify-ui -- target/screens --memory-only
+
 # Only the workflow and benchmark exercise
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --factory-only
 

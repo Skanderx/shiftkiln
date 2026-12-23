@@ -724,7 +724,7 @@ fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
     let status = f.ok(&["implementer", "claude"]);
     assert_eq!(status["implementer"], "claude");
     assert_eq!(status["reviewer"], "codex");
-    assert_eq!(status["version"], 8);
+    assert_eq!(status["version"], 9);
     assert_eq!(status["limit"], 69);
     assert_eq!(status["providers"]["codex"]["limit"], 69);
     assert_eq!(status["providers"]["claude"]["limit"], 85);
@@ -1387,12 +1387,12 @@ fn upgrading_v2_preserves_assignments_and_only_writes_after_an_edit() {
     let path = f.home.join("queue.json");
     let before = fs::read(&path).unwrap();
     let status = f.ok(&["status"]);
-    assert_eq!(status["version"], 8);
+    assert_eq!(status["version"], 9);
     assert_eq!(status["projects"][0]["share_check_hints"], false);
     assert_eq!(fs::read(&path).unwrap(), before);
     f.ok(&["pause"]);
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["implementer"], "claude");
     assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], false);
     assert!(saved["tasks"][0]["acceptance"].is_null());
@@ -1951,7 +1951,7 @@ fn upgrading_v3_preserves_consent_but_never_enables_a_launcher_or_acceptance() {
     assert_eq!(fs::read(&path).unwrap(), before);
     f.ok(&["review", "1", "pass", "1"]);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], true);
     assert!(saved["tasks"][0]["project"]["try_command"].is_null());
 }
@@ -2305,7 +2305,7 @@ fn version_four_keeps_review_and_launch_consent_but_defaults_to_one_task() {
     f.ok(&["parallel", "on"]);
     let saved: Value =
         serde_json::from_slice(&fs::read(f.home.join("queue.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["steps"][0], "Inspect the result");
     assert_eq!(saved["tasks"][0]["human"]["accepted_at"], 5);
     assert_eq!(saved["parallel"], true);
@@ -2357,3 +2357,5 @@ mod factory_tests;
 mod agent_tests;
 #[path = "queue/audit.rs"]
 mod audit_tests;
+#[path = "queue/memory.rs"]
+mod memory_tests;

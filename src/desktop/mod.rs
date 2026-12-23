@@ -8,6 +8,7 @@ mod forms;
 mod human;
 mod inbox;
 mod ledger;
+mod memory;
 mod panels;
 mod print;
 mod replies;
@@ -31,6 +32,7 @@ use gpui_base::{
     input::{self, InputAccessibility, InputState, TextareaState},
 };
 use human::{ReviewAct, ReviewUi};
+use memory::{MemoryAct, MemoryUi};
 use panels::{duration, grouped};
 use std::{
     collections::HashMap,
@@ -56,6 +58,7 @@ actions!(
         Refresh,
         Queue,
         Activity,
+        ProjectMemory,
         TogglePause
     ]
 );
@@ -73,6 +76,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("cmd-1", Queue, None),
         KeyBinding::new("cmd-2", Activity, None),
+        KeyBinding::new("cmd-3", ProjectMemory, None),
         KeyBinding::new("cmd-shift-p", TogglePause, None),
     ]);
 }
@@ -102,6 +106,7 @@ pub fn menus(cx: &mut App) {
         Menu::new("View").items([
             MenuItem::action("Task Queue", Queue),
             MenuItem::action("Activity", Activity),
+            MenuItem::action("Project Memory", ProjectMemory),
             MenuItem::action("Check Usage", Refresh),
             MenuItem::action("Pause or Resume", TogglePause),
         ]),
@@ -123,6 +128,7 @@ enum Screen {
     Queue,
     Foreman,
     Factory,
+    Memory,
     Activity,
     Settings,
     Repository,
@@ -142,6 +148,7 @@ enum Act {
     Go(Screen),
     Review(ReviewAct),
     Factory(FactoryAct),
+    Memory(MemoryAct),
     Inspect(u64, usize),
     SetPaused(bool),
     RetryUsage(Provider),
@@ -191,6 +198,11 @@ enum Act {
 struct Form {
     path: Entity<InputState>,
     question: Entity<InputState>,
+    lookup: Entity<InputState>,
+    memory_title: Entity<InputState>,
+    reference: Entity<InputState>,
+    citations: Entity<InputState>,
+    body: Entity<TextareaState>,
     check: Entity<InputState>,
     quick: Entity<InputState>,
     title: Entity<InputState>,
@@ -212,6 +224,10 @@ impl Form {
         [
             &self.title,
             &self.question,
+            &self.lookup,
+            &self.memory_title,
+            &self.reference,
+            &self.citations,
             &self.after,
             &self.check,
             &self.quick,
@@ -227,6 +243,7 @@ impl Form {
         .chain(
             [
                 &self.instructions,
+                &self.body,
                 &self.acceptance,
                 &self.retry,
                 &self.steps,
@@ -247,6 +264,7 @@ impl Form {
                 input
             })
         };
+        let body = text("Record text", "Write or paste plain text", 5);
         let instructions = text("Task context", "What should change and why?", 3);
         let acceptance = text(
             "Acceptance criteria",
@@ -269,6 +287,11 @@ impl Form {
             })
         };
         Self {
+            lookup: single("Search project memory", "Find words in sources and specs"),
+            memory_title: single("Record title", "What is this about?"),
+            reference: single("Source reference or spec key", "Short unique name"),
+            citations: single("Source numbers", "For example, 4, 7"),
+            body,
             question: single("Foreman question", "What needs my attention?"),
             path: single("Repository folder (required)", "/path/to/project"),
             check: single("Full check (required)", "cargo test --locked"),
@@ -326,6 +349,7 @@ struct Panel {
     form: Form,
     review_ui: ReviewUi,
     factory_ui: FactoryUi,
+    memory_ui: MemoryUi,
     custom: bool,
     folder_picker: Option<gpui::Task<()>>,
     suggested_check: bool,
@@ -396,6 +420,7 @@ impl Panel {
             form: Form::new(w, cx),
             review_ui: ReviewUi::default(),
             factory_ui: FactoryUi::default(),
+            memory_ui: MemoryUi::default(),
             custom: false,
             folder_picker: None,
             suggested_check: false,
@@ -469,6 +494,23 @@ impl Panel {
             })
             .detach();
         }
+        cx.subscribe_in(
+            &app.form.lookup,
+            w,
+            |panel, _, event: &input::InputEvent, w, cx| {
+                if matches!(
+                    event,
+                    input::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && panel.screen == Screen::Memory
+                {
+                    panel.act(Act::Save, w, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &app.form.question,
             w,
@@ -659,8 +701,10 @@ impl Panel {
     fn dirty(&self, cx: &App) -> bool {
         let value = |f: &Entity<InputState>| f.read(cx).value();
         match self.screen {
+            Screen::Memory => self.memory_dirty(cx),
             Screen::Add => {
-                !value(&self.form.title).is_empty()
+                !self.memory_ui.selected.is_empty()
+                    || !value(&self.form.title).is_empty()
                     || !value(&self.form.after).is_empty()
                     || !self.form.instructions.read(cx).value().is_empty()
                     || !self.form.acceptance.read(cx).value().is_empty()
@@ -813,6 +857,9 @@ impl Panel {
         self.confirming = None;
         self.retry_note = false;
         self.review_ui.discarding = false;
+        if self.screen == Screen::Memory || self.screen == Screen::Add {
+            self.clear_memory(w, cx);
+        }
         if self.screen == Screen::Add {
             self.review_ui.guide_open = false;
             self.review_ui.guide_from = None;
@@ -871,6 +918,11 @@ impl Panel {
                 set(&self.form.end, schedule.end);
                 set(&self.form.codex_limit, self.state.codex.limit.to_string());
                 set(&self.form.claude_limit, self.state.claude.limit.to_string());
+            }
+            Screen::Memory if self.state.projects.len() == 1 => {
+                if let Err(error) = self.open_memory(0, w, cx) {
+                    self.error = Some(error.to_string());
+                }
             }
             Screen::Launcher | Screen::Feedback => self.focus_review(w, cx),
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
@@ -1053,6 +1105,7 @@ impl Panel {
                     .collect::<Vec<_>>();
                 let t = self.store.submit(Submission {
                     steps: &steps,
+                    specs: &self.memory_ui.selected,
                     guide_from: self.review_ui.guide_from,
                     repo: self.project.as_deref(),
                     title: &title,
@@ -1132,7 +1185,11 @@ impl Panel {
                         && !self.review_ui.guide_open
                         && !self.review_ui.discarding
                 }
-                Act::Review(ReviewAct::Configure(_)) | Act::Factory(FactoryAct::Open(_)) => true,
+                Act::Review(ReviewAct::Configure(_))
+                | Act::Factory(FactoryAct::Open(_))
+                | Act::Memory(MemoryAct::Open(_) | MemoryAct::Projects | MemoryAct::Capture(_)) => {
+                    true
+                }
                 Act::Go(target) => target != self.screen,
                 Act::Inspect(id, _) => self.screen != Screen::Detail(id),
                 Act::Pick(_) | Act::CancelForm | Act::ReloadSettings | Act::Close => true,
@@ -1211,7 +1268,10 @@ impl Panel {
                 // A CLI edit can land just before a click, between refreshes.
                 // Start a new draft from the current snapshot without replacing an open one.
                 if screen != self.screen
-                    && matches!(screen, Screen::Settings | Screen::Add | Screen::Foreman)
+                    && matches!(
+                        screen,
+                        Screen::Settings | Screen::Add | Screen::Foreman | Screen::Memory
+                    )
                 {
                     self.read();
                     if self.error.is_some() {
@@ -1222,6 +1282,11 @@ impl Panel {
             }
             Act::Review(action) => self.handle_review(action, w, cx)?,
             Act::Factory(a) => self.handle_factory(a, w, cx)?,
+            Act::Memory(a) => self.handle_memory(a, w, cx)?,
+            Act::Home if self.screen == Screen::Memory && self.memory_ui.nested() => {
+                self.back_memory(w, cx)?
+            }
+            Act::Save if self.screen == Screen::Memory => self.save_memory(w, cx)?,
             Act::Home if self.screen == Screen::Factory && self.factory_ui.nested() => {
                 self.handle_factory(FactoryAct::Back, w, cx)?
             }
@@ -1359,12 +1424,14 @@ impl Panel {
                             && self.form.acceptance.read(cx).value().is_empty()
                             && self.form.after.read(cx).value().is_empty()
                             && self.form.steps.read(cx).value().is_empty()
-                            && self.review_ui.guide_from.is_none(),
+                            && self.review_ui.guide_from.is_none()
+                            && self.memory_ui.selected.is_empty(),
                         "Clear the draft or cancel it before switching repositories."
                     );
                 }
                 if self.project.as_ref() != Some(selected) {
                     self.project = Some(selected.clone());
+                    self.memory_ui = MemoryUi::default();
                     self.reset_route();
                 }
                 self.repositories = false;

@@ -1,5 +1,5 @@
 //! Offline native interaction smoke test. Only synthetic tasks are displayed.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use gpui::{
     AnyWindowHandle, ElementId, HeadlessAppContext, InputEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, point, px, size,
@@ -494,6 +494,12 @@ fn main() -> Result<()> {
                 .success(),
             "Could not create sample repository"
         );
+    }
+    if std::env::args().any(|s| s == "--memory-only" || s == "--sweep") {
+        verify_memory(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--memory-only") {
+        return Ok(());
     }
     if std::env::args().any(|s| s == "--settings-only" || s == "--sweep") {
         verify_settings_guide(tmp.path(), &repository, &out)?;
@@ -2565,5 +2571,192 @@ fn verify_agents(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
         ui.click("brief-back")?;
         ui.require("foreman")?;
     }
+    Ok(())
+}
+
+fn verify_memory(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let store = Store::open(Some(tmp.join("memory-queue")))?;
+    store.register(repo, "cargo test", None)?;
+    let db = store.memory(None)?;
+    let first = db.add(
+        "Orchard interview",
+        "We usually pick pears on Mondays.",
+        "April planning meeting",
+    )?;
+    let old = db.set(
+        "harvest",
+        "Harvest days",
+        "Plan for Monday.",
+        &[first.hit.id],
+        None,
+    )?;
+    let second = db.add(
+        "Delivery change",
+        "The bakery needs fresh fruit on Fridays.",
+        "May planning meeting",
+    )?;
+    let new = db.set(
+        "harvest",
+        "Harvest days",
+        "Pick pears on Friday morning, before the first delivery.",
+        &[second.hit.id],
+        Some(old.hit.id),
+    )?;
+    let mut ui = Screen::new(&store, 900., 760., out)?;
+    ui.key("cmd-3")?;
+    ui.shot("memory")?;
+    ui.click(("memory-record", new.hit.id as usize))?;
+    ui.shot("memory-spec")?;
+    ui.click("memory-previous")?;
+    ui.click(("memory-citation", first.hit.id as usize))?;
+    ui.shot("memory-original")?;
+    ui.key("escape")?;
+    ui.key("escape")?;
+    ui.key("escape")?;
+    ui.insert("bakery")?;
+    ui.key("enter")?;
+    ui.shot("memory-search")?;
+    ui.click(("memory-record", second.hit.id as usize))?;
+    ui.key("cmd-n")?;
+    ui.insert("Schedule the delivery")?;
+    ui.click("pick-specs")?;
+    ui.click(("attach-spec", new.hit.id as usize))?;
+    ui.shot("memory-attach")?;
+    let revised = db.set(
+        "harvest",
+        "Harvest days",
+        "Pack the fruit before Friday's first collection.",
+        &[second.hit.id],
+        Some(new.hit.id),
+    )?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.is_empty(),
+        "An outdated draft was submitted"
+    );
+    ui.shot("memory-stale")?;
+    ui.reach("reload-specs")?;
+    ui.click("reload-specs")?;
+    ui.absent(("attach-spec", new.hit.id as usize))?;
+    ui.reach(("attach-spec", revised.hit.id as usize))?;
+    ui.click(("attach-spec", revised.hit.id as usize))?;
+    ui.key("cmd-enter")?;
+    let queued = store.read()?.task(1)?.clone();
+    ensure!(
+        queued.title == "Schedule the delivery"
+            && queued.specs.len() == 1
+            && queued.specs[0].id == revised.hit.id,
+        "Selected spec was lost"
+    );
+    drop(ui);
+    let mut compact = Screen::new(&store, 320., 528., out)?;
+    compact.key("cmd-3")?;
+    compact.shot("memory-320")?;
+    compact.reach("add-source")?;
+    compact.click("add-source")?;
+    compact.insert("Packaging")?;
+    compact.key("escape")?;
+    compact.shot("memory-discard")?;
+    compact.key("escape")?;
+    compact.key("tab")?;
+    compact.insert("Warehouse tour")?;
+    compact.key("tab")?;
+    compact.insert("The trays fit six pears.")?;
+    compact.shot("memory-new-source")?;
+    compact.key("cmd-enter")?;
+    let hit = db
+        .search("trays", 1, 0)?
+        .pop()
+        .context("The source did not save")?;
+    compact.reach("make-spec")?;
+    compact.click("make-spec")?;
+    compact.insert("Tray size")?;
+    compact.key("tab")?;
+    compact.insert("tray-size")?;
+    compact.key("tab")?;
+    compact.insert("Pack six pears per tray.")?;
+    compact.shot("memory-new-spec")?;
+    let viewport = compact.require("main")?.bounds();
+    ensure!(
+        compact.app.update_window(compact.window, |_, w, _| {
+            test_support::snapshots(w).iter().any(|s| {
+                s.label() == Some("Record text")
+                    && s.focused() == Some(true)
+                    && s.bounds().top() >= viewport.top()
+                    && s.bounds().bottom() <= viewport.bottom()
+            })
+        })?,
+        "The focused requirement field is outside the compact window"
+    );
+    compact.key("cmd-enter")?;
+    let spec = db.current("tray-size")?;
+    ensure!(
+        spec.sources == [hit.id] && spec.text == "Pack six pears per tray.",
+        "Lost source or changed requirement"
+    );
+    compact.reach("retire-spec")?;
+    compact.click("retire-spec")?;
+    compact.insert("New containers")?;
+    compact.key("cmd-enter")?;
+    ensure!(
+        db.current("tray-size").is_err() && db.read(spec.hit.id)?.hit.replaced_by.is_some(),
+        "Retired rule remained active"
+    );
+    drop(compact);
+
+    // A real installation can hold multiple unrelated project histories.
+    let other = tmp.join("market");
+    ensure!(
+        Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "clone",
+                "--local",
+                "--quiet"
+            ])
+            .arg(repo)
+            .arg(&other)
+            .status()?
+            .success(),
+        "Could not clone a second local fixture"
+    );
+    store.register(&other, "cargo test", None)?;
+    let mut multi = Screen::new(&store, 900., 780., out)?;
+    multi.key("cmd-3")?;
+    multi.shot("memory-projects")?;
+    multi.click(("choose-memory", 1usize))?;
+    multi.absent(("memory-record", revised.hit.id as usize))?;
+    multi.click("switch-memory")?;
+    multi.click(("choose-memory", 0usize))?;
+    multi.click(("memory-record", revised.hit.id as usize))?;
+    multi.click(("memory-citation", second.hit.id as usize))?;
+    multi.require(("memory-citation", revised.hit.id as usize))?;
+    multi.click("queue")?;
+    multi.reach(("task", 1_u64))?;
+    multi.click(("task", 1_u64))?;
+    multi.reach("remember-task")?;
+    multi.click("remember-task")?;
+    multi.require("make-spec")?;
+    ensure!(
+        db.search("Schedule", 5, 0)?
+            .iter()
+            .any(|h| h.source.as_deref() == Some("Shiftkiln task #1 at submission")),
+        "Task brief was not captured"
+    );
+    ensure!(
+        store
+            .inspect_memory(Some(&other))?
+            .search("Schedule", 5, 0)?
+            .is_empty(),
+        "Captured a brief into another project"
+    );
+    multi.click("settings")?;
+    multi.reach(("memory", 1usize))?;
+    multi.click(("memory", 1usize))?;
+    multi.require("add-source")?;
+    multi.absent(("memory-record", revised.hit.id as usize))?;
+    multi.key("escape")?;
+    multi.require(("memory", 1usize))?;
     Ok(())
 }

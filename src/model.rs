@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr};
 
 use crate::{Event, Meter};
 
-pub(crate) const QUEUE_VERSION: u32 = 8;
+pub(crate) const QUEUE_VERSION: u32 = 9;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -281,6 +281,9 @@ pub struct Task {
     pub project: Project,
     pub title: String,
     pub prompt: String,
+    /// Exact opt-in snapshots, immutable across retries and later edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<crate::memory::Snapshot>,
     #[serde(default)]
     pub acceptance: Option<String>,
     #[serde(default)]

@@ -448,7 +448,7 @@ fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
     assert_eq!(now["task"]["implementer"], "claude");
     assert_eq!(now["task"]["human"]["passed"], serde_json::json!([1]));
     assert_eq!(f.ok(&["status"])["parallel"], true);
-    assert_eq!(f.ok(&["status"])["version"], 8);
+    assert_eq!(f.ok(&["status"])["version"], 9);
 }
 
 #[test]
