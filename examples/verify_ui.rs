@@ -1233,9 +1233,32 @@ fn verify_pending_inspection(
             ui.require("retry")?.label() == Some("Send and restart"),
             "An expired attempt discarded the answer"
         );
+        ui.insert(" Kept.")?;
+    }
+    // An unreadable queue cannot verify a pending destination. Both the timer
+    // and an immediate Discard must restore the draft and its keyboard focus.
+    refresh(&mut ui, &state)?;
+    for before_tick in [false, true] {
+        ui.click(("event", 4_usize))?;
+        ui.require("discard")?;
+        fs::write(&file, b"{")?;
+        if before_tick {
+            ui.click("discard")?;
+        } else {
+            ui.app.advance_clock(std::time::Duration::from_secs(1));
+        }
+        ui.absent("discard")?;
+        ensure!(ui.require("retry")?.label() == Some("Send and restart"));
+        refresh(&mut ui, &state)?;
+        ui.insert(" Still here.")?;
     }
     ui.click("retry")?;
-    ensure!(idle.read()?.task(4)?.guidance == "Do not lose this answer.");
+    let saved = idle.read()?;
+    let note = &saved.task(4)?.guidance;
+    ensure!(
+        note == "Do not lose this answer. Kept. Kept. Still here. Still here.",
+        "Recovery lost the retry note or did not return focus to it: {note:?}"
+    );
     Ok(())
 }
 
@@ -1448,7 +1471,17 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
             );
             if width <= 396 {
                 ui.click("settings-repo")?;
+                ui.key("cmd-enter")?;
+                let alert = ui.require("feedback")?;
+                ensure!(
+                    alert.role() == Some(gpui::Role::Alert)
+                        && ui.require("browse")?.bounds().bottom() <= alert.bounds().top()
+                        && alert.bounds().bottom() < ui.require("save")?.bounds().top(),
+                    "The folder and its alert should be visible together at {width}"
+                );
+                ui.shot(&format!("repository-error-{width}"))?;
                 ui.insert("/Projects/Orchard/Development/Shared components/experimental-accessibility-and-keyboard-navigation/desktop-client")?;
+                ui.absent("dismiss")?;
                 ui.shot(&format!("repository-path-{width}"))?;
                 ui.click("back")?;
                 ui.click("discard")?;

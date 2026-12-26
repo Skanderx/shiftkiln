@@ -33,11 +33,11 @@ if sys.argv[1] == "app-server":
         if method == "initialize":
             result = {"userAgent":"codex"}
         elif method == "initialized":
-            send({"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"}})
+            send({"method":"account/updated","params":{"authMode":"chatgpt","planType":setting("plan","plus")}})
             continue
         elif method == "account/read":
             assert request["params"]["refreshToken"] is False
-            result = {"requiresOpenaiAuth":True,"account":{"type":setting("account","chatgpt"),"planType":"plus"}}
+            result = {"requiresOpenaiAuth":True,"account":{"type":setting("account","chatgpt"),"planType":setting("plan","plus")}}
         elif method == "account/rateLimits/read":
             if setting("pause_at") == "usage":
                 wait_for_test()
@@ -79,6 +79,7 @@ send({"type":"turn.started"})
 mode = setting("mode")
 if role == "workspace-write":
     note("implement")
+    assert "Do not call MCP tools" in prompt
     if setting("pause_at") == "implement":
         wait_for_test()
     if mode == "hard":
@@ -133,12 +134,18 @@ elif role == "read-only" and "--model" in sys.argv:
     answer = "Look in README for the green row" + "a" * 3000 + "end-of-long-report"
 elif role == "read-only":
     note("review")
+    assert "built-in shell for read-only inspection" in prompt
+    assert "git diff --cached --no-ext-diff --no-textconv HEAD" in prompt
+    assert "Do not call MCP tools, apply patches or modify files" in prompt
     assert "--output-schema" in sys.argv
     assert (Path("docs/example.md") if Path("docs/example.md").exists() else Path("example.txt")).read_text().endswith("green\n")
     if mode == "hard_review":
         (root / "used").write_text("100")
         send({"type":"turn.failed","error":{"message":"You've hit your usage limit."}})
         sys.exit(1)
+    if mode in ("review_mcp", "review_patch"):
+        kind = "mcp_tool_call" if mode == "review_mcp" else "file_change"
+        send({"type":"item.updated","item":{"type":kind,"name":"private-tool","input":"private-input"}})
     if mode == "review_edit":
         Path("example.txt").write_text("drift")
     if mode == "revise_once":

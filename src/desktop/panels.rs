@@ -897,7 +897,7 @@ impl Panel {
             .child(self.task_list(width, cx))
     }
 
-    fn flash(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn flash(&self, cx: &Context<Self>) -> Option<Div> {
         if self.screen == Screen::Add && self.changed_agents() {
             return None;
         }
@@ -926,7 +926,8 @@ impl Panel {
                         .child(label(text.clone(), 14., ink))
                         .id("feedback")
                         .role(role)
-                        .aria_label(text.clone()),
+                        .aria_label(text.clone())
+                        .test_support(),
                 )
                 .when_some(self.review_ui.failed_launch, |s, id| {
                     s.flex_wrap().child(secondary(
@@ -1129,7 +1130,9 @@ impl Panel {
             .max_w(px(page_width))
             .gap(px(14.))
             .p(px(pad))
-            .when_some(self.flash(cx), |s, flash| s.child(flash))
+            .when(self.invalid_repo_field.is_none(), |s| {
+                s.children(self.flash(cx))
+            })
             .child(body);
         center.child(
             col()
@@ -1192,9 +1195,10 @@ impl Render for Panel {
         }
         // Keyboard traversal can move focus before an input emits Focus.
         // Only reveal on a transition, so scrolling by hand still works.
-        let command = if self.screen == Screen::Repository {
+        let repo_field = if self.screen == Screen::Repository {
             use gpui::Focusable;
-            [&self.form.check, &self.form.quick, &self.form.launcher]
+            self.form
+                .repository_fields()
                 .into_iter()
                 .find(|field| field.focus_handle(cx).is_focused(w))
                 .map(|field| field.entity_id())
@@ -1214,10 +1218,10 @@ impl Render for Panel {
         } else {
             None
         };
-        if command != self.focused_command {
-            self.focused_command = command;
-            if command.is_some() {
-                self.reveal_command.set(command);
+        if repo_field != self.focused_repo_field {
+            self.focused_repo_field = repo_field;
+            if repo_field.is_some() {
+                self.reveal_input.set(repo_field);
             }
         }
         let content = self.content(width, wide, cx);

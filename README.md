@@ -175,6 +175,7 @@ To investigate a wait, run `shiftkiln audit`. The [read-only audit](docs/agent-c
 | `shiftkiln agents --claude-review-fallback on` | Allow Claude to review when Codex reaches its limit. Use `off` to revoke this permission. |
 | `shiftkiln limit 80 --provider claude` | Set the threshold for one provider, from 1 to 100% used. Omit `--provider` for Codex. |
 | `shiftkiln usage --provider claude` · `shiftkiln usage --provider codex` | Check a subscription through its CLI. Plain `shiftkiln usage` checks Codex. |
+| `shiftkiln retry-usage --provider codex` · `shiftkiln retry-usage --provider claude` | After fixing the worker’s login, let it recheck just that provider. Keeps any pause, reset wait and other provider error. |
 | `shiftkiln init . --check 'npm test'` | Register or update a repository for future tasks. |
 | `shiftkiln add 'Improve errors' --after 1` | Start from task 1’s approved commit once available. |
 | `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry the held step. |
