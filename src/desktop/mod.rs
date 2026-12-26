@@ -219,6 +219,10 @@ struct Form {
     claude_limit: Entity<InputState>,
 }
 impl Form {
+    fn repository_fields(&self) -> [&Entity<InputState>; 4] {
+        [&self.path, &self.check, &self.quick, &self.launcher]
+    }
+
     fn focused(&self, w: &Window, cx: &App) -> Option<FocusHandle> {
         use gpui::Focusable;
         [
@@ -353,9 +357,9 @@ struct Panel {
     custom: bool,
     folder_picker: Option<gpui::Task<()>>,
     suggested_check: bool,
-    focused_command: Option<gpui::EntityId>,
-    reveal_command: std::cell::Cell<Option<gpui::EntityId>>,
-    invalid_command: Option<gpui::EntityId>,
+    focused_repo_field: Option<gpui::EntityId>,
+    reveal_input: std::cell::Cell<Option<gpui::EntityId>>,
+    invalid_repo_field: Option<gpui::EntityId>,
     share_hints: bool,
     compare_settings: bool,
     settings_start: Preferences,
@@ -424,9 +428,9 @@ impl Panel {
             custom: false,
             folder_picker: None,
             suggested_check: false,
-            focused_command: None,
-            reveal_command: Default::default(),
-            invalid_command: None,
+            focused_repo_field: None,
+            reveal_input: Default::default(),
+            invalid_repo_field: None,
             share_hints: false,
             compare_settings: false,
             settings_start: State::default().preferences(),
@@ -478,17 +482,17 @@ impl Panel {
             },
         )
         .detach();
-        for field in [&app.form.check, &app.form.quick, &app.form.launcher] {
+        for field in app.form.repository_fields() {
             cx.subscribe(field, |p, field, event: &input::InputEvent, cx| {
                 if p.screen != Screen::Repository {
                     return;
                 }
                 let id = field.entity_id();
-                if matches!(event, input::InputEvent::Change) && p.invalid_command == Some(id) {
-                    p.invalid_command = None;
+                if matches!(event, input::InputEvent::Change) && p.invalid_repo_field == Some(id) {
+                    p.invalid_repo_field = None;
                     p.error = None;
                     // Removing the banner also moves the field.
-                    p.reveal_command.set(Some(id));
+                    p.reveal_input.set(Some(id));
                     cx.notify();
                 }
             })
@@ -644,6 +648,9 @@ impl Panel {
                 if matches!(self.pending, Some(Act::Inspect(..))) {
                     self.pending = None;
                 }
+                // A queue read failure does not belong to a form field. A
+                // subsequent edit must not clear it as a validation message.
+                self.invalid_repo_field = None;
                 self.error = Some(format!("{e:#}"));
             }
         }
@@ -731,14 +738,11 @@ impl Panel {
             }
             Screen::Repository => {
                 self.share_hints
-                    || [
-                        &self.form.path,
-                        &self.form.check,
-                        &self.form.quick,
-                        &self.form.launcher,
-                    ]
-                    .iter()
-                    .any(|f| !value(f).is_empty())
+                    || self
+                        .form
+                        .repository_fields()
+                        .into_iter()
+                        .any(|f| !value(f).is_empty())
             }
             Screen::Detail(_) => !self.form.retry.read(cx).value().is_empty(),
             _ => false,
@@ -747,13 +751,17 @@ impl Panel {
 
     fn ask_discard(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) {
         self.pending = Some(cmd);
-        // An input or a list row has a persistent handle. A navigation
-        // button is rebuilt after the guard, so it cannot own restored focus.
-        self.return_focus = Some(
+        // Clicking a sibling row takes focus before the guard opens. The only
+        // unsaved edit in Detail is the retry note. Return there even if the
+        // row vanishes or the queue cannot be read while the guard is open.
+        self.return_focus = Some(if matches!(self.screen, Screen::Detail(_)) {
+            use gpui::Focusable;
+            self.form.retry.focus_handle(cx)
+        } else {
             self.form
                 .focused(w, cx)
-                .unwrap_or_else(|| self.focus.clone()),
-        );
+                .unwrap_or_else(|| self.focus.clone())
+        });
         w.focus(&self.keep_focus, cx);
         cx.notify();
     }
@@ -877,16 +885,11 @@ impl Panel {
         }
         if self.screen == Screen::Repository {
             self.folder_picker = None;
-            self.reveal_command.set(None);
-            self.invalid_command = None;
+            self.reveal_input.set(None);
+            self.invalid_repo_field = None;
             self.suggested_check = false;
             self.share_hints = false;
-            for f in [
-                &self.form.path,
-                &self.form.check,
-                &self.form.quick,
-                &self.form.launcher,
-            ] {
+            for f in self.form.repository_fields() {
                 f.update(cx, |s, cx| s.set_value("", w, cx));
             }
         }
@@ -988,7 +991,7 @@ impl Panel {
                             p.suggested_check = !guess.is_empty();
                             p.form.check.update(cx, |s, cx| s.set_value(guess, w, cx));
                         }
-                        p.reveal_command.set(Some(p.form.check.entity_id()));
+                        p.reveal_input.set(Some(p.form.check.entity_id()));
                         p.form.check.update(cx, |s, cx| s.focus(w, cx));
                     }
                     Ok(Ok(_)) => return,
@@ -996,8 +999,9 @@ impl Panel {
                         p.error = Some(
                             "Could not open the folder picker. Enter the path instead.".into(),
                         );
+                        p.invalid_repo_field = Some(p.form.path.entity_id());
+                        p.reveal_input.set(p.invalid_repo_field);
                         p.form.path.update(cx, |s, cx| s.focus(w, cx));
-                        p.scroll.set_offset(point(px(0.), px(0.)));
                     }
                 }
                 cx.notify()
@@ -1031,11 +1035,12 @@ impl Panel {
                 let quick = value(&self.form.quick);
                 let cmd = value(&self.form.launcher);
                 if path.is_empty() {
+                    self.invalid_repo_field = Some(self.form.path.entity_id());
                     self.form.path.update(cx, |s, cx| s.focus(w, cx));
-                    anyhow::bail!("Choose a Git repository folder with at least one commit.");
+                    anyhow::bail!("Enter a folder path or choose Browse.");
                 }
                 if check.is_empty() {
-                    self.invalid_command = Some(self.form.check.entity_id());
+                    self.invalid_repo_field = Some(self.form.check.entity_id());
                     self.form.check.update(cx, |s, cx| s.focus(w, cx));
                     anyhow::bail!("Enter a full check command, such as cargo test.");
                 }
@@ -1047,7 +1052,7 @@ impl Panel {
                     if !command.is_empty()
                         && let Err(e) = crate::check::checked_args(command, None)
                     {
-                        self.invalid_command = Some(field.entity_id());
+                        self.invalid_repo_field = Some(field.entity_id());
                         field.update(cx, |s, cx| s.focus(w, cx));
                         return Err(e.context(format!("Edit the {name} command")));
                     }
@@ -1055,7 +1060,7 @@ impl Panel {
                 if !cmd.is_empty()
                     && let Err(e) = crate::launch::validate(&cmd)
                 {
-                    self.invalid_command = Some(self.form.launcher.entity_id());
+                    self.invalid_repo_field = Some(self.form.launcher.entity_id());
                     self.form.launcher.update(cx, |s, cx| s.focus(w, cx));
                     return Err(e.context("Edit the Try command"));
                 }
@@ -1069,6 +1074,7 @@ impl Panel {
                         (!cmd.is_empty()).then_some(&cmd),
                     )
                     .inspect_err(|_| {
+                        self.invalid_repo_field = Some(self.form.path.entity_id());
                         self.form.path.update(cx, |s, cx| s.focus(w, cx));
                     })?;
                 self.project = Some(project.root);
@@ -1204,14 +1210,14 @@ impl Panel {
         // Comparing choices is a view change. Keep any validation or save error visible.
         if !matches!(cmd, Act::CompareSettings) {
             self.error = None;
-            self.invalid_command = None;
+            self.invalid_repo_field = None;
             self.review_ui.failed_launch = None;
             self.notice = None;
         }
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
-            if self.screen == Screen::Repository && self.invalid_command.is_some() {
-                self.reveal_command.set(self.invalid_command);
+            if self.screen == Screen::Repository && self.invalid_repo_field.is_some() {
+                self.reveal_input.set(self.invalid_repo_field);
             } else {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -1586,10 +1592,11 @@ fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContex
             };
             visible(field.read_with(cx, |s, _| s.input_bounds()));
             if error && cfg!(debug_assertions) {
-                visible(cx.debug_bounds("command-error").unwrap());
+                visible(cx.debug_bounds("repository-error").unwrap());
             }
         };
     cx.update(|w, cx| panel.update(cx, |p, cx| p.go(Screen::Repository, w, cx)));
+    assert_visible(cx, &path, false);
     let browse = |cx: &mut gpui::VisualTestContext, folder: Option<&Path>| {
         cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::Browse, w, cx)));
         assert!(cx.did_prompt_for_paths());
@@ -1608,7 +1615,13 @@ fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContex
         cx.update(|w, cx| field.update(cx, |s, cx| s.replace_all(value.to_owned(), w, cx)));
         cx.run_until_parked();
     };
+    edit(cx, &path, "");
+    cx.simulate_keystrokes("cmd-enter");
+    assert_visible(cx, &path, true);
+    assert!(panel.read_with(cx, |p, _| p.error.is_some()));
     edit(cx, &path, node.to_str().unwrap());
+    assert!(panel.read_with(cx, |p, _| p.error.is_none()));
+    assert_visible(cx, &path, false);
     assert!(check.read_with(cx, |s, _| s.value().is_empty()));
     assert_eq!(browse(cx, Some(&rust)), "cargo test");
     edit(cx, &quick, "cargo fmt --check");
@@ -1655,6 +1668,14 @@ fn connect_tracks_suggestions_across_folder_changes(cx: &mut gpui::TestAppContex
         assert_visible(cx, field, false);
         assert!(panel.read_with(cx, |p, _| p.error.is_none()));
     }
+    // A nonempty folder can still fail Git validation. The correction must
+    // follow the folder, even after submitting from the bottom of the form.
+    cx.simulate_keystrokes("cmd-enter");
+    assert_visible(cx, &path, true);
+    assert!(panel.read_with(cx, |p, _| p.error.as_deref().unwrap().contains("Git")));
+    edit(cx, &path, node.to_str().unwrap());
+    assert!(panel.read_with(cx, |p, _| p.error.is_none()));
+    assert_visible(cx, &path, false);
     cx.update(|w, cx| panel.update(cx, |p, cx| p.act(Act::ShareHints(true), w, cx)));
 
     // A late reply from an abandoned draft must not populate its replacement.

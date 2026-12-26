@@ -449,7 +449,7 @@ impl Panel {
             .child(reveal_field(
                 &self.scroll,
                 field("Search project memory", &self.form.lookup, cx),
-                self.reveal_command.take() == Some(self.form.lookup.entity_id()),
+                self.reveal_input.take() == Some(self.form.lookup.entity_id()),
             ))
             .child(
                 row()
@@ -628,7 +628,7 @@ impl Panel {
 
     fn memory_editor(&self, edit: Edit, cx: &Context<Self>) -> Div {
         let f = &self.form;
-        let request = self.reveal_command.take();
+        let request = self.reveal_input.take();
         let single = |label: &'static str, input: &Entity<InputState>| {
             reveal_field(
                 &self.scroll,

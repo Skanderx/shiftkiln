@@ -23,6 +23,7 @@ use std::{
 const SUBSCRIPTION: &str =
     "You are currently using your subscription to power your Claude Code usage";
 const MAX_OUTPUT: u64 = 1024 * 1024;
+pub(crate) const FILE_TOOLS: &str = "Read,Glob,Grep,Edit,Write";
 
 fn command() -> Result<Command> {
     let mut cmd = Provider::Claude.command()?;
@@ -95,7 +96,7 @@ fn token_counts(usage: &Value) -> Option<Tokens> {
 }
 
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, "sonnet", "Read,Glob,Grep,Edit,Write")
+    run(dir, turn, "sonnet", FILE_TOOLS)
 }
 
 pub(crate) fn research(dir: &Path, turn: Turn) -> Result<Response> {
@@ -131,11 +132,12 @@ fn run(dir: &Path, turn: Turn, model: &str, tools: &str) -> Result<Response> {
             tokens,
         });
     }
+    let denials = data["permission_denials"].as_array().context(
+        "Claude Code returned no valid permission report. Check the CLI version and inspect the worktree before retrying.",
+    )?;
     ensure!(
-        data["permission_denials"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "Claude Code could not confirm file tool permissions. Inspect the worktree before retrying."
+        denials.is_empty(),
+        "Claude Code denied a tool request. Inspect the worktree and keep edits within the allowed file tools."
     );
     ensure!(
         ok && data["subtype"] == "success"

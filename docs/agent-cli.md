@@ -133,6 +133,7 @@ Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `
 | `show ID` | Detailed `task` with pinned `implementer`, nullable `acceptance` and `blocker`, plus `reviewer`, `provider`, `waiting_on`, optional `active`, `events`, `branch`, `worktree` and `logs` paths. Use `active` to distinguish running from queued here. The log directory may not exist until checks begin. |
 | `stats [ID]` | Local counts, durations and token coverage for all retained events or one task. The ID is optional. |
 | `usage --provider claude` · `usage --provider codex` | A fresh reading with `provider`, `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
+| `retry-usage --provider codex` · `retry-usage --provider claude` | Returns `status`. With the owner’s authorization, clear only the named provider’s error after correcting the cause. This command makes no provider call. The worker checks its own profile before the next eligible turn. |
 
 In queue versions 2 through 9, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
 

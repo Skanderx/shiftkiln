@@ -570,6 +570,22 @@ impl Panel {
                     .child(bold("Choose a repository you trust", 14., AMBER))
                     .child(label(trust, 14., AMBER)),
             );
+        // Measure the field and its one dismissible alert together, after wrapping.
+        // Only reveal on a focus or validation request so manual scrolling still works.
+        let reveal = self.reveal_input.take();
+        let repo_field = |name: &'static str, input: &Entity<InputState>, controls: Div| {
+            let id = input.entity_id();
+            let group =
+                col()
+                    .gap(px(5.))
+                    .child(controls)
+                    .when(self.invalid_repo_field == Some(id), |s| {
+                        s.when_some(self.flash(cx), |s, alert| {
+                            s.child(alert.debug_selector(|| "repository-error".into()))
+                        })
+                    });
+            reveal_field(&self.scroll, group.id(name), reveal == Some(id)).flex_1()
+        };
         let path = row()
             .items_end()
             .gap(px(9.))
@@ -582,25 +598,13 @@ impl Panel {
         let entered = self.form.path.read(cx).value();
         let folder = col()
             .gap(px(5.))
-            .child(path)
+            .child(repo_field("folder", &self.form.path, path))
             .when(!entered.is_empty(), |s| s.child(label(entered, 14., INK)))
             .child(small(
                 "Choose a Git checkout with at least one commit. Tasks start from committed files.",
             ));
-        // Measure after the path and feedback banner have wrapped. Only reveal
-        // on a focus or validation request so manual scrolling stays possible.
-        let reveal = self.reveal_command.take();
         let command = |name: &'static str, input: &Entity<InputState>| {
-            let id = input.entity_id();
-            let group = col().gap(px(5.)).child(field(name, input, cx)).when(
-                self.invalid_command == Some(id),
-                |s| {
-                    s.when_some(self.error.clone(), |s, error| {
-                        s.child(label(error, 14., RED).debug_selector(|| "command-error".into()))
-                    })
-                },
-            );
-            reveal_field(&self.scroll, group.id(name), reveal == Some(id)).flex_1()
+            repo_field(name, input, field(name, input, cx))
         };
         let check = command("Full check (required)", &self.form.check);
         let quick = command("Quick check (optional)", &self.form.quick);

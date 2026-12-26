@@ -113,12 +113,19 @@ fn account(
     );
     writeln!(input, "{}", json!({"method":"initialized"}))?;
     let auth = request(&mut input, 2, "account/read", json!({"refreshToken":false}))?;
+    let profile = if std::env::var_os("CODEX_HOME").is_some() {
+        "Check the worker's CODEX_HOME profile"
+    } else {
+        "Check the worker's default Codex profile"
+    };
+    ensure!(
+        auth["requiresOpenaiAuth"] == true && auth["account"]["type"] == "chatgpt",
+        "Sign in to Codex with ChatGPT. {profile} with `codex login status`"
+    );
     let plan = auth["account"]["planType"].as_str().unwrap_or_default();
     ensure!(
-        auth["requiresOpenaiAuth"] == true
-            && auth["account"]["type"] == "chatgpt"
-            && matches!(plan, "go" | "plus" | "pro" | "prolite" | "promax"),
-        "Sign in to Codex with a personal ChatGPT subscription using `codex login`"
+        matches!(plan, "go" | "plus" | "pro" | "prolite" | "promax"),
+        "Codex is signed in. Shiftkiln could not verify a personal ChatGPT subscription. {profile}"
     );
     let report = request(&mut input, 3, "account/rateLimits/read", Value::Null)?;
     ensure!(
@@ -382,10 +389,16 @@ fn result(events: impl Iterator<Item = Result<Value>>, operation: Operation) -> 
                 let item = &mut event["item"];
                 let kind = item["type"].as_str().context("Malformed Codex item")?;
                 ensure!(
-                    kind != "mcp_tool_call"
-                        && !(operation != Operation::Implement && kind == "file_change")
-                        && (operation != Operation::Foreman
-                            || matches!(kind, "reasoning" | "agent_message")),
+                    kind != "mcp_tool_call",
+                    "Codex reported an MCP tool call. Inspect the worktree and retry with local tools only."
+                );
+                ensure!(
+                    operation == Operation::Implement || kind != "file_change",
+                    "Codex reported a file change during a read-only session. Inspect the worktree before retrying."
+                );
+                ensure!(
+                    operation != Operation::Foreman
+                        || matches!(kind, "reasoning" | "agent_message"),
                     "Unexpected tool use in Codex session"
                 );
                 if complete && kind == "agent_message" && item["phase"] != "commentary" {
