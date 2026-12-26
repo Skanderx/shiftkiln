@@ -84,7 +84,7 @@ shiftkiln memory search 'delivery window' --repo "$PWD"
 
 ## Give a project its own workflow
 
-With the project connected, run `shiftkiln factory init --repository owner/project` at its root. Review the files in `.shiftkiln` and run `shiftkiln factory validate`. In **Settings → Review factory**, expand each route and choose **Use this factory**. New tasks can then select a workflow. Edit and reimport the definition whenever you want to change future work.
+With the project connected, run `shiftkiln factory init --repository owner/project` at its root. Review the files in `.shiftkiln` and run `shiftkiln factory validate`. In **Settings → Review factory**, expand each route and choose **Activate for new tasks**. New tasks can then select a workflow. Edit and reimport the definition whenever you want to change future work.
 
 [Set up workflows, approval gates and historical replays](docs/open-factory.md). The local Open Factory v0.2.0 profile leaves your providers, checks and usage limits under your control.
 
@@ -94,7 +94,7 @@ Open **Queue → Finished** and select a completed task. Choose **Set up Try** o
 
 ![A finished task with separate automated checks, an iPhone Simulator launch command and two human review steps.](docs/interface/try.png)
 
-Check each step and choose **Accept**, or select **Needs a fix** to describe a problem. **Preview fix** saves a local draft. A screenshot stays on your Mac. Only **Queue fix** creates a new task based on this commit. **Save guide** makes a scenario reusable on later changes. [Review walkthrough and CLI examples](docs/human-review.md).
+Check each step and choose **Accept revision**, or select **Report a problem**. **Preview fix** saves a local draft. A screenshot stays on your Mac. Only **Queue fix** creates a new task based on this commit. **Save guide** makes a scenario reusable on later changes. [Review walkthrough and CLI examples](docs/human-review.md).
 
 ## Choose how agents work
 

@@ -12,7 +12,7 @@ shiftkiln factory init --repository demo/orchard
 shiftkiln factory validate
 ```
 
-Read the generated `.shiftkiln/factory.yaml` and `workers/*/worker.md`. In **Settings**, find your repository and choose **Review factory**. Expand a workflow to see which text goes to the implementer and reviewer. Choose **Use this factory** to activate the displayed version. Opening the page, validating files or previewing cases uses no model sessions.
+Read the generated `.shiftkiln/factory.yaml` and `workers/*/worker.md`. In **Settings**, find your repository and choose **Review factory**. Expand a workflow to see which text goes to the implementer and reviewer. After checking the displayed version, choose **Activate for new tasks**. Opening the page, validating files or previewing cases uses no model sessions.
 
 ![An active project factory showing its default and design workflows, required approval and a layout replay.](interface/factory.png)
 
@@ -75,9 +75,9 @@ shiftkiln add 'Reflow the filter panel' --route design \
   --step 'Shrink the window and follow the controls with Tab.'
 ```
 
-Assume this creates task 7. A task with `--after 7` waits for the checked commit **and** your acceptance. After the automated review, open task 7 in **Finished**, [try the result](human-review.md) and check each step. Choose **Accept** to release its dependents. Unrelated branches can proceed during the review.
+Assume this creates task 7. A task with `--after 7` waits for the checked commit **and** your acceptance. After the automated review, open task 7 in **Finished**, [try the result](human-review.md) and check each step. Choose **Accept revision** to release its dependents. Unrelated branches can proceed during the review.
 
-Only an explicitly confirmed correction can build directly on the unaccepted result. New dependents follow that correction and wait for its acceptance. If the correction is cancelled, reopen the original review with **Restart** and decide how to proceed. A review restarted after a dependent worktree was prepared cannot move that worktree to another commit. No step merges or publishes a result.
+Only an explicitly confirmed correction can build directly on the unaccepted result. New dependents follow that correction and wait for its acceptance. If the correction is cancelled, reopen the original review with **Restart review** and decide how to proceed. A review restarted after a dependent worktree was prepared cannot move that worktree to another commit. No step merges or publishes a result.
 
 ### Specialist guidance
 
@@ -159,7 +159,7 @@ shiftkiln factory import
 shiftkiln --json bench plan layout --variant focused --case filters
 ```
 
-Review the base, route, implementer, approval requirement, definition fingerprint and check fingerprint. In **Settings → View factory**, preview a configuration and optionally choose **Only this case**. **Queue this case** creates work that can use your subscriptions immediately if the queue is running.
+Review the base, route, implementer, approval requirement, definition fingerprint and check fingerprint. In **Settings → View factory**, preview a configuration and optionally choose **Only this case**. **Queue replay** creates work that can use your subscriptions immediately if the queue is running.
 
 ```sh
 shiftkiln bench queue layout --variant focused --case filters --run focused-01

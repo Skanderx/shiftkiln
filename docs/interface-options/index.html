@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shiftkiln layout comparison</title>
+<style>
+body{margin:0 auto;padding:3vw;background:#fffefa;color:#24383e;font:17px/1.5 system-ui,sans-serif}
+h1,h2,h3{line-height:1.15;letter-spacing:-.02em}
+h1{font-size:clamp(32px,4vw,60px)}
+h2{font-size:32px}
+a{color:#115c50;text-underline-offset:4px}
+nav,.notes,.boards{display:grid;grid-template-columns:repeat(3,1fr);gap:2vw}
+section,footer{margin-top:48px;border-top:1px solid #bbb6a8;padding-top:10px}
+.boards{grid-template-columns:2.6fr 1fr;align-items:start}
+figure{margin:0}
+img{display:block;width:100%;height:auto}
+figcaption{font-size:15px;margin:8px 0 16px}
+summary{cursor:pointer;padding:14px 0;font-weight:650;color:#115c50}
+@media(max-width:760px){nav,.notes,.boards{grid-template-columns:1fr}figure.narrow{width:min(100%,396px)}}
+</style>
+<header>
+<h1>Shiftkiln layout comparison</h1>
+<p>Selected layout <a href="../interface-choice.md">A, list and inspector</a> keeps the queue visible during laptop review.</p>
+<nav><a href="#A">A &nbsp; List and inspector</a>
+<a href="#B">B &nbsp; Single task workspace</a>
+<a href="#C">C &nbsp; Decision inbox</a></nav>
+<p>Find <strong>Restore saved folds</strong> waiting for Codex quota. The next check is at 16:00 local time.
+Then review <strong>Keep the ruler on the crease</strong>. Both steps passed on revision a61f2b8.
+The owner can accept locally, defer this ungated review or request a fix after spotting a slip on a second turn.</p>
+<p>Compare a 14-inch laptop window at 1280 × 790 points with the 396 × 454 minimum.
+Open any static artboard at full size to inspect or edit its SVG source. All tasks are fictional.</p>
+</header>
+<section id="A">
+<h2>A &nbsp; List and inspector</h2>
+<div class="notes"><div><h3>Structure</h3><p>Keep a task list beside the selected revision. Request fix replaces the inspector contents. The selected row supplies the title, so the inspector can start with the decision.</p></div>
+<div><h3>Narrow window</h3><p>Below 920 points the list gives way to the revision, then the form. Back to queue restores the selected row and its wait context. Cancel feedback returns to review.</p></div>
+<div><h3>Tradeoff</h3><p>Easy to compare neighboring tasks on a laptop. The list costs writing space and checking another wait takes a return trip at minimum width.</p></div></div>
+<div class="boards">
+<figure class="wide">
+<a href="A-review.svg"><img src="A-review.svg" alt="A Laptop review" width="1280" height="790"></a>
+<figcaption>Laptop review</figcaption>
+</figure>
+<div><figure class="narrow">
+<a href="A-review-narrow.svg"><img src="A-review-narrow.svg" alt="A Narrow review" width="396" height="454"></a>
+<figcaption>Narrow review</figcaption>
+</figure>
+<details><summary>See the narrow queue before review</summary>
+<figure class="narrow">
+<a href="A-queue-narrow.svg"><img src="A-queue-narrow.svg" alt="A Narrow queue before opening the review" width="396" height="454"></a>
+<figcaption>Narrow queue before opening the review</figcaption>
+</figure></details></div>
+</div>
+<details open><summary>Feedback after Request fix</summary>
+<div class="boards">
+<figure class="wide">
+<a href="A-feedback.svg"><img src="A-feedback.svg" alt="A Laptop feedback" width="1280" height="790"></a>
+<figcaption>Laptop feedback</figcaption>
+</figure>
+<figure class="narrow">
+<a href="A-feedback-narrow.svg"><img src="A-feedback-narrow.svg" alt="A Narrow feedback" width="396" height="454"></a>
+<figcaption>Narrow feedback</figcaption>
+</figure>
+</div></details>
+<a href="#">Back to comparison</a>
+</section>
+<section id="B">
+<h2>B &nbsp; Single task workspace</h2>
+<div class="notes"><div><h3>Structure</h3><p>Give the open task the entire work surface. A switcher above it offers the other task with its wait reason. Drop the persistent list and put the failed step beside the report.</p></div>
+<div><h3>Narrow window</h3><p>The switcher stacks the reason and next check under the task. During feedback it moves back to Queue so the fields can stack and the preview stays visible.</p></div>
+<div><h3>Tradeoff</h3><p>Long reports get the most room. Comparing several tasks requires returning to Queue and the switcher competes for height.</p></div></div>
+<div class="boards">
+<figure class="wide">
+<a href="B-review.svg"><img src="B-review.svg" alt="B Laptop review" width="1280" height="790"></a>
+<figcaption>Laptop review</figcaption>
+</figure>
+<div>
+<figure class="narrow">
+<a href="B-review-narrow.svg"><img src="B-review-narrow.svg" alt="B Narrow review" width="396" height="454"></a>
+<figcaption>Narrow review</figcaption>
+</figure></div>
+</div>
+<details open><summary>Feedback after Request fix</summary>
+<div class="boards">
+<figure class="wide">
+<a href="B-feedback.svg"><img src="B-feedback.svg" alt="B Laptop feedback" width="1280" height="790"></a>
+<figcaption>Laptop feedback</figcaption>
+</figure>
+<figure class="narrow">
+<a href="B-feedback-narrow.svg"><img src="B-feedback-narrow.svg" alt="B Narrow feedback" width="396" height="454"></a>
+<figcaption>Narrow feedback</figcaption>
+</figure>
+</div></details>
+<a href="#">Back to comparison</a>
+</section>
+<section id="C">
+<h2>C &nbsp; Decision inbox</h2>
+<div class="notes"><div><h3>Structure</h3><p>Expand one decision directly under Needs you. Put its steps or feedback beside the task identity. Group automatic waits below the decisions. Cut the separate detail trip for routine review.</p></div>
+<div><h3>Narrow window</h3><p>The steps move below the revision. Feedback replaces those steps in place and pushes Other tasks below the fold. Keep the active row anchored while editing.</p></div>
+<div><h3>Tradeoff</h3><p>Fast access to decisions. A backlog can bury automatic waits. Cap decisions with Show more and preserve queue execution order independently of presentation.</p></div></div>
+<div class="boards">
+<figure class="wide">
+<a href="C-review.svg"><img src="C-review.svg" alt="C Laptop review" width="1280" height="790"></a>
+<figcaption>Laptop review</figcaption>
+</figure>
+<div>
+<figure class="narrow">
+<a href="C-review-narrow.svg"><img src="C-review-narrow.svg" alt="C Narrow review" width="396" height="454"></a>
+<figcaption>Narrow review</figcaption>
+</figure></div>
+</div>
+<details open><summary>Feedback after Request fix</summary>
+<div class="boards">
+<figure class="wide">
+<a href="C-feedback.svg"><img src="C-feedback.svg" alt="C Laptop feedback" width="1280" height="790"></a>
+<figcaption>Laptop feedback</figcaption>
+</figure>
+<figure class="narrow">
+<a href="C-feedback-narrow.svg"><img src="C-feedback-narrow.svg" alt="C Narrow feedback" width="396" height="454"></a>
+<figcaption>Narrow feedback</figcaption>
+</figure>
+</div></details>
+<a href="#">Back to comparison</a>
+</section>
+<footer>
+<h2>What shaped these options</h2>
+<p>The offline Apple Design notes on spatial consistency and agency, drawing on
+<a href="https://developer.apple.com/videos/play/wwdc2018/803/">Designing Fluid Interfaces</a>,
+informed the return path. Restore the originating row and keyboard focus in A, preserve the current task through editing in B and keep the decision in place in C.
+The <a href="../interface-review.md">local study of Linear views and GitHub Actions logs</a>
+informed A’s adjacent inspector and C’s placement of evidence beside the action.</p>
+<p>All three keep the slate tabs and shallow lower button face from the native captures.
+Remove the illustrated status panel, counts, repeated provider readings and permanent help text.
+Keep Pause work reachable. The switcher and task rows open their tasks. Try revision runs the configured command.
+Accept revision records a local decision without merging. Unchecking either step disables it.
+Preview fix saves a private draft. Only Queue fix on the following confirmation creates work. Screenshots stay local.</p>
+<p>Use the <a href="../interface-rules.md">audit and checks</a> for the remaining states.
+These are static layout studies. Keyboard behavior and resizing still require native verification after implementation.</p>
+</footer>
+</html>

@@ -19,7 +19,6 @@ pub(super) fn hours(schedule: Option<&Schedule>) -> String {
 enum Mark {
     Reset,
     Check,
-    Deadline,
 }
 
 /// Real elapsed time runs from left to right. Minutes, not clock labels,
@@ -109,20 +108,18 @@ fn strip(
         let Some(x) = position(at, time) else {
             continue;
         };
-        let (color, h, w) = match kind {
-            Mark::Reset => (WHITE, 9., 2.),
-            Mark::Deadline => (ACCENT, 22., 3.),
-            Mark::Check => (ACCENT, 22., 3.),
+        let (color, size) = match kind {
+            Mark::Reset => (WHITE, 8.),
+            Mark::Check => (ACCENT, 12.),
         };
         bar = bar.child(
             div()
                 .absolute()
                 .left(relative(x))
-                .top(px(7. - h / 2.))
-                .ml(px(-w / 2. - 1.))
-                .h(px(h))
-                .w(px(w + 2.))
-                .border_x_1()
+                .top(px((14. - size) / 2.))
+                .ml(px(-size / 2.))
+                .size(px(size))
+                .border_1()
                 .border_color(rgb(stroke))
                 .bg(rgb(color)),
         );
@@ -149,7 +146,7 @@ pub(super) fn preview(cache: &Hours, schedule: Option<&Schedule>) -> Div {
             row()
                 .justify_between()
                 .child(small("Next 24 hours"))
-                .child(eyebrow(name, TEAL)),
+                .child(bold(name, 13., TEAL)),
         )
         .child(strip(cache, schedule, now(), &[], false))
 }
@@ -173,21 +170,16 @@ fn reading_age(now: i64, checked: i64) -> String {
     }
 }
 
+fn deadline_caption(deadline: i64, at: i64) -> String {
+    match deadline.saturating_sub(at) {
+        ..=0 => "Deadline reached".into(),
+        left @ 1..=300 => format!("{} left", duration(left as u64)),
+        _ => format!("Due {}", clock(deadline)),
+    }
+}
+
 impl Panel {
-    fn shift_title(&self, view: &Overview, at: i64, stacked: bool) -> (String, String) {
-        let count = self
-            .state
-            .tasks
-            .iter()
-            .filter(|t| t.status == Status::Queued)
-            .count();
-        let queued = match count {
-            0 => "No queued tasks".to_string(),
-            n if stacked => format!("{n} queued"),
-            1 => "1 task queued".to_string(),
-            n => format!("{n} tasks queued"),
-        };
-        let new = self.state.implementer.label();
+    fn shift_title(&self, view: &Overview, at: i64) -> (String, String) {
         let provider = view.provider.map_or("Provider", Provider::label);
         match view.mode {
             Mode::Running | Mode::Pausing if self.state.active.is_some() => {
@@ -197,23 +189,24 @@ impl Panel {
                     } else {
                         "Two tasks running"
                     };
-                    let detail = if self.state.projects.len() > 1 {
-                        self.state
-                            .running()
-                            .map(|a| {
-                                let step = a.step_label();
-                                let project = self
-                                    .state
-                                    .task(a.id)
-                                    .map(|t| self.queue_project(t))
-                                    .unwrap_or_default();
-                                format!("#{} {step} · {project}", a.id)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        view.reason.clone()
-                    };
+                    let detail = self
+                        .state
+                        .running()
+                        .map(|a| {
+                            let step = a.step_label();
+                            let mut text = format!("#{} {step}", a.id);
+                            if self.state.projects.len() > 1
+                                && let Ok(task) = self.state.task(a.id)
+                            {
+                                text.push_str(&format!(" · {}", self.queue_project(task)));
+                            }
+                            if let Some(end) = a.deadline_at {
+                                text.push_str(&format!("  {}", deadline_caption(end, at)));
+                            }
+                            text
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     return (title.into(), detail);
                 }
                 let a = self.state.active.as_ref().unwrap();
@@ -234,51 +227,44 @@ impl Panel {
                     }
                 };
                 let mut detail = format!(
-                    "Task #{}  ·  {} elapsed",
+                    "Task #{}  {} elapsed",
                     a.id,
                     duration(at.saturating_sub(a.since).max(0) as u64)
                 );
                 if let Some(deadline) = a.deadline_at {
-                    let remaining = deadline.saturating_sub(at);
-                    let caption = match remaining {
-                        ..=0 => "Deadline reached".into(),
-                        1..=300 => format!("{} left", duration(remaining as u64)),
-                        _ => format!("Due {}", clock(deadline)),
-                    };
-                    detail.push_str(&format!("  ·  {caption}"));
+                    detail.push_str(&format!("  {}", deadline_caption(deadline, at)));
                 }
                 if self.state.projects.len() > 1
                     && let Ok(task) = self.state.task(a.id)
                 {
-                    detail.push_str(&format!("  ·  {}", self.queue_project(task)));
+                    detail.push_str(&format!("  {}", self.queue_project(task)));
                 }
                 (title, detail)
             }
             Mode::Limited => (
-                format!("Waiting for {provider}"),
+                format!("Waiting for {provider} usage"),
+                view.next_at.map_or_else(
+                    || view.reason.clone(),
+                    |at| format!("Next check {}", local_time(at)),
+                ),
+            ),
+            Mode::Scheduled => ("Outside work hours".into(), view.reason.clone()),
+            Mode::Paused => ("Queue paused".into(), String::new()),
+            Mode::Ready => ("Ready to start".into(), view.reason.clone()),
+            Mode::Blocked => (
+                format!("Check {provider} usage"),
                 view.reason
                     .strip_prefix(&format!("{provider} · "))
                     .unwrap_or(&view.reason)
                     .to_owned(),
             ),
-            Mode::Scheduled => ("Outside work hours".into(), view.reason.clone()),
-            Mode::Paused => (
-                "Queue paused".into(),
-                format!("{queued}  ·  New tasks use {new}"),
-            ),
-            Mode::Ready => ("Ready to start".into(), view.reason.clone()),
-            Mode::Blocked => (format!("Check {provider} usage"), view.reason.clone()),
-            Mode::Idle => (
-                "Ready for work".into(),
-                format!("Queue empty  ·  New tasks use {new}"),
-            ),
+            Mode::Idle => ("Ready for work".into(), String::new()),
+            Mode::Attention if self.state.tasks.iter().any(|t| t.needs_input()) => {
+                ("Answer a question".into(), String::new())
+            }
             Mode::Attention => (
-                "Needs attention".into(),
-                if self.state.tasks.iter().any(|t| t.needs_input()) {
-                    "Answer a question to restart held work.".into()
-                } else {
-                    view.reason.clone()
-                },
+                "Needs you".into(),
+                view.reason.replace("in Held", "in Needs you"),
             ),
             _ => (view.mode.label().into(), view.reason.clone()),
         }
@@ -319,45 +305,27 @@ impl Panel {
                 }
             }
         }
-        let mut checkpoint = None;
-        if let Some(time) = view.next_at {
-            if position(at, time).is_some() {
-                let label = if view.mode == Mode::Scheduled {
-                    "Opens"
-                } else {
-                    "Next check"
-                };
-                checkpoint = Some(format!("{label} {}", clock(time)));
-                marks.push((time, Mark::Check));
-            }
-            description.push_str(&format!(" {}.", view.reason));
-        } else if self.online
-            && let Some(t) = self.state.running().filter_map(|a| a.deadline_at).min()
+        // The worker summary owns the recheck time and each task's deadline.
+        if let Some(time) = view.next_at
+            && position(at, time).is_some()
         {
-            if position(at, t).is_some() {
-                checkpoint = Some(format!("Due {}", clock(t)));
-                marks.push((t, Mark::Deadline));
-            }
-            description.push_str(&format!(" Deadline {}.", local_time(t)));
+            marks.push((time, Mark::Check));
         }
         resets.sort_unstable();
-        let shown = if checkpoint.is_some() { 1 } else { 2 };
+        let nearest = resets
+            .iter()
+            .find(|(_, name)| self.usage.map(Provider::label) != Some(*name))
+            .map(|(time, p)| format!("{p} reset {}", clock(*time)));
         let legend = row()
             .flex_wrap()
             .justify_between()
             .gap(px(6.))
-            .children(resets.iter().take(shown).map(|(time, p)| {
-                row()
-                    .gap(px(5.))
-                    .child(div().bg(rgb(WHITE)).w(px(2.)).h(px(9.)))
-                    .child(label(format!("{p} reset {}", clock(*time)), 12., MIST))
-            }))
-            .when_some(checkpoint, |r, t| {
+            .when_some(nearest, |r, t| {
                 r.child(
                     row()
                         .gap(px(5.))
-                        .child(div().bg(rgb(ACCENT)).w(px(3.)).h(px(14.)))
-                        .child(label(t, 12., ACCENT)),
+                        .child(div().bg(rgb(WHITE)).size(px(7.)))
+                        .child(label(t, 12., MIST)),
                 )
             });
         button("edit-schedule", description, Act::Go(Screen::Settings), cx)
@@ -385,27 +353,22 @@ impl Panel {
                     .when(!compact, |s| {
                         s.child(strip(&self.hours, schedule, at, &marks, true))
                     })
-                    .when(!marks.is_empty(), |s| s.child(legend)),
+                    .when(!resets.is_empty(), |s| s.child(legend)),
             )
     }
 
     pub(super) fn shift(&self, width: f32, cx: &Context<Self>) -> Div {
         let at = now();
         let view = self.state.overview(self.online, at);
+        let (title, detail) = self.shift_title(&view, at);
         let stacked = width < 670.;
-        let (title, detail) = self.shift_title(&view, at, stacked);
-        let show_art = width >= 845. || (stacked && width >= 465.);
-        let art = if stacked {
-            104.
-        } else {
-            (width * 0.21).min(232.)
-        };
         let stalled = !self.online && self.live && self.worker.is_none() && !self.state.paused;
-        let time_critical = self
-            .state
-            .running()
-            .filter_map(|a| a.deadline_at)
-            .any(|t| t.saturating_sub(at) <= 300);
+        let time_critical = self.online
+            && self
+                .state
+                .running()
+                .filter_map(|a| a.deadline_at)
+                .any(|t| t.saturating_sub(at) <= 300);
         let recovery = if stalled {
             Some(secondary("start", "Start worker", Act::Start, cx))
         } else if view.mode == Mode::Blocked
@@ -422,21 +385,17 @@ impl Panel {
         } else {
             None
         };
-        // The compact header already identifies the state. Keep
-        // the counts and recipient in the card, and leave room for an answer.
-        let concise = width < 465. && matches!(view.mode, Mode::Paused | Mode::Attention);
         let state = col()
             .flex_1()
             .gap(px(4.))
-            .when(concise, |s| s.child(bold(detail.clone(), 14., WHITE)))
-            .when(!concise, |s| {
-                s.child(display_title(
-                    title.clone(),
-                    if stacked { 21. } else { 26. },
-                    WHITE,
-                ))
-                .child(label(
-                    detail.clone(),
+            .child(display_title(
+                title.clone(),
+                if stacked { 19. } else { 26. },
+                WHITE,
+            ))
+            .when(!detail.is_empty(), |s| {
+                s.child(label(
+                    detail.replace(" · ", "  "),
                     if stacked { 13. } else { 14. },
                     if time_critical { ACCENT } else { MIST },
                 ))
@@ -445,21 +404,18 @@ impl Panel {
         let status = row()
             .flex_1()
             .gap(px(if stacked { 6. } else { 12. }))
-            .when(show_art, |s| s.child(print::workshop(art, view.mode)))
             .child(
-                col().flex_1().when(!show_art, |s| s.pl(px(8.))).child(
-                    state
-                        .id("worker")
-                        .role(Role::Status)
-                        .aria_label(format!("{title}. {detail}"))
-                        .test_support(),
-                ),
+                state
+                    .id("worker")
+                    .role(Role::Status)
+                    .aria_label(format!("{title}. {detail}"))
+                    .test_support(),
             );
         let status = status.child(
             super::brick::key(
                 button(
                     "foreman",
-                    "Open foreman brief",
+                    "Open Foreman brief",
                     Act::Go(Screen::Foreman),
                     cx,
                 ),
@@ -494,6 +450,13 @@ impl Panel {
             .child(self.usage_bar(width, cx))
     }
 
+    fn usage_error(&self, provider: Provider) -> Option<&str> {
+        match self.measurements.get(&provider) {
+            Some(Measurement::Failed(reason)) => Some(reason),
+            _ => self.state.quota(provider).blocker.as_deref(),
+        }
+    }
+
     fn usage_summary(&self, provider: Provider, width: f32, at: i64, cx: &Context<Self>) -> Div {
         let quota = self.state.quota(provider);
         let name = provider.label();
@@ -503,11 +466,9 @@ impl Panel {
             "usage-codex"
         };
         let expanded = self.usage == Some(provider);
-        let failed = matches!(
-            self.measurements.get(&provider),
-            Some(Measurement::Failed(_))
-        ) || quota.blocker.is_some();
-        let mut summary = format!("{name} usage. Limit {}%.", quota.limit);
+        let failed = self.usage_error(provider).is_some();
+        let busy = self.measuring(provider);
+        let mut summary = format!("{name} usage. Usage limit {}%.", quota.limit);
         let compact = width < 400.;
         let mut readings = row()
             .flex_wrap()
@@ -550,11 +511,18 @@ impl Panel {
                 );
             }
         } else {
+            if busy {
+                checked.clear();
+            } else {
+                summary.push_str(" No reading. Expand to check usage.");
+            }
             readings = readings.child(small("Check usage"));
         }
-        if self.measuring(provider) {
-            readings = row().child(bold("Checking…", 13., TEAL));
+        if busy {
+            summary.push_str(" Checking usage.");
+            readings = loading(readings, bold("Checking…", 13., TEAL));
         } else if failed {
+            summary.push_str(" Usage unavailable. Expand for details.");
             readings = row().child(bold("Unavailable", 13., RED));
         }
         // A refresh must not move the list while a task is open. Keep the
@@ -588,7 +556,7 @@ impl Panel {
             TEAL,
         );
         let provider = bold(name, if width < 140. { 13. } else { 14. }, INK).flex_none();
-        let age = label(checked, 12., MUTED);
+        let age = label(checked, 12., MUTED).min_h(px(17.));
         let toggle = if compact {
             // Keep both providers and the first task visible together, even
             // at the smallest Mac window. Every actual reading stays named.
@@ -619,7 +587,7 @@ impl Panel {
     pub(super) fn usage_bar(&self, width: f32, cx: &Context<Self>) -> Div {
         let dual = self.show_claude();
         let inset = if width < 350. { 5. } else { 10. };
-        let inner = width - 2. * (inset + 1.);
+        let inner = width - 2. * inset;
         let available = if dual {
             (inner - 2. * inset - 1.) / 2.
         } else {
@@ -642,10 +610,7 @@ impl Panel {
         readings = readings.child(reading(Provider::Codex));
         let mut result = col()
             .bg(rgb(WHITE))
-            .rounded_b(px(13.))
-            .border_1()
-            .border_t_0()
-            .border_color(rgb(LINE))
+            .rounded_b(px(6.))
             .px(px(inset))
             .py(px(if width < 465. { 1. } else { 5. }))
             .child(readings);
@@ -659,13 +624,8 @@ impl Panel {
 
     fn reading_details(&self, provider: Provider, cx: &Context<Self>) -> Div {
         let quota = self.state.quota(provider);
-        let name = provider.label();
-        let mut details = col()
-            .px(px(8.))
-            .py(px(10.))
-            .gap(px(8.))
-            .child(line())
-            .child(bold(format!("{name}  ·  {}% limit", quota.limit), 14., INK));
+        let mut details = col().px(px(8.)).py(px(10.)).gap(px(8.)).child(line());
+        let error = self.usage_error(provider);
         if let Some(usage) = &quota.usage
             && !usage.windows.is_empty()
         {
@@ -673,40 +633,22 @@ impl Panel {
             for m in &usage.windows {
                 let reset = match m.resets_at {
                     Some(t) if t > at => format!("Resets {}", local_time(t)),
-                    Some(_) => "Expired · check usage again".into(),
+                    Some(_) => format!("Expired at {}% used. Check again.", m.used),
                     None => "Reset time unknown".into(),
                 };
-                let expired = m.resets_at.is_some_and(|t| t <= at);
-                let exceeded = m.used >= quota.limit;
-                let (color, reading) = if expired {
-                    (MUTED, format!("Last reading {}%", m.used))
-                } else if exceeded {
-                    (AMBER, format!("{}% used · limit hit", m.used))
-                } else {
-                    (TEAL, format!("{}% used", m.used))
-                };
-                let label = format!("{}  ·  {reading}", meter_name(&m.name));
                 details = details.child(
                     row()
                         .gap(px(6.))
                         .flex_wrap()
                         .justify_between()
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .when(!expired, |s| {
-                                    s.child(print::cone(m.used, quota.limit, color))
-                                })
-                                .child(bold(label, 14., color)),
-                        )
+                        .child(bold(meter_name(&m.name).to_owned(), 14., INK))
+                        .when(error.is_some() && m.resets_at.is_none_or(|t| t > at), |s| {
+                            s.child(small(format!("Last reading {}%", m.used)))
+                        })
                         .child(small(reset)),
                 );
             }
-            details = details.child(small(format!(
-                "Last checked {}",
-                local_time(usage.checked_at)
-            )));
-        } else {
+        } else if !self.measuring(provider) && error.is_none() {
             let login = if provider == Provider::Claude {
                 "claude auth login"
             } else {
@@ -716,10 +658,8 @@ impl Panel {
                 "Sign in with {login} in Terminal, then check usage."
             )));
         }
-        if let Some(Measurement::Failed(reason)) = self.measurements.get(&provider) {
-            details = details.child(label(reason.clone(), 14., RED));
-        } else if let Some(reason) = &quota.blocker {
-            details = details.child(label(reason.clone(), 14., RED));
+        if let Some(reason) = error {
+            details = details.child(label(reason.to_owned(), 14., RED));
         }
         let busy = self.measuring(provider);
         details.child(
@@ -730,11 +670,12 @@ impl Panel {
                     } else {
                         "refresh-codex"
                     },
-                    if busy { "Checking…" } else { "Check usage" },
+                    "Check usage",
                     Act::Refresh(Some(provider)),
                     cx,
                 )
-                .accessibility_label(format!("Check {name} usage"))
+                .accessibility_label(format!("Check {} usage", provider.label()))
+                .when(busy, |s| s.aria_description("Checking usage"))
                 .child(icon(REFRESH, 15., TEAL))
                 .disabled_when(busy),
             ),

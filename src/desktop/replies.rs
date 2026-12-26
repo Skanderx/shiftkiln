@@ -62,7 +62,9 @@ fn copy(id: &'static str, name: &'static str, text: gpui::SharedString) -> Butto
         .text_size(px(13.))
         .text_color(rgb(TEAL))
         .hover(|s| s.bg(rgb(TINT)))
-        .focus_visible(|s| s.bg(rgb(TINT)))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|s| s.border_color(rgb(FOCUS)).bg(rgb(TINT)))
         .child("Copy")
         .on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
@@ -140,6 +142,8 @@ pub(super) fn report(title: &str, text: &str, legacy_limit: usize) -> impl IntoE
         .id(gpui::SharedString::from(title.to_owned()))
         .child(
             row()
+                .flex_wrap()
+                .gap(px(6.))
                 .justify_between()
                 .child(bold(title.to_owned(), 15., INK))
                 .child(copy("copy-report", "Copy Markdown", text.to_owned().into())),

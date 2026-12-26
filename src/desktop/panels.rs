@@ -47,14 +47,6 @@ fn category(status: Status) -> Filter {
     }
 }
 
-pub(super) fn form_width(screen: Screen, width: f32) -> f32 {
-    width.min(if matches!(screen, Screen::Settings | Screen::Add) {
-        1100.
-    } else {
-        838.
-    })
-}
-
 pub(super) fn page_pad(width: f32) -> f32 {
     if width < 320. {
         8.
@@ -68,150 +60,123 @@ pub(super) fn page_pad(width: f32) -> f32 {
 }
 
 impl Panel {
+    fn resume_primary(&self) -> bool {
+        let at = now();
+        self.screen == Screen::Queue
+            && self.state.paused
+            && self.state.active.is_none()
+            && self
+                .state
+                .schedule
+                .as_ref()
+                .and_then(|s| s.next_open(at))
+                .is_none()
+            && self
+                .state
+                .tasks
+                .iter()
+                .any(|t| self.state.eligible(t) && self.state.waiting_on(t, at).is_none())
+    }
+
     fn navigation(&self, width: f32, short: bool, cx: &Context<Self>) -> Div {
         use super::brick::{Finish, key};
         let compact = width < 650.;
-        let screen = match self.screen {
-            Screen::Detail(_) | Screen::Feedback | Screen::Launcher => self.origin(),
-            Screen::Repository | Screen::Factory | Screen::Memory => Screen::Settings,
-            Screen::Add | Screen::Foreman => Screen::Queue,
-            s => s,
-        };
+        let screen = self.selected_tab();
         let choices = [
-            ("queue", "Queue", QUEUE, Screen::Queue),
-            ("activity", "Activity", ACTIVITY, Screen::Activity),
-            ("settings", "Settings", SETTINGS, Screen::Settings),
+            ("queue", "Queue", Screen::Queue, "Meta+1", "Queue  ⌘1"),
+            (
+                "activity",
+                "Activity",
+                Screen::Activity,
+                "Meta+2",
+                "Activity  ⌘2",
+            ),
+            (
+                "settings",
+                "Settings",
+                Screen::Settings,
+                "Meta+,",
+                "Settings  ⌘,",
+            ),
         ];
-        let pad = page_pad(width);
+        let height = if short || compact { 38. } else { 48. };
         let tabs = row()
             .gap(px(6.))
-            .when(compact, |s| s.w_full().px(px(pad)))
-            .when(!compact, |s| s.w(px(372.)))
-            .children(choices.into_iter().map(|(id, title, path, target)| {
-                nav(
-                    id,
-                    title,
-                    path,
-                    screen == target,
-                    compact,
-                    Act::Go(target),
-                    cx,
-                )
-                .min_h(px(if short {
-                    38.
-                } else if compact {
-                    44.
-                } else {
-                    48.
-                }))
-            }));
-        let show_toggle = !self.state.projects.is_empty() || !self.state.paused;
-        let mode = self.state.overview(self.online, now()).mode;
-        let mark = row()
-            .gap(px(8.))
-            .min_w_0()
-            .child(print::mark(if short { 28. } else { 32. }))
-            .child(
-                col()
-                    .child(
-                        display_title("Shiftkiln", if compact { 17. } else { 19. }, PAPER)
-                            .line_height(px(if short { 19. } else { 21. })),
-                    )
-                    .when(!short || compact, |s| {
-                        s.child(
-                            row()
-                                .gap(px(6.))
-                                .child(div().flex_none().size(px(6.)).rounded(px(1.5)).bg(rgb(
-                                    if matches!(mode, Mode::Running | Mode::Ready) {
-                                        MINT
-                                    } else {
-                                        ACCENT
-                                    },
-                                )))
-                                .child(
-                                    label(
-                                        match (compact, mode) {
-                                            (true, Mode::Paused) => "Queue paused",
-                                            (true, Mode::Attention) => "Needs attention",
-                                            _ => mode.label(),
-                                        },
-                                        12.,
-                                        MIST,
-                                    )
-                                    .line_height(px(16.)),
-                                ),
-                        )
+            .when(compact, |s| s.flex_1())
+            .when(!compact, |s| s.w(px(348.)))
+            .children(
+                choices
+                    .into_iter()
+                    .map(|(id, title, target, shortcut, help)| WithHelp {
+                        id,
+                        help: help.into(),
+                        button: nav(id, title, screen == target, compact, target, cx)
+                            .aria_keyshortcuts(shortcut)
+                            .min_h(px(height)),
                     }),
             );
+        let show_toggle = !self.state.projects.is_empty() || !self.state.paused;
         let name = if self.state.paused { "Resume" } else { "Pause" };
-        let toggle = key(
-            button(
-                "pause",
-                format!("{name} the queue"),
-                Act::SetPaused(!self.state.paused),
-                cx,
-            ),
-            if self.state.paused {
-                Finish::Honey
+        let toggle = WithHelp {
+            id: "pause",
+            help: if self.state.paused {
+                "Resume queue  ⇧⌘P"
             } else {
-                Finish::Clay
-            },
-            short,
-        )
-        .aria_keyshortcuts("Meta+Shift+P")
-        .gap(px(6.))
-        .px(px(16.))
-        .text_size(px(14.))
-        .when(!compact, |s| {
-            s.child(icon(if self.state.paused { PLAY } else { WAIT }, 15., INK))
-        })
-        .child(name);
-        if compact {
-            col()
-                .w_full()
-                .flex_none()
-                .pt(px(if short { 6. } else { 12. }))
-                .gap(px(if short { 6. } else { 12. }))
-                .child(
+                "Pause queue  ⇧⌘P"
+            }
+            .into(),
+            button: key(
+                button(
+                    "pause",
+                    format!("{name} the queue"),
+                    Act::SetPaused(!self.state.paused),
+                    cx,
+                ),
+                if self.resume_primary() {
+                    Finish::Honey
+                } else {
+                    Finish::Tab
+                },
+                short || compact,
+            )
+            .aria_keyshortcuts("Meta+Shift+P")
+            .w(px(if compact { 72. } else { 98. }))
+            .min_h(px(height))
+            .px(px(4.))
+            .text_size(px(if compact { 13. } else { 14. }))
+            .child(name),
+        };
+        row()
+            .w_full()
+            .flex_none()
+            .items_end()
+            .gap(px(6.))
+            .pt(px(if short || compact { 6. } else { 12. }))
+            .px(px(page_pad(width)))
+            .when(!compact, |s| {
+                s.child(
                     row()
-                        .px(px(pad))
-                        .justify_between()
-                        .child(mark)
-                        .when(show_toggle, |s| s.child(toggle)),
+                        .flex_none()
+                        .w(px(144.))
+                        .gap(px(8.))
+                        .pb(px(7.))
+                        .child(print::mark(26.))
+                        .child(display_title("Shiftkiln", 18., PAPER)),
                 )
-                .child(tabs)
-        } else {
-            row()
-                .w_full()
-                .flex_none()
-                .items_end()
-                .pt(px(if short { 8. } else { 14. }))
-                .px(px(pad))
-                .child(row().flex_1().pb(px(9.)).child(mark))
-                .child(tabs)
-                .child(
-                    row()
-                        .flex_1()
-                        .justify_end()
-                        .pb(px(9.))
-                        .when(show_toggle, |s| s.child(toggle)),
-                )
-        }
+            })
+            .child(tabs)
+            .when(!compact, |s| s.child(div().flex_1()))
+            .when(show_toggle, |s| s.child(toggle))
     }
 
     fn welcome(&self, width: f32, cx: &Context<Self>) -> Div {
         let narrow = width < 680.;
-        let title = if self.state.paused {
-            "Start your first shift"
-        } else {
-            "Connect your first project"
-        };
-        let description = "Choose a Git repository you trust. You’ll set the check command before adding your first task.";
+        let title = "Choose a trusted repository";
+        let description = "Shiftkiln runs the check command you set in this repository.";
         let intro = col()
-            .flex_1()
             .gap(px(12.))
             .child(display_title(title, if narrow { 27. } else { 35. }, WHITE))
-            .child(label(description, 15., MIST).max_w(px(450.)))
+            .child(label(description, 15., MIST))
             .child(
                 row().pt(px(5.)).child(
                     super::brick::key(
@@ -229,88 +194,15 @@ impl Panel {
                     .child("Connect repository"),
                 ),
             );
-        let hero = if narrow {
-            col()
-                .items_center()
-                .p(px(21.))
-                .gap(px(8.))
-                .child(print::workshop(width.min(280.) * 0.74, Mode::Idle))
-                .child(intro)
-        } else {
-            row()
-                .gap(px(15.))
-                .p(px(32.))
-                .child(intro)
-                .child(print::workshop((width * 0.46).min(475.), Mode::Idle))
-        };
-        let steps = [
-            (
-                "01",
-                "Connect a repository",
-                "Choose the commands Shiftkiln can run locally.",
-            ),
-            (
-                "02",
-                "Describe the work",
-                "Add a task here or use shiftkiln add in Terminal.",
-            ),
-            (
-                "03",
-                if self.state.paused {
-                    "Resume when ready"
-                } else {
-                    "Review the result"
-                },
-                "Shiftkiln checks and reviews edits before committing locally. You choose what to merge.",
-            ),
-        ];
-        let journey = if narrow { col() } else { row().items_start() }
-            .gap(px(if narrow { 16. } else { 28. }))
-            .children(steps.into_iter().map(|(n, title, text)| {
-                row()
-                    .items_start()
-                    .gap(px(11.))
-                    .when(!narrow, |s| s.flex_1())
-                    .child(
-                        div()
-                            .flex_none()
-                            .relative()
-                            .mt(px(5.))
-                            .w(px(34.))
-                            .h(px(30.))
-                            .rounded(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgb(match n {
-                                "01" => BLUE,
-                                "02" => RUST,
-                                _ => TEAL,
-                            }))
-                            .shadow(lip(BLUE_EDGE, 3.))
-                            .child(eyebrow(n, WHITE)),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap(px(4.))
-                            .child(bold(title, 16., INK))
-                            .child(hint(text)),
-                    )
-            }));
+        let hero = intro.p(px(if narrow { 16. } else { 24. }));
         col()
             .gap(px(if narrow { 18. } else { 30. }))
-            .child(
-                hero.rounded(px(10.))
-                    .bg(rgb(NIGHT))
-                    .shadow(lip(super::brick::EDGE, 4.)),
-            )
-            .child(journey)
+            .child(hero.rounded(px(6.)).bg(rgb(NIGHT)))
             .child(
                 col()
                     .gap(px(7.))
                     .child(section("Provider usage"))
-                    .child(self.usage_bar(width, cx).rounded_t(px(10.)).border_t_1()),
+                    .child(self.usage_bar(width, cx).rounded_t(px(6.))),
             )
     }
 
@@ -322,89 +214,42 @@ impl Panel {
             ("held", "Needs you", Filter::Decisions),
             ("finished", "Finished", Filter::Finished),
         ];
-        // Reserve space for multi-digit counts before shortening the action.
-        let items = items.map(|(id, title, filter)| {
-            let count = if filter == Filter::Decisions {
-                self.inbox.count()
-            } else {
-                self.state
-                    .tasks
-                    .iter()
-                    .filter(|t| category(t.status) == filter)
-                    .count()
-            };
-            (id, title, filter, count)
-        });
-        let extra_digits: usize = items
-            .iter()
-            .map(|(_, _, _, n)| n.to_string().len() - 1)
-            .sum();
-        let room = width - 29. - 8. * extra_digits as f32;
-        let tight = room < 305.;
-        let stacked = room < 264.;
-        let height = if stacked {
-            52.
-        } else if compact {
-            36.
-        } else {
-            42.
-        };
-        let abbreviated = room < 328.;
+        let tight = width < 365.;
+        let height = if compact { 36. } else { 42. };
         let tabs = row()
             .flex_wrap()
-            .gap(px(if room < 272. && !stacked { 5. } else { 6. }))
-            .children(items.into_iter().map(|(id, title, filter, count)| {
+            .gap(px(6.))
+            .children(items.into_iter().map(|(id, title, filter)| {
                 let active = self.filter == filter;
                 let finish = if active {
                     Finish::Active
                 } else {
                     Finish::Cream
                 };
-                key(
-                    button(id, format!("{title}, {count} tasks"), Act::Pick(filter), cx),
-                    finish,
-                    true,
-                )
-                .selected(active)
-                .aria_toggled(active.into())
-                .px(px(if room < 272. {
-                    8.
-                } else if tight {
-                    9.
-                } else if compact {
-                    11.
-                } else {
-                    14.
-                }))
-                .min_h(px(height))
-                .gap(px(if room < 272. {
-                    3.
-                } else if tight {
-                    4.
-                } else {
-                    5.
-                }))
-                .when(stacked, |s| s.flex_col().gap_0().px(px(12.)))
-                .child(bold(
-                    title,
-                    if compact { 12. } else { 14. },
-                    finish.colors()[4],
-                ))
-                .child(mono(
-                    count.to_string(),
-                    if active {
-                        PAPER
-                    } else if filter == Filter::Decisions && count > 0 {
-                        AMBER
+                key(button(id, title, Act::Pick(filter), cx), finish, true)
+                    .selected(active)
+                    .aria_selected(active)
+                    .when(active, |s| s.underline())
+                    .aria_toggled(active.into())
+                    .px(px(if tight {
+                        6.
+                    } else if compact {
+                        10.
                     } else {
-                        MUTED
-                    },
-                ))
+                        14.
+                    }))
+                    .min_h(px(height))
+                    .child(bold(
+                        title,
+                        if compact { 12. } else { 14. },
+                        finish.colors()[3],
+                    ))
             }));
-        let copy = if abbreviated { "New" } else { "New task" };
+        let primary =
+            self.screen == Screen::Queue && !self.resume_primary() && self.inbox.count() == 0;
         let add = key(
             button("new-task", "New task", Act::Go(Screen::Add), cx),
-            Finish::Sage,
+            if primary { Finish::Sage } else { Finish::Cream },
             compact,
         )
         .min_h(px(height))
@@ -418,12 +263,14 @@ impl Panel {
             16.
         }))
         .text_size(px(if compact { 13. } else { 14. }))
-        .when(room >= 420., |s| s.child(icon(ADD, 14., WHITE)))
-        .child(copy);
+        .when(width >= 465., |s| {
+            s.child(icon(ADD, 14., if primary { WHITE } else { INK }))
+        })
+        .child("New task");
         row()
             .w_full()
             .flex_wrap()
-            .gap(px(if abbreviated { 6. } else { 10. }))
+            .gap(px(if tight { 6. } else { 10. }))
             .justify_between()
             .child(tabs)
             .child(add)
@@ -447,6 +294,31 @@ impl Panel {
         root.display().to_string()
     }
 
+    pub(super) fn inspected_task(&self) -> Option<u64> {
+        match self.screen {
+            Screen::Detail(id) => Some(id),
+            Screen::Feedback => self.review_ui.editor.as_ref().map(|editor| editor.task.id),
+            _ => None,
+        }
+    }
+
+    // Following a prerequisite or refreshing a filter can leave the inspected
+    // task outside the loaded rows. Keep its title in the inspector then.
+    fn list_has_title(&self, id: u64) -> bool {
+        if self.origin() == Screen::Activity {
+            self.selected_row
+                .and_then(|row| self.state.events.iter().rev().take(self.per_page).nth(row))
+                .is_some_and(|event| event.id == id)
+        } else {
+            (self.filter == Filter::Current && self.attention_task().is_some_and(|t| t.id == id))
+                || self
+                    .filtered_tasks()
+                    .iter()
+                    .take(self.per_page)
+                    .any(|t| t.id == id)
+        }
+    }
+
     // One shortcut, including when the queue is paused. Prefer a question
     // with a direct answer, then the most recently held step.
     fn attention_task(&self) -> Option<&Task> {
@@ -460,11 +332,12 @@ impl Panel {
     fn attention(&self, width: f32, cx: &Context<Self>) -> Option<gpui_base::Button> {
         let t = self.attention_task()?;
         let compact = width < 640.;
+        let selected = self.inspected_task() == Some(t.id);
         let (id, name, reason, action, symbol) =
             if let Some(b) = t.blocker.as_ref().filter(|_| t.needs_input()) {
                 (
                     "question",
-                    format!("{} asks  ·  #{}", b.provider.label(), t.id),
+                    format!("{} asks  #{}", b.provider.label(), t.id),
                     b.message(),
                     "Answer",
                     ANSWER,
@@ -472,7 +345,7 @@ impl Panel {
             } else if t.can_check_edits() {
                 (
                     "attention",
-                    format!("Awaiting checks  ·  #{}", t.id),
+                    format!("Awaiting checks  #{}", t.id),
                     "Shiftkiln can test the edits.",
                     "Inspect",
                     ALERT,
@@ -480,7 +353,7 @@ impl Panel {
             } else {
                 (
                     "attention",
-                    format!("{} held  ·  #{}", t.phase.step_label(), t.id),
+                    format!("{} stopped  #{}", t.phase.step_label(), t.id),
                     t.blocker
                         .as_ref()
                         .map_or(t.note.as_str(), |b| b.message())
@@ -493,17 +366,26 @@ impl Panel {
                 )
             };
         let name = if self.state.projects.len() > 1 {
-            format!("{name}  ·  {}", self.queue_project(t))
+            format!("{name}  {}", self.queue_project(t))
         } else {
             name
         };
         let reason = replies::preview(reason);
-        let summary = bold(reason.clone(), 14., INK).truncate();
+        let summary = if self.inspected_task().is_some() {
+            col()
+                .gap(px(3.))
+                .child(bold(t.title.clone(), 14., INK))
+                .when(reason != t.title, |s| {
+                    s.child(small(reason.clone()).truncate())
+                })
+        } else {
+            bold(reason.clone(), 14., INK).truncate()
+        };
         let link = row()
             .gap(px(6.))
             .flex_none()
             .child(bold(action, 14., AMBER))
-            .child(icon(ARROW, 16., AMBER));
+            .child(icon(if selected { DOWN } else { ARROW }, 16., AMBER));
         let copy = if compact {
             col()
                 .gap(px(3.))
@@ -519,37 +401,32 @@ impl Panel {
             row()
                 .gap(px(15.))
                 .child(icon(symbol, 20., AMBER))
-                .child(
-                    bold(name.clone(), 14., AMBER)
-                        .max_w(px(width * 0.4))
-                        .truncate(),
-                )
+                .child(bold(name.clone(), 14., AMBER).flex_1().truncate())
                 .child(summary.flex_1())
                 .child(link)
         };
         Some(
             button(
                 id,
-                format!("{name}. {reason} {action} task #{}", t.id),
+                format!("{name}. {}. {reason} {action} task #{}", t.title, t.id),
                 Act::Inspect(t.id, 0),
                 cx,
             )
             .track_focus(&self.list_focus[0])
-            .when(self.screen == Screen::Detail(t.id), |s| {
-                s.anchor_scroll(self.reveal.clone())
-            })
-            .selected(self.screen == Screen::Detail(t.id))
-            .aria_expanded(self.screen == Screen::Detail(t.id))
+            .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
+            .selected(selected)
+            .aria_selected(selected)
+            .aria_expanded(selected)
             .w_full()
             .px(px(if compact { 9. } else { 15. }))
             .py(px(if compact { 8. } else { 12. }))
-            .bg(rgb(WARM))
-            .hover(|s| s.bg(rgb(0xffddb7)))
+            .bg(rgb(if selected { TINT } else { WARM }))
+            .when(!selected, |s| s.hover(|s| s.bg(rgb(0xffddb7))))
             .child(copy.flex_1()),
         )
     }
 
-    fn wait_reason(&self, task: &Task, at: i64) -> Option<String> {
+    pub(super) fn wait_reason(&self, task: &Task, at: i64) -> Option<String> {
         if self.state.is_active(task.id) {
             return None;
         }
@@ -672,7 +549,7 @@ impl Panel {
                         .bg(rgb(WHITE))
                         .hover(|s| s.bg(rgb(TINT)))
                         .focus_visible(|s| s.border_color(rgb(FOCUS)))
-                        .child(bold(caption, 13., TEAL).truncate())
+                        .child(bold(caption.replace(" · ", "  "), 13., TEAL).truncate())
                         .child(bold("↓", 15., TEAL))
                         .on_click(move |_, w, cx| {
                             w.focus(&focus, cx);
@@ -705,7 +582,7 @@ impl Panel {
                 Status::Done => ("Done", TEAL),
                 Status::Cancelled => ("Cancelled", MUTED),
                 Status::Held if t.blocker.is_some() => (t.status_label(false), AMBER),
-                Status::Held => ("Held", RED),
+                Status::Held => ("Needs you", RED),
             };
             let decision = decisions
                 .then(|| self.inbox.rows.get(i))
@@ -716,7 +593,7 @@ impl Panel {
                 "Commit unavailable".into()
             } else if self.inbox.merged(t) {
                 if t.human.deferred {
-                    "In main · Deferred".into()
+                    "In main  Deferred".into()
                 } else {
                     "In local main".into()
                 }
@@ -745,19 +622,23 @@ impl Panel {
             let detail = if let Some(d) = decision
                 && !d.downstream.is_empty()
             {
-                format!("{} downstream · {detail}", d.downstream.len())
+                format!("{} downstream  {detail}", d.downstream.len())
             } else {
                 detail
             };
             let project = self.queue_project(t);
-            let selected = self.screen == Screen::Detail(t.id);
+            let selected = self.inspected_task() == Some(t.id);
             let id = format!("#{}", t.id);
-            let title = bold(t.title.clone(), 15., INK).truncate();
-            let mut b = button(
-                ("task", t.id),
-                format!("{id} {}. {status}. {project}. {detail}", t.title),
-                Act::Inspect(t.id, i + offset),
-                cx,
+            let title = bold(t.title.clone(), 15., INK)
+                .when(self.screen == Screen::Queue, |s| s.truncate());
+            let mut b = inspect_row(
+                button(
+                    ("task", t.id),
+                    format!("{id} {}. {status}. {project}. {detail}", t.title),
+                    Act::Inspect(t.id, i + offset),
+                    cx,
+                ),
+                selected,
             )
             .track_focus(&self.list_focus[i + offset])
             .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
@@ -765,34 +646,18 @@ impl Panel {
                 jump.as_ref().filter(|(index, _)| *index == i),
                 |s, (_, anchor)| s.anchor_scroll(Some(anchor.clone())),
             )
-            .w_full()
-            .justify_start()
             .gap(px(if compact { 9. } else { 15. }))
             .px(px(if compact { 5. } else { 12. }))
-            .py(px(11.))
-            .selected(selected)
-            .aria_expanded(selected)
-            .when(selected, |s| s.bg(rgb(TINT)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(3.))
-                    .h(px(if compact { 30. } else { 20. }))
-                    .rounded(px(1.5))
-                    .when(
-                        active || selected || t.status == Status::Held || status == "Ready",
-                        |s| s.bg(rgb(ink)),
-                    ),
-            );
+            .py(px(11.));
             if compact || t.status == Status::Held || delayed || decisions {
                 b = b.child(
                     col().flex_1().gap(px(3.)).child(title).child(
                         small(if compact && (active || delayed || decisions) {
                             format!("{id}  ·  {detail}  ·  {project}")
                         } else {
-                            format!("{id}  ·  {project}  ·  {detail}")
+                            format!("{id}  {project}  {detail}")
                         })
-                        .truncate(),
+                        .when(!delayed, |s| s.truncate()),
                     ),
                 );
             } else {
@@ -808,29 +673,24 @@ impl Panel {
                         .justify_end()
                         .flex_none()
                         .when(!compact, |s| s.w(px(if decisions { 124. } else { 85. })))
-                        .child(bold(status, 13., ink)),
+                        .child(if t.status == Status::Held {
+                            exception(status, ink)
+                        } else {
+                            bold(status, 13., ink)
+                        }),
                 ),
             );
         }
         if tasks.is_empty() && offset == 0 {
-            let waiting = self
-                .inbox
-                .rows
-                .iter()
-                .filter(|r| {
-                    !r.later
-                        && self
-                            .state
-                            .task(r.id)
-                            .is_ok_and(|t| t.status == Status::Done)
-                })
-                .count();
-            if self.filter == Filter::Current && waiting > 0 {
-                let label = if waiting == 1 {
-                    "1 result ready to review".to_string()
-                } else {
-                    format!("{waiting} results ready to review")
-                };
+            let waiting = self.inbox.rows.iter().any(|r| {
+                !r.later
+                    && self
+                        .state
+                        .task(r.id)
+                        .is_ok_and(|t| t.status == Status::Done)
+            });
+            if self.filter == Filter::Current && waiting {
+                let label = "Ready for review";
                 return list
                     .child(line())
                     .child(
@@ -840,7 +700,7 @@ impl Panel {
                             .py(px(16.))
                             .justify_between()
                             .child(section(label))
-                            .child(secondary(
+                            .child(primary(
                                 "see-finished",
                                 "Review results",
                                 Act::Pick(Filter::Decisions),
@@ -849,36 +709,14 @@ impl Panel {
                     )
                     .child(line());
             }
-            let (title, guide) = match self.filter {
-                Filter::Current => (
-                    "No tasks queued",
-                    "Choose New task or run shiftkiln add in Terminal.",
-                ),
-                Filter::Decisions => (
-                    "Nothing needs your attention",
-                    "Questions, reviews and integrations appear here.",
-                ),
-                Filter::Finished => (
-                    "No finished tasks",
-                    "Completed and cancelled tasks will appear here.",
-                ),
-            };
-            list = list.child(line()).child(
-                col()
-                    .py(px(26.))
-                    .gap(px(6.))
-                    .items_center()
-                    .child(section(title))
-                    .child(hint(guide)),
-            );
+            if self.filter == Filter::Current {
+                list = list.child(section("No tasks queued").py(px(16.)));
+            }
         }
-        list.child(line()).when(tasks.len() > self.per_page, |s| {
-            s.child(
-                row()
-                    .pt(px(9.))
-                    .child(secondary("more", "Show more", Act::More, cx)),
-            )
-        })
+        list.when(!tasks.is_empty(), |s| s.child(line()))
+            .when(tasks.len() > self.per_page, |s| {
+                s.child(show_more(cx).pt(px(9.)))
+            })
     }
 
     fn queue_panel(&self, width: f32, split: bool, cx: &Context<Self>) -> Div {
@@ -887,6 +725,17 @@ impl Panel {
         }
         col()
             .gap(px(if width < 465. { 9. } else { 14. }))
+            .when(split && self.filter == Filter::Current, |s| {
+                let view = self.state.overview(self.online, now());
+                s.when_some(view.next_at, |s, at| {
+                    let label = if view.mode == Mode::Scheduled {
+                        "Work hours start"
+                    } else {
+                        "Next check"
+                    };
+                    s.child(bold(format!("{label} {}", local_time(at)), 14., TEAL))
+                })
+            })
             .when(!split, |s| {
                 s.child(
                     self.shift(width, cx)
@@ -971,7 +820,6 @@ impl Panel {
             .child(
                 col()
                     .w_full()
-                    .max_w(px(460.))
                     .gap(px(14.))
                     .child(icon(ALERT, 28., AMBER))
                     .child(
@@ -995,7 +843,7 @@ impl Panel {
                                 super::brick::key(
                                     button("discard", "Discard changes", Act::Discard, cx),
                                     super::brick::Finish::Clay,
-                                    true,
+                                    false,
                                 )
                                 .child(if width < 400. {
                                     "Discard"
@@ -1007,14 +855,14 @@ impl Panel {
             )
     }
 
-    fn closing_panel(&self, width: f32) -> Div {
+    fn closing_panel(&self) -> Div {
         let detail = self
             .state
             .running()
             .map(|a| {
                 let stage = a.step_label();
                 format!(
-                    "{stage}  ·  Task #{}  ·  {}",
+                    "{stage}  Task #{}  {}",
                     a.id,
                     duration((now() - a.since).max(0) as u64)
                 )
@@ -1033,7 +881,6 @@ impl Panel {
             .gap(px(9.))
             .p(px(20.))
             .bg(rgb(NIGHT))
-            .child(print::workshop((width - 60.).min(310.), Mode::Offline))
             .child(display_title("Finishing this step", 24., WHITE))
             .child(label(detail, 15., MIST))
             .child(label(
@@ -1073,13 +920,13 @@ impl Panel {
     }
 
     fn content(&self, width: f32, wide: bool, cx: &Context<Self>) -> Div {
-        let split = matches!(self.screen, Screen::Detail(_)) && wide;
+        let split = matches!(self.screen, Screen::Detail(_) | Screen::Feedback) && wide;
         let mut center = row().flex_1().min_h_0().w_full().items_stretch();
         let mut page_width = width;
         if split {
             let left = (width * 0.39).clamp(364., 500.);
-            page_width = (width - left).min(880.);
-            let interior = left - 36.;
+            page_width = width - left;
+            let interior = left - 37.; // Two insets and the pane divider.
             let list = if self.origin() == Screen::Activity {
                 self.activity_panel(interior, true, cx)
             } else {
@@ -1097,21 +944,13 @@ impl Panel {
                         col().w_full().p(px(18.)).child(list),
                     )),
             );
-        } else if matches!(
-            self.screen,
-            Screen::Detail(_)
-                | Screen::Repository
-                | Screen::Factory
-                | Screen::Memory
-                | Screen::Add
-                | Screen::Settings
-                | Screen::Launcher
-                | Screen::Feedback
-        ) {
-            page_width = form_width(self.screen, page_width);
         }
         let pad = page_pad(page_width);
         let inner = page_width - 2. * pad;
+        let show_title = !split
+            || !self
+                .inspected_task()
+                .is_some_and(|id| self.list_has_title(id));
         let body = match self.screen {
             Screen::Queue => self.queue_panel(inner, false, cx),
             Screen::Foreman => self.foreman_panel(cx),
@@ -1121,13 +960,12 @@ impl Panel {
             Screen::Memory => self.memory_page(cx),
             Screen::Repository => self.connect(inner, cx),
             Screen::Launcher => self.launcher_form(cx),
-            Screen::Feedback => self.feedback_form(cx),
+            Screen::Feedback => self.feedback_form(show_title, cx),
             Screen::Add => self.add(inner, cx),
-            Screen::Detail(id) => self.detail(id, inner, cx),
+            Screen::Detail(id) => self.detail(id, inner, show_title, cx),
         };
         let page = col()
             .w_full()
-            .max_w(px(page_width))
             .gap(px(14.))
             .p(px(pad))
             .when(self.invalid_repo_field.is_none(), |s| {
@@ -1139,7 +977,18 @@ impl Panel {
                 .flex_1()
                 .min_h_0()
                 .when(split, |s| s.bg(rgb(WHITE)))
-                .child(scrollable("main", &self.scroll, page)),
+                .child(scrollable("main", &self.scroll, page))
+                .when(
+                    matches!(
+                        self.screen,
+                        Screen::Settings
+                            | Screen::Repository
+                            | Screen::Add
+                            | Screen::Launcher
+                            | Screen::Feedback
+                    ),
+                    |s| s.child(self.form_footer(page_width, cx)),
+                ),
         )
     }
 }
@@ -1170,6 +1019,8 @@ impl Render for Panel {
             .on_action(
                 cx.listener(|p, _: &Settings, w, cx| p.act(Act::Go(Screen::Settings), w, cx)),
             )
+            .on_action(cx.listener(|p, _: &CopyViewLink, _, cx| p.copy_view_link(cx)))
+            .on_action(cx.listener(|p, _: &OpenViewLink, w, cx| p.open_view_link(w, cx)))
             .on_action(cx.listener(|p, _: &Queue, w, cx| p.act(Act::Go(Screen::Queue), w, cx)))
             .on_action(
                 cx.listener(|p, _: &Activity, w, cx| p.act(Act::Go(Screen::Activity), w, cx)),
@@ -1184,7 +1035,7 @@ impl Render for Panel {
             }))
             .on_key_down(cx.listener(Self::list_keys));
         if self.closing {
-            return app.child(self.closing_panel(width));
+            return app.child(self.closing_panel());
         }
         if self.pending.is_some() {
             return app.child(self.discard_prompt(width, cx));
@@ -1242,27 +1093,17 @@ impl Render for Panel {
                         .gap(px(9.))
                         .justify_center()
                         .bg(rgb(TINT))
+                        .flex_wrap()
                         .child(bold(format!("Trying task #{id}"), 14., TEAL))
                         .child(secondary(
                             "stop-try",
-                            "Stop command",
+                            "Stop Try",
                             Act::Review(ReviewAct::Stop),
                             cx,
                         )),
                 )
             })
-            .child(content)
-            .when(
-                matches!(
-                    self.screen,
-                    Screen::Settings
-                        | Screen::Repository
-                        | Screen::Add
-                        | Screen::Launcher
-                        | Screen::Feedback
-                ),
-                |s| s.child(self.form_footer(width, cx)),
-            );
+            .child(content);
         app.child(
             self.navigation(width, viewport.height < px(570.), cx)
                 .bg(rgb(NIGHT)),

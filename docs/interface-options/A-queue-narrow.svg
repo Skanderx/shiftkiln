@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="396" height="454" viewBox="0 0 396 454">
+<title>A Queue at 396 points</title>
+<style>text{font-family:"Avenir Next",Arial,sans-serif}</style>
+<rect x="0" y="0" width="396" height="454" rx="0" fill="#faf5e7"/>
+<rect x="0" y="0" width="396" height="48" rx="0" fill="#24383e"/>
+<rect x="10" y="9" width="62" height="39" rx="4" fill="#faf5e7"/>
+<text x="19" y="32" font-size="14" fill="#24383e" font-weight="400" text-anchor="start">Queue</text>
+<text x="94" y="32" font-size="14" fill="#fffefa" font-weight="400" text-anchor="start">Activity</text>
+<text x="169" y="32" font-size="14" fill="#fffefa" font-weight="400" text-anchor="start">Settings</text>
+<text x="380" y="32" font-size="14" fill="#fffefa" font-weight="600" text-anchor="end">Pause work</text>
+<rect x="0" y="48" width="396" height="406" rx="0" fill="#f1ead7"/>
+<text x="16" y="88" font-size="23" fill="#24383e" font-weight="600" text-anchor="start">Tasks</text>
+<rect x="252" y="67" width="128" height="32" rx="4" fill="#083e37"/>
+<rect x="252" y="64" width="128" height="32" rx="4" fill="#115c50"/>
+<text x="316" y="85" font-size="14" fill="#fffefa" font-weight="600" text-anchor="middle">New task</text>
+<text x="16" y="141" font-size="16" fill="#495e63" font-weight="600" text-anchor="start">Needs you</text>
+<rect x="8" y="157" width="380" height="77" rx="5" fill="#d8e8de"/>
+<text x="16" y="187" font-size="17" fill="#24383e" font-weight="400" text-anchor="start">Keep the ruler on the crease</text>
+<text x="16" y="213" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Open review</text>
+<text x="370" y="203" font-size="21" fill="#115c50" font-weight="400" text-anchor="start">›</text>
+<text x="16" y="289" font-size="16" fill="#24383e" font-weight="400" text-anchor="start">Restore saved folds</text>
+<text x="16" y="310" font-size="14" fill="#874414" font-weight="400" text-anchor="start">Waiting for Codex quota</text>
+<text x="16" y="330" font-size="14" fill="#495e63" font-weight="400" text-anchor="start">Next check at 16:00</text>
+<text x="372" y="307" font-size="24" fill="#115c50" font-weight="400" text-anchor="start">›</text>
+</svg>

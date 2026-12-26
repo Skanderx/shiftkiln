@@ -87,8 +87,20 @@ pub fn mono(t: impl Into<SharedString>, color: u32) -> Div {
     label(t, 12., color).font_family("Menlo")
 }
 
-pub fn eyebrow(t: impl Into<SharedString>, color: u32) -> Div {
-    mono(t, color).font_weight(FontWeight::SEMIBOLD)
+// Keep the measured content in layout, including wrapped meter lines.
+// The temporary status is painted inside the same bounds.
+pub fn loading(content: Div, status: Div) -> Div {
+    row()
+        .relative()
+        .child(content.opacity(0.))
+        .child(status.absolute().left_0().top_0())
+}
+
+pub fn exception(name: &'static str, ink: u32) -> Div {
+    bold(name, 13., ink)
+        .px(px(5.))
+        .rounded(px(3.))
+        .bg(rgb(if ink == RED { WARN } else { WARM }))
 }
 
 pub fn hairline() -> Div {
@@ -144,25 +156,96 @@ pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pane
 pub fn secondary(id: &'static str, name: &'static str, act: Act, cx: &Context<Panel>) -> Button {
     brick::key(button(id, name, act, cx).px(px(14.)), Finish::Cream, false).child(name)
 }
+struct HelpTip(SharedString);
+impl Render for HelpTip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        label(self.0.clone(), 13., WHITE)
+            .id("shortcut")
+            .role(gpui::Role::Tooltip)
+            .max_w(px(280.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(INK))
+    }
+}
+
+// GPUI's pointer tooltip and keyboard focus share the same popup and text.
+// The canvas only supplies an anchor and never takes a tab stop.
+#[derive(IntoElement)]
+pub struct WithHelp {
+    pub button: Button,
+    pub id: &'static str,
+    pub help: SharedString,
+}
+
+impl RenderOnce for WithHelp {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let help = self.help;
+        let pointer = help.clone();
+        let handle = window
+            .use_keyed_state(self.id, cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        self.button
+            .track_focus(&handle)
+            .aria_description(help.clone())
+            .tooltip(move |_, cx| cx.new(|_| HelpTip(pointer.clone())).into())
+            .when(
+                handle.is_focused(window) && window.last_input_was_keyboard(),
+                |s| {
+                    s.child(
+                        gpui::canvas(
+                            move |bounds, window, cx| {
+                                window.set_tooltip(gpui::AnyTooltip {
+                                    view: cx.new(|_| HelpTip(help.clone())).into(),
+                                    mouse_position: bounds.bottom_left(),
+                                    check_visible_and_update: std::rc::Rc::new(|_, _, _| true),
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
+    }
+}
+
+pub fn inspect_row(button: Button, selected: bool) -> Button {
+    button
+        .w_full()
+        .justify_start()
+        .selected(selected)
+        .aria_selected(selected)
+        .aria_expanded(selected)
+        .when(selected, |s| s.bg(rgb(TINT)))
+        .child(icon(if selected { DOWN } else { NEXT }, 15., TEAL))
+}
+
+pub fn show_more(cx: &Context<Panel>) -> Div {
+    row().child(secondary("more", "Show more", Act::More, cx))
+}
+
 pub fn nav(
     id: &'static str,
     name: &'static str,
-    path: &'static str,
     active: bool,
     compact: bool,
-    act: Act,
+    target: super::Screen,
     cx: &Context<Panel>,
 ) -> Button {
     let finish = if active { Finish::Joined } else { Finish::Tab };
-    brick::key(button(id, name, act, cx), finish, false)
+    brick::key(button(id, name, Act::Go(target), cx), finish, false)
         .selected(active)
+        .aria_selected(active)
         .aria_toggled(active.into())
         .flex_1()
         .min_w_0()
-        .px(px(if compact { 9. } else { 13. }))
-        .gap(px(6.))
-        .text_size(px(if compact { 13. } else { 14. }))
-        .when(!compact, |s| s.child(icon(path, 15., finish.colors()[4])))
+        .px(px(if compact { 3. } else { 13. }))
+        .text_size(px(if compact { 13. } else { 15. }))
+        .font_weight(FontWeight::MEDIUM)
         .child(name)
 }
 pub fn choice(
@@ -180,7 +263,8 @@ pub fn choice(
     brick::key(button(id, name, act, cx), finish, true)
         .selected(active)
         .aria_toggled(active.into())
-        .when(active, |s| s.child(icon(CHECK, 14., PAPER)))
+        .aria_selected(active)
+        .when(active, |s| s.underline())
         .child(name)
 }
 
@@ -213,20 +297,44 @@ impl RenderOnce for FieldFrame {
             .child(self.input)
     }
 }
+fn field_label(name: &'static str, handle: gpui::FocusHandle) -> Div {
+    bold(name, 14., INK)
+        .cursor_text()
+        .on_mouse_down(gpui::MouseButton::Left, move |_, w, cx| handle.focus(w, cx))
+}
+
 pub fn field(name: &'static str, f: &Entity<InputState>, cx: &Context<Panel>) -> Div {
+    input_field(name, f, Input::new(f), cx)
+}
+
+pub fn command_field(name: &'static str, f: &Entity<InputState>, cx: &Context<Panel>) -> Div {
+    input_field(
+        name,
+        f,
+        div().w_full().font_family("Menlo").child(Input::new(f)),
+        cx,
+    )
+}
+
+fn input_field(
+    name: &'static str,
+    f: &Entity<InputState>,
+    input: impl IntoElement,
+    cx: &Context<Panel>,
+) -> Div {
     col()
         .gap(px(7.))
         .flex_1()
-        .child(bold(name, 14., INK))
+        .child(field_label(name, f.focus_handle(cx)))
         .child(FieldFrame {
             handle: f.focus_handle(cx),
-            input: Input::new(f).into_any_element(),
+            input: input.into_any_element(),
         })
 }
 pub fn area(name: &'static str, f: &Entity<TextareaState>, cx: &Context<Panel>) -> Div {
     col()
         .gap(px(7.))
-        .child(bold(name, 14., INK))
+        .child(field_label(name, f.focus_handle(cx)))
         // In a form, Tab moves focus. Keep Return available for paragraphs.
         .capture_action(|_: &IndentInline, w, cx| {
             cx.stop_propagation();
@@ -244,15 +352,14 @@ pub fn area(name: &'static str, f: &Entity<TextareaState>, cx: &Context<Panel>) 
 
 // Small line icons share a 24-unit grid and inherit the control's contrast.
 pub const QUEUE: &str = "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12";
+pub const SETTINGS: &str =
+    "M4 7h8m4 0h4M4 17h4m4 0h8M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M12 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0";
 pub const PLAY: &str = "M6 4l13 8L6 20z";
 pub const DOWN: &str = "M5 9l7 7 7-7";
 pub const UP: &str = "M5 15l7-7 7 7";
 pub const ANSWER: &str = "M4 4h16v12H10l-6 5z M9 8a3 3 0 0 1 6 0c0 2-3 2-3 3m0 2v.01";
 pub const ARROW: &str = "M3 12h17m-7-7 7 7-7 7";
 pub const STOP: &str = "M5 5l14 14M19 5 5 19";
-pub const ACTIVITY: &str = "M3 12h4l3-8 4 16 3-8h4";
-pub const SETTINGS: &str =
-    "M4 7h8m4 0h4M4 17h4m4 0h8M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M12 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0";
 pub const REFRESH: &str = "M20 4v6h-6M4 20v-6h6M5 9a8 8 0 0 1 14-2l1 3M4 14l1 3a8 8 0 0 0 14-2";
 pub const CLOCK: &str = "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2";
 pub const FOLDER: &str =
@@ -260,7 +367,6 @@ pub const FOLDER: &str =
 pub const CHECK: &str = "M4 12l5 5L20 6";
 pub const NEXT: &str = "M9 5l7 7-7 7";
 pub const BACK: &str = "M15 5l-7 7 7 7";
-pub const WAIT: &str = "M8 5v14M16 5v14";
 pub const ALERT: &str = "M12 7v6m0 4v.01M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0";
 pub const ADD: &str = "M12 5v14M5 12h14";
 pub const BRANCH: &str =
@@ -323,8 +429,11 @@ mod tests {
     fn the_two_focus_rings_cover_light_and_dark_materials() {
         use Finish::*;
         assert!(contrast(FOCUS, WHITE) >= 3.);
+        assert!(contrast(FIELD, WHITE) >= 3.);
+        assert!(contrast(FOCUS, PAPER) >= 3.);
+        assert!(contrast(WHITE, NIGHT) >= 3.);
         for finish in [Cream, Honey, Sage, Clay, Active, Tab, Joined] {
-            let [_, face, foot, _, _] = finish.colors();
+            let [face, foot, _, _] = finish.colors();
             for color in [face, foot] {
                 let ratio = contrast(FOCUS, color).max(contrast(WHITE, color));
                 assert!(ratio >= 3., "focus ring on {color:06x}: {ratio}");
@@ -336,7 +445,7 @@ mod tests {
     fn contrast_across_the_entire_button_travel() {
         use Finish::*;
         for material in [Cream, Honey, Sage, Clay, Active, Tab, Joined] {
-            let [_, face, foot, _, ink] = material.colors();
+            let [face, foot, _, ink] = material.colors();
             for color in [face, foot] {
                 let ratio = contrast(ink, color);
                 assert!(ratio >= 4.5, "{ink:06x} on {color:06x}: {ratio}");
@@ -347,6 +456,8 @@ mod tests {
     #[test]
     fn labels_stay_legible_on_brick_faces() {
         for (ink, face) in [
+            (INK, WHITE),
+            (WHITE, INK),
             (WHITE, BLUE),
             (WHITE, BLUE_EDGE),
             (INK, ACCENT),
