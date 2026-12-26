@@ -194,7 +194,6 @@ impl Phase {
         match self {
             Self::Integration => "Check combined base",
             Self::Check => "Full check",
-            Self::Review => "Codex review",
             phase => phase.label(),
         }
     }
@@ -206,7 +205,7 @@ impl Phase {
             self.step_label()
         };
         match provider {
-            Some(p) if probing || self != Phase::Review => format!("{} · {step}", p.label()),
+            Some(p) => format!("{} · {step}", p.label()),
             _ => step.to_owned(),
         }
     }
@@ -360,14 +359,6 @@ impl Task {
     pub fn provider(&self) -> Option<Provider> {
         self.role().map(|role| role.provider)
     }
-    // Avoid creating idle worktrees when an implementer is known to be unavailable.
-    pub(crate) fn required_provider(&self) -> Option<Provider> {
-        if self.phase == Phase::Prepare {
-            Some(self.implementer)
-        } else {
-            self.provider()
-        }
-    }
 
     pub fn branch(&self) -> String {
         format!("shiftkiln/task-{}", self.id)
@@ -382,6 +373,16 @@ pub struct Active {
     pub probing: bool,
     #[serde(default)]
     pub deadline_at: Option<i64>,
+}
+
+impl Active {
+    pub(crate) fn step_label(&self) -> &'static str {
+        if self.probing {
+            "Checking usage"
+        } else {
+            self.phase.step_label()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,6 +486,9 @@ pub struct State {
     pub agents: crate::AgentSettings,
     #[serde(default)]
     pub foreman: crate::Foreman,
+    /// Owner permission for pending independent reviews, including existing work.
+    #[serde(default)]
+    pub claude_review_fallback: bool,
     // Keep Codex's original on-disk field names when upgrading a v1 queue.
     #[serde(flatten)]
     pub codex: Quota,
@@ -510,6 +514,7 @@ impl Default for State {
             schedule: None,
             implementer: Provider::Codex,
             agents: Default::default(),
+            claude_review_fallback: false,
             foreman: Default::default(),
             codex: Quota::default(),
             claude: Quota::default(),
@@ -572,6 +577,7 @@ pub struct Preferences {
     pub implementer: Provider,
     pub agents: crate::AgentSettings,
     pub foreman: crate::Foreman,
+    pub claude_review_fallback: bool,
     pub codex_limit: u8,
     pub claude_limit: u8,
     pub schedule: Option<Schedule>,
@@ -584,6 +590,7 @@ impl State {
             implementer: self.implementer,
             agents: self.agents,
             foreman: self.foreman,
+            claude_review_fallback: self.claude_review_fallback,
             codex_limit: self.codex.limit,
             claude_limit: self.claude.limit,
             schedule: self.schedule.clone(),
@@ -604,7 +611,8 @@ impl State {
     }
 
     pub fn uses_claude(&self) -> bool {
-        self.implementer == Provider::Claude
+        self.claude_review_fallback
+            || self.implementer == Provider::Claude
             || self.tasks.iter().any(|t| {
                 t.implementer == Provider::Claude
                     && matches!(t.status, Status::Queued | Status::Held)
@@ -685,12 +693,70 @@ impl State {
         task.status == Status::Queued && self.dependency_wait(task).is_none()
     }
 
+    /// Route only a pending, independent review. A failed probe, a busy slot
+    /// or a previous verdict is never permission to use another account.
+    /// Keep an admitted session pinned even if the owner changes this setting.
+    pub fn reviewer_for(&self, task: &Task, at: i64) -> Option<Provider> {
+        if task.phase != Phase::Review || task.status != Status::Queued || self.is_active(task.id) {
+            return task.reviewer();
+        }
+        if self.claude_review_fallback
+            && task.benchmark.is_none()
+            && !task.verification.requires_codex
+            && self.codex.recheck.is_none()
+            && let Gate::Wait(codex_reset, _) = self.codex.gate(at)
+        {
+            match self.claude.gate(at) {
+                Gate::Ready => return Some(Provider::Claude),
+                Gate::Wait(end, _) if end < codex_reset => return Some(Provider::Claude),
+                _ => {}
+            }
+        }
+        Some(Provider::Codex)
+    }
+
+    pub fn role_summary(&self, task: &Task, at: i64) -> String {
+        let role = task.implementer.label();
+        let plan = if task.agents.research {
+            format!("{} research · ", task.implementer.light_model())
+        } else {
+            String::new()
+        };
+        let review = if self.claude_review_fallback
+            && task.benchmark.is_none()
+            && task.review_path() == crate::ReviewMode::Independent
+            && !task.verification.reviewed
+            && task.phase != Phase::Review
+        {
+            "Independent review by Codex or Claude"
+        } else {
+            task.review_label_for(self.reviewer_for(task, at))
+        };
+        format!("{plan}{role} implements · {review}")
+    }
+
+    pub fn provider_for(&self, task: &Task, at: i64) -> Option<Provider> {
+        if task.phase == Phase::Review {
+            self.reviewer_for(task, at)
+        } else {
+            task.provider()
+        }
+    }
+
+    pub(crate) fn required_provider(&self, task: &Task, at: i64) -> Option<Provider> {
+        if task.phase == Phase::Prepare {
+            Some(task.implementer)
+        } else {
+            self.provider_for(task, at)
+        }
+    }
+
     /// A pause or unfinished dependency is distinct from a provider wait.
     pub fn waiting_on(&self, task: &Task, at: i64) -> Option<Provider> {
         if self.is_active(task.id) || !self.eligible(task) {
             return None;
         }
-        let provider = task.required_provider()?;
+        let provider = self.required_provider(task, at)?;
         (!matches!(self.quota(provider).gate(at), Gate::Ready)).then_some(provider)
     }
 
@@ -700,8 +766,8 @@ impl State {
         let mut waiting = None;
         let mut earliest = i64::MAX;
         for task in self.tasks.iter().filter(|t| self.eligible(t)) {
-            let gate = task
-                .required_provider()
+            let gate = self
+                .required_provider(task, at)
                 .map_or(Gate::Ready, |p| self.quota(p).gate(at));
             match gate {
                 Gate::Ready => return Some((task, gate)),
@@ -720,6 +786,9 @@ impl State {
     }
     pub fn active_for(&self, id: u64) -> Option<&Active> {
         self.running().find(|a| a.id == id)
+    }
+    pub(crate) fn task_mut(&mut self, id: u64) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
     }
     pub fn is_active(&self, id: u64) -> bool {
         self.active_for(id).is_some()
@@ -772,7 +841,10 @@ impl State {
         let busy = self.task(active.id).ok()?;
         let ready =
             |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
-        let compatible = |other: &&Task| busy.conflict(other).is_none();
+        let compatible = |other: &&Task| {
+            busy.conflict(other, self.required_provider(other, at))
+                .is_none()
+        };
         // Even a conflicting ready draft prevents opening a third worktree.
         let mut candidates = self.tasks.iter().filter(ready);
         let mut prepared = candidates
@@ -797,8 +869,8 @@ impl State {
             self.task(a.id).ok().and_then(Task::provider)
         } else {
             next.as_ref().and_then(|(task, gate)| match gate {
-                Gate::Ready => task.provider(),
-                _ => task.required_provider(),
+                Gate::Ready => self.provider_for(task, at),
+                _ => self.required_provider(task, at),
             })
         };
         let report = |mode, reason: String, next_at| Overview {
@@ -822,14 +894,13 @@ impl State {
                 );
             }
             if let Some(b) = &self.second {
-                let step = |a: &Active| {
-                    if a.probing {
-                        "Checking usage"
-                    } else {
-                        a.phase.step_label()
-                    }
-                };
-                let work = format!("#{} {} · #{} {}", a.id, step(a), b.id, step(b));
+                let work = format!(
+                    "#{} {} · #{} {}",
+                    a.id,
+                    a.step_label(),
+                    b.id,
+                    b.step_label()
+                );
                 return report(
                     if self.paused {
                         Mode::Pausing
@@ -876,7 +947,6 @@ impl State {
             if let Some((id, _)) = self
                 .tasks
                 .iter()
-                .filter(|t| t.status == Status::Queued)
                 .filter_map(|t| self.dependency_wait(t))
                 .find(|(_, why)| *why == "integration")
             {
@@ -889,7 +959,6 @@ impl State {
             if let Some((id, _)) = self
                 .tasks
                 .iter()
-                .filter(|t| t.status == Status::Queued)
                 .filter_map(|t| self.dependency_wait(t))
                 .find(|(_, why)| *why == "approval")
             {

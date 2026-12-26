@@ -65,6 +65,11 @@ impl Worker {
                 "Recovered the approved commit.".into()
             } else {
                 task.status = Status::Held;
+                if matches!(task.phase, Phase::QuickCheck | Phase::Check) {
+                    // Without a receipt, a retry would restore a spent repair.
+                    // The real duration is unknown.
+                    task.checked("", 0, None);
+                }
                 if task.phase == Phase::Prepare && self.store.worktree(task.id).exists() {
                     "Preparation was interrupted. Inspect the existing directory, then cancel and queue a new task.".into()
                 } else {
@@ -180,8 +185,13 @@ impl Worker {
         // Recheck eligibility under the same lock as cancel, pause, and
         // schedule changes. Never hold this lock while running a subprocess.
         self.store.update(|s| {
-            if !can_start(s, id, stop, until) {
+            if !can_start(s, id, stop, until, None) {
                 return Ok(None);
+            }
+            let candidate = s.task(id)?;
+            if candidate.phase == Phase::Review {
+                let chosen = s.reviewer_for(candidate, now());
+                task_mut(s, id)?.verification.reviewer = chosen;
             }
             let t = s.task(id)?.clone();
             let parent = t
@@ -239,6 +249,21 @@ impl Worker {
             _ => Ok(()),
         });
         let provider = task.provider();
+        let mut review_diff = None;
+        if phase == Phase::Review && provider == Some(Provider::Claude) && preflight.is_ok() {
+            review_diff = worktree::review_diff(&worktree, &task.base, &task.tree).unwrap_or(None);
+            if review_diff.is_none() {
+                return self.store.update(|s| {
+                    s.release(id)?;
+                    let t = task_mut(s, id)?;
+                    t.verification.requires_codex = true;
+                    t.verification.reviewer = None;
+                    t.note = "Waiting for Codex. Claude needs a complete text diff up to 256 KiB."
+                        .into();
+                    Ok(())
+                });
+            }
+        }
         let budget = if preflight.is_ok()
             && let Some(p) = provider
         {
@@ -252,8 +277,15 @@ impl Worker {
         let start = Instant::now();
         let admitted = provider.filter(|_| budget.is_some());
         let mut tokens = None;
-        let outcome =
-            preflight.and_then(|_| self.execute(&mut task, parent.as_deref(), budget, &mut tokens));
+        let outcome = preflight.and_then(|_| {
+            self.execute(
+                &mut task,
+                parent.as_deref(),
+                budget,
+                &mut tokens,
+                review_diff.as_deref(),
+            )
+        });
         let elapsed = start.elapsed();
         if phase == Phase::Implement && matches!(outcome, Ok(Change::Next(..))) {
             task.verification.implementation_ms = Some(elapsed.as_millis() as u64);
@@ -324,16 +356,16 @@ impl Worker {
         // A manual measurement can finish between claiming a task and
         // acquiring this lock. Respect its result before issuing another probe.
         let mut current = self.store.read()?;
-        current.release(id)?;
-        if !can_start(&current, id, stop, until) {
+        release_probe(&mut current, id)?;
+        if !can_start(&current, id, stop, until, Some(provider)) {
             return self.store.update(|s| {
-                s.release(id)?;
+                release_probe(s, id)?;
                 Ok(None)
             });
         }
         let probe = provider.probe();
         self.store.update(|s| {
-            s.release(id)?;
+            release_probe(s, id)?;
             let at = now();
             let quota = s.quota_mut(provider);
             match probe {
@@ -357,10 +389,13 @@ impl Worker {
                     return Ok(None);
                 }
             }
-            if !can_start(s, id, stop, until) {
+            if !can_start(s, id, stop, until, Some(provider)) {
                 return Ok(None);
             }
             let phase = s.task(id)?.phase;
+            if phase == Phase::Review {
+                task_mut(s, id)?.verification.reviewer = Some(provider);
+            }
             let budget = Budget::start(phase);
             s.claim(Active {
                 id,
@@ -379,10 +414,11 @@ impl Worker {
         parent: Option<&str>,
         budget: Option<Budget>,
         tokens: &mut Option<Tokens>,
+        review_diff: Option<&str>,
     ) -> Result<Change> {
         let dir = self.store.worktree(t.id);
         let run = |task: &Task| -> Result<Reply> {
-            let response = harness::run(task, &dir, budget)?;
+            let response = harness::run(task, &dir, budget, review_diff)?;
             *tokens = response.tokens;
             Ok(response.reply)
         };
@@ -495,6 +531,7 @@ impl Worker {
                     "Files changed during the check. Inspect the worktree and retry with a note.",
                 );
                 t.checked(
+                    &cmd,
                     started.elapsed().as_millis() as u64,
                     outcome.as_ref().ok().filter(|_| unchanged.is_ok()),
                 );
@@ -558,6 +595,7 @@ impl Worker {
                         t.review = report(&summary);
                         ensure!(!t.review.is_empty(), "Missing review verdict");
                         t.verification.reviewed = true;
+                        let reviewer = t.provider().context("Missing reviewer")?.label();
                         Ok(Change::Next(
                             if t.review_first() {
                                 Phase::Check
@@ -565,9 +603,11 @@ impl Worker {
                                 Phase::Commit
                             },
                             if t.review_first() {
-                                "Codex approved the staged diff. Full verification pending.".into()
+                                format!(
+                                    "{reviewer} approved the staged diff. Full verification pending."
+                                )
                             } else {
-                                format!("{} read-only review approved.", harness::REVIEWER.label())
+                                format!("{reviewer} read-only review approved.")
                             },
                         ))
                     }
@@ -585,11 +625,33 @@ impl Worker {
     }
 }
 
-fn can_start(state: &State, id: u64, stop: &AtomicBool, until: Option<i64>) -> bool {
+// An admission probe reserves a provider slot but produces no review.
+// Re-evaluate the owner policy before pinning the reviewer to the real call.
+fn release_probe(state: &mut State, id: u64) -> Result<()> {
+    state.release(id)?;
+    let task = task_mut(state, id)?;
+    if task.phase == Phase::Review {
+        task.verification.reviewer = None;
+    }
+    Ok(())
+}
+
+fn can_start(
+    state: &State,
+    id: u64,
+    stop: &AtomicBool,
+    until: Option<i64>,
+    claimed: Option<Provider>,
+) -> bool {
     let at = now();
     !stop.load(Ordering::Acquire)
         && until.is_none_or(|end| at < end)
         && state.next_step(at) == Some(id)
+        && claimed.is_none_or(|provider| {
+            state
+                .task(id)
+                .is_ok_and(|t| state.provider_for(t, at) == Some(provider))
+        })
 }
 
 fn defer_stale(quota: &mut Quota, provider: Provider, at: i64) {
@@ -663,6 +725,7 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
             task.interrupted = false;
             task.review.clear();
             task.verification.reviewed = false;
+            task.verification.reviewer = None;
             task.verification.self_reviewed = false;
             task.verification.risk = None;
             task.verification.handoff = false;
@@ -688,6 +751,9 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
             )
         }
         Ok(Change::Limited) => {
+            if task.phase == Phase::Review {
+                task.verification.reviewer = None;
+            }
             task.interrupted = true;
             (
                 StepOutcome::Limited,
@@ -702,10 +768,7 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
 }
 
 fn task_mut(s: &mut State, id: u64) -> Result<&mut Task> {
-    s.tasks
-        .iter_mut()
-        .find(|t| t.id == id)
-        .context("Task missing from queue")
+    s.task_mut(id).context("Task missing from queue")
 }
 
 fn clean(text: &str, limit: usize) -> String {

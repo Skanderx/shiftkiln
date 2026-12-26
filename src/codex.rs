@@ -8,7 +8,6 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -239,11 +238,6 @@ fn meters(report: &Value, plan: &str, now: i64) -> Result<Vec<Meter>> {
     Ok(readings)
 }
 
-const REVIEW_SCHEMA: &str = r#"{
-    "type":"object", "additionalProperties":false, "required":["verdict","summary"],
-    "properties":{"verdict":{"type":"string","enum":["approve","revise","blocked"]},"summary":{"type":"string"}}
-}"#;
-
 /// Dispatch one stage after the worker has checked a fresh `probe()` result.
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
     run(dir, turn, Operation::Implement)
@@ -314,7 +308,7 @@ fn run(dir: &Path, turn: Turn, operation: Operation) -> Result<Response> {
         .then(tempfile::NamedTempFile::new)
         .transpose()?;
     if let Some(file) = &mut schema {
-        file.write_all(REVIEW_SCHEMA.as_bytes())?;
+        file.write_all(crate::provider::REVIEW_SCHEMA.as_bytes())?;
         cmd.arg("--output-schema").arg(file.path());
     }
     cmd.arg("-");
@@ -362,13 +356,13 @@ fn result(events: impl Iterator<Item = Result<Value>>, operation: Operation) -> 
         match event["type"].as_str() {
             Some("thread.started") if !started => {}
             Some("turn.started") if !started => started = true,
-            Some("error") if hard_limit(&event) => {
-                return Ok(Response {
-                    reply: Reply::Limited,
-                    tokens: None,
-                });
-            }
-            Some("turn.failed") if hard_limit(&event["error"]) => {
+            Some(kind @ ("error" | "turn.failed"))
+                if hard_limit(if kind == "error" {
+                    &event
+                } else {
+                    &event["error"]
+                }) =>
+            {
                 return Ok(Response {
                     reply: Reply::Limited,
                     tokens: None,
@@ -427,21 +421,7 @@ fn answer_for(text: String, review: bool) -> Result<Reply> {
     if !review {
         return Ok(Reply::implementation(text));
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Verdict {
-        verdict: String,
-        summary: String,
-    }
-    let verdict: Verdict =
-        serde_json::from_str(&text).map_err(|_| anyhow!("Invalid Codex review"))?;
-    ensure!(!verdict.summary.trim().is_empty(), "Empty Codex review");
-    match verdict.verdict.as_str() {
-        "approve" => Ok(Reply::Approved(verdict.summary)),
-        "revise" => Ok(Reply::Revise(verdict.summary)),
-        "blocked" => Ok(Reply::Blocked(verdict.summary)),
-        _ => bail!("Invalid Codex verdict"),
-    }
+    Reply::review(&text, Provider::Codex)
 }
 
 fn messages(reader: impl Read, max: u64) -> impl Iterator<Item = Result<Value>> {

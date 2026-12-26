@@ -64,6 +64,50 @@ fn read(dir: &Path, args: &[&str]) -> Result<String> {
     output(git(dir).args(args))
 }
 
+/// Claude has no shell. Send the exact checked tree against its immutable
+/// base on stdin. An incomplete, binary or oversized patch stays with Codex.
+pub(crate) fn review_diff(dir: &Path, base: &str, tree: &str) -> Result<Option<String>> {
+    use std::process::Stdio;
+    const MAX: u64 = 256 * 1024;
+    oid(base)?;
+    oid(tree)?;
+    let mut child = git(dir)
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+            tree,
+            "--",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .context("Missing Git output")?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes);
+    let success = child.wait()?.success();
+    if read? as u64 > MAX {
+        return Ok(None);
+    }
+    ensure!(success, "Could not read the checked diff for review");
+    Ok(String::from_utf8(bytes).ok().filter(|s| {
+        !s.trim().is_empty()
+            && !s.contains('\0')
+            && !s.lines().any(|line| line.starts_with("Binary files "))
+    }))
+}
+
 fn oid(value: &str) -> Result<()> {
     ensure!(
         matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()),

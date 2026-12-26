@@ -1,14 +1,11 @@
-use super::emit;
+use super::{emit, read_stdin};
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
 use shiftkiln::{
     Store,
     memory::{Hit, Record, SOURCE_BYTES},
 };
-use std::{
-    io::{self, Read},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 #[derive(Args)]
 pub struct Sources {
@@ -61,12 +58,11 @@ fn body(value: String, max: usize) -> Result<String> {
     if value != "-" {
         return Ok(value);
     }
-    let mut text = String::new();
-    io::stdin()
-        .take((max + 1) as u64)
-        .read_to_string(&mut text)?;
-    ensure!(text.len() <= max, "Text exceeds {max} bytes");
-    Ok(text)
+    read_stdin(max, &format!("Text exceeds {max} bytes"))
+}
+
+fn print_saved(json: bool, hit: &Hit) -> Result<()> {
+    emit(json, hit, format!("Saved #{}  {}", hit.id, hit.title))
 }
 
 fn print_hits(json: bool, hits: Vec<Hit>) -> Result<()> {
@@ -138,19 +134,11 @@ impl Sources {
                 text,
             } => {
                 let entry = memory.add(&title, &body(text, SOURCE_BYTES)?, &source)?;
-                emit(
-                    json,
-                    &entry.hit,
-                    format!("Saved #{}  {}", entry.hit.id, entry.hit.title),
-                )
+                print_saved(json, &entry.hit)
             }
             SourceAction::Capture { task } => {
                 let entry = memory.capture(store.read()?.task(task)?)?;
-                emit(
-                    json,
-                    &entry.hit,
-                    format!("Saved #{}  {}", entry.hit.id, entry.hit.title),
-                )
+                print_saved(json, &entry.hit)
             }
             SourceAction::List(page) => {
                 print_hits(json, memory.search("", page.limit, page.offset)?)

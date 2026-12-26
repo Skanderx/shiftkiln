@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Test the native view without loading the queue or calling a provider.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test "$(uname -s)" = Darwin
+dir="$(mktemp -d)"
+trap 'rm -f "$dir/preview"; rmdir "$dir"' EXIT
+xcrun clang -fobjc-arc -framework AppKit -framework WebKit \
+    tests/preview_macos.m src/desktop/preview/view.m -o "$dir/preview"
+"$dir/preview"

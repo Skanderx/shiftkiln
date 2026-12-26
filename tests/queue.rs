@@ -6,7 +6,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -119,6 +119,15 @@ grep -q green example.txt
             .arg("--json")
             .args(args);
         p
+    }
+    fn spawn(&self, args: &[&str]) -> Child {
+        let mut cmd = self.cmd(args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.spawn().unwrap()
+    }
+    /// Errors stay visible in the test output.
+    fn spawn_stdout(&self, args: &[&str]) -> Child {
+        self.cmd(args).stdout(Stdio::piped()).spawn().unwrap()
     }
     fn ok(&self, args: &[&str]) -> Value {
         parse(self.cmd(args).output().unwrap())
@@ -255,10 +264,7 @@ fn recovers_after_reset_and_skips_completed_checks() {
     f.once();
     assert_eq!(f.calls(), calls);
     // Move only the recorded clock past reset to avoid a real five-hour wait.
-    let path = f.home.join("queue.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["usage"]["windows"][0]["resets_at"] = (now() - 1).into();
-    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    f.edit_state(|s| s["usage"]["windows"][0]["resets_at"] = (now() - 1).into());
     f.set("used", "2");
     assert_eq!(f.once()["task"]["status"], "done");
     assert_eq!(f.calls(), format!("{calls}usage\nreview\nfull\n"));
@@ -301,7 +307,14 @@ fn persistent_failures_stop_and_independent_tasks_continue() {
 
 #[test]
 fn no_false_positive_for_empty_changes_failed_turns_or_bad_reviews() {
-    for mode in ["noop", "crash", "malformed", "revise", "review_edit"] {
+    for mode in [
+        "noop",
+        "crash",
+        "malformed",
+        "array_review",
+        "revise",
+        "review_edit",
+    ] {
         let f = Fixture::new();
         f.ready(mode);
         let t = f.once();
@@ -337,12 +350,7 @@ fn manual_pause_during_probe_or_model_and_exclusive_worker_lease() {
         f.ready("ok");
         f.set("wait", "1");
         f.set("pause_at", step);
-        let child = f
-            .cmd(&["run", "--once"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = f.spawn(&["run", "--once"]);
         f.until(|| f.calls().contains(step));
         f.bad(&["run", "--once"]);
         f.bad(&["cancel", "1"]);
@@ -364,13 +372,7 @@ fn manual_pause_during_probe_or_model_and_exclusive_worker_lease() {
 fn concurrent_agents_cannot_duplicate_a_key_or_lose_items() {
     let f = Fixture::new();
     let children: Vec<_> = (0..12)
-        .map(|i| {
-            f.cmd(&["add", "fixture task", "--key", &format!("key{}", i % 4)])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
+        .map(|i| f.spawn(&["add", "fixture task", "--key", &format!("key{}", i % 4)]))
         .collect();
     for c in children {
         parse(c.wait_with_output().unwrap());
@@ -382,7 +384,7 @@ fn concurrent_agents_cannot_duplicate_a_key_or_lose_items() {
     assert_eq!(f.calls(), "");
 }
 
-fn terminate(child: std::process::Child) {
+fn terminate(child: Child) {
     // SAFETY: the fixture owns the child. Its ID cannot be reused before wait.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     parse(child.wait_with_output().unwrap());
@@ -394,12 +396,7 @@ fn shutdown_during_a_usage_probe_never_starts_a_turn() {
     f.ready("ok");
     f.set("wait", "1");
     f.set("pause_at", "usage");
-    let child = f
-        .cmd(&["run", "--once"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = f.spawn(&["run", "--once"]);
     f.until(|| f.calls().contains("usage"));
     // SAFETY: the child is owned here and its usage check is waiting.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -418,12 +415,7 @@ fn sleeping_worker_remeasures_at_reset_and_finishes_without_input() {
     f.set("used", "85");
     let reset = now() + 5;
     f.set("reset", &reset.to_string());
-    let child = f
-        .cmd(&["run"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = f.spawn(&["run"]);
     let store = Store::open(Some(f.home.clone())).unwrap();
     f.until(|| store.read().unwrap().overview(true, now()).mode == shiftkiln::Mode::Limited);
     assert_eq!(f.ok(&["status"])["worker"]["next_at"], reset);
@@ -540,6 +532,28 @@ fn merge_separate_settings_edits_and_reject_overwriting_a_changed_field() {
     stale.schedule = None;
     assert!(store.configure(&stale, change).is_err());
     assert_eq!(store.read().unwrap().preferences(), current);
+}
+
+#[test]
+fn a_saved_task_is_reported_even_when_worker_status_is_unavailable() {
+    let f = Fixture::new();
+    // Status probes refuse to follow links, so this makes every probe fail.
+    let lock = f.home.join("worker.lock");
+    let _ = fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.home.join("missing"), &lock).unwrap();
+    f.bad(&["status"]);
+    assert_eq!(f.ok(&["add", "fixture task"])["id"], 1);
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_shiftkiln"));
+    let out = plain
+        .current_dir(&f.repo)
+        .env("SHIFTKILN_HOME", &f.home)
+        .args(["add", "second fixture task"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("#2 ") && text.contains("Worker status unavailable"));
+    assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -966,7 +980,7 @@ fn unknown_claude_resets_require_intervention_and_never_fall_back() {
 
 #[test]
 fn claude_does_not_pass_incomplete_denied_or_corrupt_work_to_review() {
-    for mode in ["malformed", "incomplete", "denied"] {
+    for mode in ["malformed", "incomplete", "tool_use", "denied"] {
         let f = Fixture::new();
         f.ok(&["implementer", "claude"]);
         f.set("claude_mode", mode);
@@ -985,11 +999,7 @@ fn pausing_during_claude_preflight_does_not_start_implementation() {
     f.set("claude_mode", "slow_usage");
     f.set("wait", "true");
     f.ready("ok");
-    let worker = f
-        .cmd(&["run", "--once"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn_stdout(&["run", "--once"]);
     f.until(|| f.calls().contains("claude-usage"));
     assert_eq!(f.ok(&["status"])["worker"]["provider"], "claude");
     f.ok(&["pause"]);
@@ -1006,11 +1016,7 @@ fn a_slow_preflight_excludes_same_provider_refreshes_but_never_blocks_pause_or_c
     f.set("claude_mode", "slow_usage");
     f.set("wait", "true");
     f.ready("ok");
-    let worker = f
-        .cmd(&["run", "--once"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn_stdout(&["run", "--once"]);
     f.until(|| f.calls().contains("claude-usage"));
     f.set("claude_mode", "ok");
     f.set("claude_used", "97");
@@ -1035,19 +1041,11 @@ fn a_manual_high_reading_finishes_before_a_new_preflight_can_start() {
     f.set("claude_used", "93");
     f.set("wait", "true");
     f.ready("ok");
-    let manual = f
-        .cmd(&["usage", "--provider", "claude"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let manual = f.spawn_stdout(&["usage", "--provider", "claude"]);
     f.until(|| f.bin.join("sampled").exists());
     f.set("claude_mode", "ok");
     f.set("claude_used", "8");
-    let worker = f
-        .cmd(&["run", "--once"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn_stdout(&["run", "--once"]);
     f.until(|| f.ok(&["status"])["active"]["probing"] == true || f.calls().contains("implement"));
     f.clear_wait();
     parse(manual.wait_with_output().unwrap());
@@ -1299,11 +1297,7 @@ fn implementation_and_review_can_see_their_actual_deadlines_and_only_relevant_co
     f.set("wait", "true");
     f.ok(&["implementer", "claude"]);
     f.ready("ok");
-    let worker = f
-        .cmd(&["run", "--once"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn_stdout(&["run", "--once"]);
     f.until(|| f.bin.join("claude-implementation.txt").exists());
     let active = f.ok(&["status"])["active"].clone();
     f.clear_wait();
@@ -1701,7 +1695,6 @@ echo 'private launch output'
 #[test]
 fn human_review_tracks_steps_independently_and_copies_a_saved_guide() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.set("capture", "yes");
     let one = "Open the list → all rows are visible";
     let two = "Type 42 → row 42 appears";
@@ -1802,7 +1795,6 @@ fn human_review_uses_plain_text_suggestions_and_falls_back_to_criteria() {
 #[test]
 fn a_private_fix_draft_becomes_one_reviewed_follow_up_only_on_confirmation() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.set("capture", "yes");
     f.ok(&[
         "add",
@@ -1889,12 +1881,7 @@ fn a_private_fix_draft_becomes_one_reviewed_follow_up_only_on_confirmation() {
     assert_eq!(f.calls(), before);
     f.ok(&["implementer", "codex"]);
     let confirm = ["review", "1", "queue-fix", &rev];
-    let a = f
-        .cmd(&confirm)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let a = f.spawn(&confirm);
     let b = f.cmd(&confirm).output().unwrap();
     let a = a.wait_with_output().unwrap();
     assert_ne!(a.status.success(), b.status.success());
@@ -2001,12 +1988,7 @@ exec sleep 40
         .set_launcher(&f.repo, None, Some("serve-preview"))
         .unwrap();
     let trial = store.trial(&store.read().unwrap(), 1).unwrap();
-    let child = f
-        .cmd(&["try", "1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = f.spawn(&["try", "1"]);
     f.until(|| trial.output.join("started").is_file());
     let other = f.cmd(&["try", "1"]).output().unwrap();
     assert!(
@@ -2166,12 +2148,7 @@ while [ -e "$root/wait" ] && [ "$i" -lt 240 ]; do sleep .05; i=$((i+1)); done
 grep -q green example.txt
 "#,
     );
-    let worker = f
-        .cmd(&["run"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn(&["run"]);
     let store = Store::open(Some(f.home.clone())).unwrap();
     f.until(|| {
         f.calls().contains("check-quick-1")
@@ -2212,12 +2189,7 @@ fn parallel_provider_claims_are_visible_and_pause_drains_both() {
     f.set("wait", "1");
     f.set("pause_at", "implement");
     f.set("claude_mode", "wait");
-    let worker = f
-        .cmd(&["run"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn(&["run"]);
     f.until(|| f.calls().contains("implement"));
     assert_eq!(f.ok(&["status"])["parallel"], false);
     f.ok(&["parallel", "on"]);
@@ -2246,12 +2218,7 @@ fn cutoff_during_probe_persists_pause_before_model_admission() {
     f.ready("ok");
     f.set("wait", "1");
     f.set("pause_at", "usage");
-    let worker = f
-        .cmd(&["run", "--until", &(now() + 4).to_string()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn(&["run", "--until", &(now() + 4).to_string()]);
     f.until(|| f.calls().contains("usage"));
     f.until(|| f.ok(&["status"])["paused"] == true);
     f.clear_wait();
@@ -2321,12 +2288,7 @@ fn parallel_limit_at_admission_preserves_the_other_branch_and_its_provider() {
     f.set("wait", "1");
     f.set("pause_at", "implement");
     f.set("claude_used", "85");
-    let worker = f
-        .cmd(&["run"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let worker = f.spawn(&["run"]);
     let store = Store::open(Some(f.home.clone())).unwrap();
     f.until(|| {
         let s = store.read().unwrap();

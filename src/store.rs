@@ -126,6 +126,16 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
     Ok(state)
 }
 
+/// Nonblank and within the byte limit, with no control characters but
+/// line breaks and tabs.
+pub(crate) fn plain_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= max
+        && text
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+
 pub(crate) fn private_dir(dir: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -440,10 +450,7 @@ impl Store {
         let acceptance = acceptance.map(str::trim);
         if let Some(criteria) = acceptance {
             ensure!(
-                (1..=4096).contains(&criteria.len())
-                    && criteria
-                        .chars()
-                        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
+                plain_text(criteria, 4096),
                 "Use 1–4096 bytes of acceptance criteria, or omit the field"
             );
         }
@@ -461,11 +468,7 @@ impl Store {
             "Use a single-line title of 1–240 bytes"
         );
         ensure!(
-            !prompt.is_empty()
-                && prompt.len() <= 32_768
-                && prompt
-                    .chars()
-                    .all(|c| { !c.is_control() || matches!(c, '\n' | '\r' | '\t') }),
+            plain_text(prompt, 32_768),
             "Use a task description of 1–32768 bytes"
         );
         if let Some(k) = key {
@@ -669,11 +672,7 @@ impl Store {
                 s.integration_sources(id)? == commits && s.task(id)?.project.root == *repo,
                 "The prerequisites changed. Review the combined commit again."
             );
-            let task = s
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == id)
-                .context("Missing task")?;
+            let task = s.task_mut(id).context("Missing task")?;
             task.source_commit = Some(base.to_owned());
             task.integrated_commits = commits;
             task.updated_at = now();
@@ -739,6 +738,11 @@ impl Store {
             merge(&mut s.parallel, &original.parallel, edited.parallel)?;
             merge(&mut s.foreman, &original.foreman, edited.foreman)?;
             merge(
+                &mut s.claude_review_fallback,
+                &original.claude_review_fallback,
+                edited.claude_review_fallback,
+            )?;
+            merge(
                 &mut s.agents.review,
                 &original.agents.review,
                 edited.agents.review,
@@ -794,11 +798,7 @@ impl Store {
         ensure!(note.len() <= 4096, "Keep the retry note below 4096 bytes");
         self.update(|s| {
             ensure!(!s.is_active(id), "Wait for the current step to finish");
-            let t = s
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == id)
-                .context("No task with this ID")?;
+            let t = s.task_mut(id).context("No task with this ID")?;
             ensure!(t.status == Status::Held, "Only held tasks can be retried");
             // The same worktree is kept. A new instruction always goes through
             // implementation and fresh verification, never straight to commit.
@@ -850,11 +850,7 @@ impl Store {
                     && matches!(t.status, Status::Queued | Status::Held)),
                 "Cancel dependent tasks first"
             );
-            let t = s
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == id)
-                .context("No task with this ID")?;
+            let t = s.task_mut(id).context("No task with this ID")?;
             ensure!(
                 matches!(t.status, Status::Queued | Status::Held),
                 "Only queued or held tasks can be cancelled"

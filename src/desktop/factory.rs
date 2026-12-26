@@ -1,6 +1,6 @@
 //! Review files from the selected project, then explicitly enable a snapshot.
 //! The preview and replay actions share the CLI's validation and queue locks.
-use super::*;
+use super::{Act::Factory as action, *};
 use crate::{Factory, ReplayPlan, Task};
 use gpui::Div;
 
@@ -84,10 +84,6 @@ impl Page {
             preview: None,
         }
     }
-}
-
-fn action(a: FactoryAct) -> Act {
-    Act::Factory(a)
 }
 
 fn workflow_roles(route: &crate::Route, default: Provider) -> Div {

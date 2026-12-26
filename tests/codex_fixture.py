@@ -103,9 +103,15 @@ if role == "workspace-write":
             Path("README.md").chmod(0o755)
         elif mode == "binary_docs":
             Path("README.md").write_bytes(b"green\x00")
-    if mode == "wait_review":
+    if mode in ("wait_review", "large_review", "binary_review"):
+        if mode == "large_review":
+            Path("second.txt").write_text("unusually big patch\n" * 16000)
+        if mode == "binary_review":
+            Path("data.bin").write_bytes(b"green\x00red")
         (root / "used").write_text("85")
     answer = "BLOCKED\nChoose a platform." if mode == "blocked" else "Implemented the example"
+    if mode == "late_blocker":
+        answer = "**BLOCKED**\nQUESTION: Which row should be green?"
     if mode == "suggest":
         assert "TRY:" in prompt
         answer = "Implemented the example\nTRY: Select the green row → it stays highlighted\nTRY: touch should-never-run"
@@ -143,6 +149,8 @@ elif role == "read-only":
         answer = json.dumps({"verdict":"blocked","summary":"Missing a policy decision."})
     if mode == "malformed":
         answer = "approved"
+    if mode == "array_review":
+        answer = '["approve","ok"]'
 else:
     raise AssertionError("Unexpected permission mode")
 send({"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":answer}})

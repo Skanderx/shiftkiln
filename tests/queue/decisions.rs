@@ -162,6 +162,47 @@ exit 1
 }
 
 #[test]
+fn a_worker_crash_during_a_check_does_not_buy_a_second_repair() {
+    let f = Fixture::new();
+    host(
+        &f,
+        r#"
+if ! test -f "$here/failed-once"; then touch "$here/failed-once"; exit 1; fi
+if ! test -f "$here/hung"; then
+    touch "$here/hung"
+    n=0
+    while test -f "$here/wait" && test $n -lt 200; do sleep .05; n=$((n + 1)); done
+fi
+exit 1
+"#,
+    );
+    f.set("wait", "1");
+    f.ready("ok");
+    let mut worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.until(|| f.bin.join("hung").exists());
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    f.clear_wait();
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["phase"], "check");
+    assert_eq!(held["task"]["revised"], true);
+    let checks = f.ok(&["proof", "1"])["checks"].clone();
+    let last = checks.as_array().unwrap().last().unwrap();
+    assert_eq!(last["result"], "incomplete");
+    let calls = f.calls();
+    f.ok(&["retry", "1"]);
+    let rerun = f.once();
+    assert_eq!(rerun["task"]["status"], "held");
+    assert_eq!(rerun["task"]["attempts"], 2);
+    assert_eq!(f.calls(), format!("{calls}full\n"));
+}
+
+#[test]
 fn a_changed_full_failure_requires_fresh_approval_and_the_watchdog_does_not_retry() {
     let f = Fixture::new();
     host(
@@ -395,7 +436,6 @@ fn matching_diagnostics_require_a_real_failure_and_include_the_check_identity() 
 fn review_suggestions_can_never_accept_or_change_the_guide() {
     let f = Fixture::new();
     f.ok(&["add", "fixture task", "--step", "Try one press"]);
-    f.set("mode", "ok");
     f.ok(&["resume"]);
     f.once();
     f.edit_state(|s| {

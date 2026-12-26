@@ -5196,13 +5196,17 @@ name = "shiftkiln"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "base64",
  "blocking",
+ "cc",
  "clap",
  "gpui",
  "gpui-base",
  "gpui_platform",
+ "html5ever",
  "jiff 0.2.46",
  "libc",
+ "markup5ever_rcdom",
  "rusqlite",
  "serde",
  "serde-saphyr",

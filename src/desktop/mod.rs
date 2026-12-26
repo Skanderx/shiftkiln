@@ -10,6 +10,7 @@ mod inbox;
 mod ledger;
 mod memory;
 mod panels;
+mod preview;
 mod print;
 mod replies;
 mod review;
@@ -162,7 +163,6 @@ enum Act {
     Pick(Filter),
     Cancel(u64),
     Confirm(u64),
-    Keep,
     Retry(u64),
     CheckEdits(u64),
     RetryNote,
@@ -181,6 +181,9 @@ enum Act {
     Dependency,
     Parallel(bool),
     ReviewMode(ReviewMode),
+    ReviewFallback(bool),
+    ToggleDesign,
+    ResizeDesign,
     IncludeWorkflows(bool),
     Research(bool),
     TaskResearch(bool),
@@ -223,8 +226,6 @@ impl Form {
         use gpui::Focusable;
         [
             &self.title,
-            &self.question,
-            &self.lookup,
             &self.memory_title,
             &self.reference,
             &self.citations,
@@ -362,6 +363,7 @@ struct Panel {
     settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
     agents: AgentSettings,
+    claude_review_fallback: bool,
     task_research: Option<bool>,
     foreman: Foreman,
     asking: bool,
@@ -370,6 +372,7 @@ struct Panel {
     measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
     retry_note: bool,
+    comparison: Option<preview::Comparison>,
     preparing_checks: Option<u64>,
     error: Option<String>,
     notice: Option<String>,
@@ -433,6 +436,7 @@ impl Panel {
             settings_validation: None,
             implementer: Provider::Codex,
             agents: AgentSettings::default(),
+            claude_review_fallback: false,
             task_research: None,
             foreman: Foreman::Local,
             asking: false,
@@ -441,6 +445,7 @@ impl Panel {
             measurements: HashMap::new(),
             confirming: None,
             retry_note: false,
+            comparison: None,
             preparing_checks: None,
             error: None,
             notice: None,
@@ -673,21 +678,13 @@ impl Panel {
         let changed =
             self.modified() != self.stamp || self.online != self.store.online().unwrap_or(false);
         if changed {
-            let done = self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| t.status == Status::Done)
-                .count();
+            let done = |p: &Self| {
+                let tasks = p.state.tasks.iter();
+                tasks.filter(|t| t.status == Status::Done).count()
+            };
+            let before = done(self);
             self.read();
-            if self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| t.status == Status::Done)
-                .count()
-                != done
-            {
+            if done(self) != before {
                 self.scan_main(cx);
             }
         }
@@ -720,6 +717,7 @@ impl Panel {
                 old.implementer != self.implementer
                     || old.parallel != self.parallel
                     || old.agents != self.agents
+                    || old.claude_review_fallback != self.claude_review_fallback
                     || old.foreman != self.foreman
                     || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
                     || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
@@ -747,8 +745,7 @@ impl Panel {
 
     fn ask_discard(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) {
         self.pending = Some(cmd);
-        // An input or a list row has a persistent handle. A navigation
-        // button is rebuilt after the guard, so it cannot own restored focus.
+        // Inputs keep their handle. Buttons are rebuilt and cannot take focus back.
         self.return_focus = Some(
             self.form
                 .focused(w, cx)
@@ -904,6 +901,7 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.claude_review_fallback = self.state.claude_review_fallback;
                 self.agents = self.state.agents;
                 self.foreman = self.state.foreman;
                 self.settings_validation = None;
@@ -941,7 +939,12 @@ impl Panel {
             }
             Screen::Detail(id) => {
                 self.form.retry.update(cx, |s, cx| s.set_value("", w, cx));
-                if self.state.task(id).is_ok_and(|t| t.needs_input()) {
+                if self.state.task(id).is_ok_and(|t| {
+                    t.needs_input()
+                        && preview::question(t)
+                            .and_then(crate::design::split)
+                            .is_none()
+                }) {
                     self.form.retry.update(cx, |s, cx| s.focus(w, cx));
                 }
             }
@@ -1023,7 +1026,7 @@ impl Panel {
                 };
                 self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
-                self.notice = Some("Settings saved. Queued tasks keep their agent choices.".into());
+                self.notice = Some("Settings saved.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
@@ -1318,7 +1321,6 @@ impl Panel {
                     }
                 } else if self.screen != screen {
                     // Selecting a sibling in the list is a new inspection.
-                    // Only following a prerequisite pushes a detail page.
                     self.history.truncate(1);
                     self.enter(screen, w, cx);
                 }
@@ -1371,6 +1373,16 @@ impl Panel {
             Act::TaskResearch(enabled) => self.task_research = Some(enabled),
             Act::IncludeWorkflows(enabled) => self.agents.include_workflows = enabled,
             Act::ReviewMode(mode) => self.agents.review = mode,
+            Act::ReviewFallback(on) => self.claude_review_fallback = on,
+            Act::ToggleDesign | Act::ResizeDesign => {
+                if let Some(preview) = &mut self.comparison {
+                    if matches!(cmd, Act::ToggleDesign) {
+                        preview.open = !preview.open;
+                    } else {
+                        preview.large = !preview.large;
+                    }
+                }
+            }
             Act::Foreman(mode) => self.foreman = mode,
             Act::AskForeman(provider) => self.ask_foreman(provider, w, cx)?,
             Act::CopyBrief => {
@@ -1440,9 +1452,7 @@ impl Panel {
             Act::Hours(custom) => self.custom = custom,
             Act::ShareHints(value) => self.share_hints = value,
             Act::Pick(filter) => {
-                if self.screen != Screen::Queue {
-                    self.go(Screen::Queue, w, cx);
-                }
+                self.go(Screen::Queue, w, cx);
                 self.filter = filter;
                 self.inbox.later = false;
                 if filter != Filter::Current && self.live {
@@ -1453,10 +1463,6 @@ impl Panel {
             Act::Cancel(id) => {
                 self.confirming = Some(id);
                 w.focus(&self.keep_focus, cx);
-            }
-            Act::Keep => {
-                self.confirming = None;
-                w.focus(&self.focus, cx);
             }
             Act::Confirm(id) if self.confirming == Some(id) => {
                 self.store.cancel(id)?;

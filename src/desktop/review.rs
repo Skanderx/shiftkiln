@@ -1,12 +1,8 @@
 //! Review is part of the finished task, directly above its technical history.
-use super::*;
+use super::{Act::Review as action, *};
 use crate::{FixPreview, HumanStatus, Screenshot, Task};
 use ReviewAct::*;
 use gpui::{Div, Role};
-
-fn action(a: ReviewAct) -> Act {
-    Act::Review(a)
-}
 
 fn number(n: usize, checked: bool, ink: u32) -> Div {
     row()
@@ -365,9 +361,7 @@ impl Panel {
             match t.human.status() {
                 HumanStatus::Pending if t.human.passed.is_empty() => "Ready to try",
                 HumanStatus::Pending => "Review in progress",
-                HumanStatus::Accepted => "Accepted",
-                HumanStatus::Draft => "Fix drafted",
-                HumanStatus::ChangesRequested => "Fix requested",
+                status => status.label(),
             }
         };
         let info = col()
@@ -467,7 +461,14 @@ impl Panel {
             body = body.child(
                 col()
                     .gap(px(3.))
-                    .child(bold("Codex suggests checking", 13., TEAL))
+                    .child(bold(
+                        format!(
+                            "{} suggests checking",
+                            t.reviewer().unwrap_or(crate::REVIEWER).label()
+                        ),
+                        13.,
+                        TEAL,
+                    ))
                     .child(label(focus.to_owned(), 14., INK)),
             );
         }
@@ -585,6 +586,9 @@ impl Panel {
     fn preview_fix(&self, task: &Task, p: &FixPreview, cx: &Context<Self>) -> Div {
         let changed = p.implementer != self.state.implementer;
         let recipients = match p.implementer {
+            _ if self.state.claude_review_fallback => {
+                "Codex reviews first. Claude can review at the Codex limit. Task and project context may go to OpenAI and Anthropic."
+            }
             Provider::Claude => {
                 "Claude implements and Codex reviews. Task and project context may go to Anthropic and OpenAI."
             }
@@ -705,8 +709,7 @@ impl Panel {
                     .role(Role::Alert)
                     .aria_label(message),
             );
-        }
-        if !changed {
+        } else {
             body = body.child(hint(format!(
                 "Queue fix creates one task for {}. Leave this page to keep the draft private.",
                 p.implementer.label()

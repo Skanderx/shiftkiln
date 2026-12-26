@@ -31,6 +31,11 @@ pub struct Verification {
     pub full_ms: Option<u64>,
     /// Only an independent reviewer can set this receipt.
     pub reviewed: bool,
+    /// Identity of the independent reviewer for this tree, if selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<crate::Provider>,
+    /// This tree cannot be represented completely in the file-only review prompt.
+    pub(crate) requires_codex: bool,
     pub self_reviewed: bool,
     pub risk: Option<crate::ChangeRisk>,
     pub handoff: bool,
@@ -145,7 +150,12 @@ impl Task {
         Ok(())
     }
 
-    pub(crate) fn checked(&mut self, elapsed_ms: u64, outcome: Option<&check::Outcome>) {
+    pub(crate) fn checked(
+        &mut self,
+        command: &str,
+        elapsed_ms: u64,
+        outcome: Option<&check::Outcome>,
+    ) {
         let exit = outcome.map(|o| o.exit);
         let signature = outcome
             .filter(|o| {
@@ -156,9 +166,8 @@ impl Task {
             .map(|o| {
                 let diagnostic = o.hint.as_deref().unwrap_or(&o.tail);
                 let key = format!(
-                    "{}\0{}\0{}\0{diagnostic}",
+                    "{}\0{command}\0{}\0{diagnostic}",
                     self.phase.label(),
-                    self.check_command(),
                     o.exit
                 );
                 Sha256::digest(key.as_bytes())
@@ -187,14 +196,6 @@ impl Task {
         };
         v.recent.push(entry);
         v.recent.drain(..v.recent.len().saturating_sub(12));
-    }
-
-    fn check_command(&self) -> &str {
-        if self.phase == Phase::QuickCheck {
-            self.project.quick.as_deref().unwrap_or_default()
-        } else {
-            &self.project.check
-        }
     }
 }
 

@@ -181,7 +181,7 @@ pub(super) fn proof(store: &Store, json: bool, id: u64) -> Result<()> {
         json,
         &json!({"id":id,"tree":t.tree,"base":t.base,"commit":t.commit,"attempt":t.attempts,
         "stage":t.phase.stage(),"phase":t.phase,"checks":checks,"last_check":s.last_local_check(t),"logs":store.logs(id),"missing":gaps,"alert":t.repeated_failure(),
-        "review_mode": t.review_mode(), "review_path": t.review_path(), "reviewer": t.reviewer(),
+        "review_mode": t.review_mode(), "review_path": t.review_path(), "reviewer": s.reviewer_for(t, shiftkiln::now()),
         "risk":v.risk,"self_reviewed":v.self_reviewed,"independently_approved":v.reviewed,
         "review":t.review,"review_focus":t.review_focus(),"guide":guide,"implementation_ms":v.implementation_ms,
         "quick_ms":v.quick_ms,"full_ms":v.full_ms,"human_review":t.finished_commit().ok().map(|_| t.human.status())}),

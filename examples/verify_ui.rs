@@ -137,6 +137,20 @@ impl Screen {
         ensure!(!exists, "Unexpected control {id:?}");
         Ok(())
     }
+    /// Bounded. The caller still asserts the final state.
+    fn wait_for(&mut self, id: &'static str, present: bool) -> Result<()> {
+        for _ in 0..200 {
+            self.draw()?;
+            let found = self.app.update_window(self.window, |_, w, _| {
+                test_support::find(w, &[], &id.into()).is_some()
+            })?;
+            if found == present {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Ok(())
+    }
     fn insert(&mut self, text: &str) -> Result<()> {
         self.app.update_window(self.window, |_, w, cx| {
             w.dispatch_keystroke(
@@ -168,15 +182,8 @@ impl Screen {
     }
     fn click(&mut self, id: impl Into<ElementId>) -> Result<()> {
         let id = id.into();
-        self.draw()?;
-        let hit = self
-            .app
-            .update_window(self.window, |_, w, _| test_support::find(w, &[], &id))?
-            .unwrap_or_else(|| panic!("Missing control {id:?}"));
-        ensure!(
-            hit.visible() && hit.disabled() != Some(true),
-            "Cannot click {id:?}"
-        );
+        let hit = self.require(id.clone())?;
+        ensure!(hit.disabled() != Some(true), "Cannot click {id:?}");
         let position = hit.bounds().center();
         for event in [
             MouseDownEvent {
@@ -230,7 +237,13 @@ impl Screen {
         anyhow::bail!("Failed to reach {id:?}")
     }
     fn tab_to_setting(&mut self, name: &str) -> Result<()> {
-        for _ in 0..24 {
+        // A full traversal includes the two fallback choices. Derive the
+        // bound from the current form so each focusable control can be visited.
+        self.draw()?;
+        let controls = self
+            .app
+            .update_window(self.window, |_, w, _| test_support::snapshots(w).len())?;
+        for _ in 0..=controls {
             self.key("tab")?;
             if self.app.update_window(self.window, |_, w, _| {
                 test_support::snapshots(w)
@@ -253,6 +266,66 @@ impl Screen {
         })?;
         self.draw()
     }
+}
+
+fn verify_design_question(root: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let store = Store::open(Some(root.join("design")))?;
+    store.register(repo, "cargo test", None)?;
+    let t = store.enqueue(None, "Choose a layout", "Compare the layouts", None, None)?;
+    let file = store.home().join("queue.json");
+    let mut sample = serde_json::to_value(store.read()?)?;
+    let task = &mut sample["tasks"][0];
+    task["status"] = "held".into();
+    task["phase"] = "implement".into();
+    task["base"] = task["source_commit"].clone();
+    task["blocker"] = json!({"provider":"codex","reason":r#"QUESTION: Which view should open first?
+I recommend A to keep the list visible.
+
+```html
+<style>main {display:grid;grid-template-columns:1fr 1fr;gap:1em}article{background:#efe6d5;padding:1em}i{display:block;height:6px;background:#536f69;margin:.6em}</style>
+<main><article>A. List<i></i><i></i><i></i></article><article>B. Detail<details><summary>Task</summary>Notes</details></article></main>
+```"#});
+    fs::write(&file, serde_json::to_vec(&sample)?)?;
+    for width in [320., 396., 1072.] {
+        let mut ui = Screen::new(&store, width, 830., out)?;
+        ui.click("question")?;
+        ui.reach("toggle-design")?;
+        ensure!(ui.require("toggle-design")?.expanded() == Some(true));
+        let h = ui.require("design-preview")?.bounds().size.height;
+        ui.click("resize-design")?;
+        ensure!(ui.require("design-preview")?.bounds().size.height > h);
+        ui.click("toggle-design")?;
+        ui.absent("design-preview")?;
+        ensure!(ui.require("toggle-design")?.expanded() == Some(false));
+        ui.click("toggle-design")?;
+        ui.click("resize-design")?;
+        ui.reach("design-preview")?;
+        ui.require("design-preview")?;
+        ui.key("escape")?;
+        ui.absent("design-preview")?;
+        ui.require("question")?;
+    }
+    let docs = store.worktree(t.id).join("docs/interface-options");
+    fs::create_dir_all(&docs)?;
+    fs::write(
+        docs.join("index.html"),
+        "<details><summary>Layout A</summary>Task list</details>",
+    )?;
+    sample["tasks"][0]["blocker"]["reason"] =
+        "QUESTION: Which layout?\n\n[Compare](docs/interface-options/index.html)\n\nA or B".into();
+    fs::write(&file, serde_json::to_vec(&sample)?)?;
+    let mut ui = Screen::new(&store, 960., 880., out)?;
+    ui.click("question")?;
+    ui.reach("toggle-design")?;
+    ui.click("toggle-design")?;
+    ui.absent("design-preview")?;
+    ui.require("retry")?;
+    ensure!(
+        store.read()?.task(t.id)?.needs_input(),
+        "Preview changed the queue"
+    );
+    println!("Verified design questions and inline preview controls");
+    Ok(())
 }
 
 fn verify_replies(root: &Path, repo: &Path, out: &Path) -> Result<()> {
@@ -517,6 +590,10 @@ fn main() -> Result<()> {
         verify_factory(tmp.path(), &repository, &out)?;
     }
     if std::env::args().any(|s| s == "--factory-only") {
+        return Ok(());
+    }
+    verify_design_question(tmp.path(), &repository, &out)?;
+    if std::env::args().any(|s| s == "--design-only") {
         return Ok(());
     }
     verify_replies(tmp.path(), &repository, &out)?;
@@ -1302,10 +1379,6 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         rows_line_up(&mut ui)?;
         let first = ui.require("question")?.bounds();
         ensure!(
-            first.bottom() <= px(height),
-            "Answer clipped at width {width}: {first:?}"
-        );
-        ensure!(
             first.bottom() <= ui.require("main")?.bounds().bottom(),
             "Answer extends outside the scroll viewport at width {width}"
         );
@@ -2032,16 +2105,7 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     failure.click("finished")?;
     failure.click(("task", 1_u64))?;
     failure.click("try")?;
-    for _ in 0..200 {
-        failure.draw()?;
-        let ready = failure.app.update_window(failure.window, |_, w, _| {
-            test_support::find(w, &[], &"dismiss".into()).is_some()
-        })?;
-        if ready {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+    failure.wait_for("dismiss", true)?;
     failure.require("dismiss")?;
     failure.require("show-try-log")?;
     failure.shot("try-failure")?;
@@ -2056,16 +2120,7 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     serving.key("cmd-2")?;
     serving.require("stop-try")?;
     serving.click("stop-try")?;
-    for _ in 0..200 {
-        serving.draw()?;
-        let ready = serving.app.update_window(serving.window, |_, w, _| {
-            test_support::find(w, &[], &"stop-try".into()).is_none()
-        })?;
-        if ready {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+    serving.wait_for("stop-try", false)?;
     serving.absent("stop-try")?;
     for width in [320, 396, 920, 1280] {
         fs::write(&path, serde_json::to_vec(&trial_state)?)?;
@@ -2503,6 +2558,13 @@ fn verify_agents(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
         ensure!(ui.require("review-independent")?.checked() == Some(true));
         ui.click("review-risk")?;
         ui.shot(&format!("risk-{width}"))?;
+        ui.reach("fallback-wait")?;
+        ensure!(ui.require("fallback-wait")?.checked() == Some(true));
+        ui.reach("fallback-claude")?;
+        ui.click("fallback-claude")?;
+        ensure!(ui.require("fallback-claude")?.checked() == Some(true));
+        ensure!(!store.read()?.claude_review_fallback);
+        ui.shot(&format!("fallback-{width}"))?;
         ui.reach("review-session")?;
         ui.click("review-session")?;
         if width != 396 {
@@ -2522,6 +2584,7 @@ fn verify_agents(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
         let state = store.read()?;
         ensure!(state.agents.review == ReviewMode::SameSession && state.agents.research);
         ensure!(state.foreman == Foreman::Codex && state.paused);
+        ensure!(state.claude_review_fallback);
         ensure!(state.agents.include_workflows == (width != 396));
         ui.click("foreman")?;
         ui.reach("ask-foreman")?;

@@ -9,7 +9,6 @@ fn same_session_keeps_checks_and_pins_the_single_implementer_call() {
         assert_eq!(prior["review"], "independent");
         assert_eq!(prior["research"], false);
         f.ok(&["agents", "--review", "same-session"]);
-        f.set("capture", "");
         f.ready("ok");
         f.ok(&["agents", "--review", "independent"]);
         let show = f.once();
@@ -63,6 +62,28 @@ fn missing_self_review_holds_and_local_failures_still_get_one_repair() {
         f.calls(),
         "usage\nimplement\nquick\nusage\nimplement\nquick\nfull\n"
     );
+}
+
+#[test]
+fn a_blocker_after_a_self_review_asks_the_owner_and_never_commits() {
+    for review in ["same-session", "by-risk"] {
+        let f = Fixture::new();
+        f.ok(&["agents", "--review", review]);
+        f.ready("late_blocker");
+        let show = f.once();
+        let task = &show["task"];
+        assert_eq!(task["status"], "held", "{review}: {show}");
+        assert_eq!(task["phase"], "implement");
+        assert!(task["commit"].is_null());
+        assert_eq!(task["verification"]["self_reviewed"], false);
+        assert!(
+            task["note"]
+                .as_str()
+                .unwrap()
+                .contains("asks · Which row should be green?")
+        );
+        assert_eq!(f.calls(), "usage\nimplement\n");
+    }
 }
 
 #[test]
@@ -426,18 +447,13 @@ fn pause_during_question_probe_cancels_the_call() {
     f.ok(&["resume"]);
     f.set("pause_at", "usage");
     f.set("wait", "");
-    let child = f
-        .cmd(&[
-            "foreman",
-            "--ask",
-            "How is task 1 doing?",
-            "--provider",
-            "codex",
-        ])
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = f.spawn(&[
+        "foreman",
+        "--ask",
+        "How is task 1 doing?",
+        "--provider",
+        "codex",
+    ]);
     f.until(|| f.calls() == "usage\n");
     f.ok(&["pause"]);
     f.clear_wait();
@@ -500,4 +516,246 @@ fn research_receives_a_small_excerpt_and_no_private_worker_or_repair_guidance() 
     assert!(build.contains("end-of-long-context") && build.contains("end-of-long-criteria"));
     let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
     assert!(!review.contains("Look in README for the green row"));
+}
+
+#[test]
+fn claude_review_fallback_unblocks_an_existing_review_only_with_owner_consent() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ready("ok");
+    f.set("used", "91");
+    assert_eq!(f.once()["task"]["phase"], "review");
+    assert_eq!(f.ok(&["agents"])["claude_review_fallback"], false);
+    assert_eq!(
+        f.ok(&["agents", "--claude-review-fallback", "on"])["claude_review_fallback"],
+        true
+    );
+    assert_eq!(f.ok(&["list"])[0]["waiting_on"], Value::Null);
+    // A completed --json-schema response can end with the structured output tool.
+    f.set("claude_mode", "review_tool_use");
+    let t = f.once();
+    assert_eq!(t["task"]["status"], "done", "{t}");
+    assert_eq!(t["task"]["verification"]["reviewer"], "claude");
+    assert_eq!(
+        f.calls(),
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nclaude-auth\nclaude-usage\nclaude-review\nfull\n"
+    );
+    f.ok(&["agents", "--claude-review-fallback", "off"]);
+    assert_eq!(f.ok(&["agents"])["claude_review_fallback"], false);
+    assert_eq!(
+        f.ok(&["show", "1"])["task"]["verification"]["reviewer"],
+        "claude"
+    );
+}
+
+#[test]
+fn claude_review_fallback_does_not_treat_errors_or_edits_as_approval() {
+    for mode in [
+        "bad_review",
+        "review_drift",
+        "review_findings",
+        "review_tool_missing",
+        "review_tool_invalid",
+        "review_tool_denied",
+        "review_tool_exit",
+        "review_truncated",
+    ] {
+        let f = Fixture::new();
+        f.ok(&["agents", "--claude-review-fallback", "on"]);
+        f.ok(&["implementer", "claude"]);
+        f.set("claude_mode", mode);
+        f.set("used", "91");
+        f.ready("ok");
+        f.once();
+        let t = f.once();
+        assert_eq!(t["task"]["status"], "held", "{mode}: {t}");
+        assert!(f.calls().contains("claude-review"));
+        assert!(!f.calls().contains("full"));
+        assert!(t["task"]["commit"].is_null());
+    }
+}
+
+#[test]
+fn claude_review_fallback_preserves_both_limits_and_uses_codex_after_reset() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.set("used", "91");
+    f.ready("ok");
+    assert_eq!(f.once()["task"]["phase"], "review");
+    f.set("claude_used", "96");
+    f.ok(&["agents", "--claude-review-fallback", "on"]);
+    assert_eq!(f.once()["task"]["phase"], "review");
+    assert!(!f.calls().contains("review"));
+    f.set("used", "10");
+    f.edit_state(|s| s["usage"]["windows"][0]["resets_at"] = (now() - 1).into());
+    assert_eq!(f.once()["task"]["status"], "done");
+    assert!(f.calls().ends_with("usage\nreview\nfull\n"));
+}
+
+#[test]
+fn claude_review_fallback_never_changes_an_implementation_or_masks_a_login_error() {
+    for use_claude in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["agents", "--claude-review-fallback", "on"]);
+        if use_claude {
+            f.ok(&["implementer", "claude"]);
+            f.set("account", "apiKey");
+        } else {
+            f.set("used", "91");
+        }
+        f.ready("ok");
+        let t = f.once();
+        assert_eq!(
+            t["task"]["phase"],
+            if use_claude { "review" } else { "implement" }
+        );
+        assert!(!f.calls().contains("review"));
+        assert_eq!(f.calls().contains("claude-implement"), use_claude);
+    }
+}
+
+#[test]
+fn claude_review_fallback_runs_a_fresh_review_after_codex_implementation() {
+    let f = Fixture::new();
+    f.ok(&["agents", "--claude-review-fallback", "on"]);
+    f.ready("wait_review");
+    let t = f.once();
+    assert_eq!(t["task"]["status"], "done", "{t}");
+    assert_eq!(t["task"]["implementer"], "codex");
+    assert_eq!(t["reviewer"], "claude");
+    assert_eq!(f.ok(&["proof", "1"])["reviewer"], "claude");
+    assert_eq!(
+        f.calls(),
+        "usage\nimplement\nquick\nusage\nclaude-auth\nclaude-usage\nclaude-review\nfull\n"
+    );
+    assert!(
+        t["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["phase"] == "review" && e["provider"] == "claude")
+    );
+}
+
+#[test]
+fn claude_review_fallback_cannot_outlive_consent_during_a_probe() {
+    let f = Fixture::new();
+    f.ok(&["agents", "--claude-review-fallback", "on"]);
+    f.set("claude_mode", "slow_usage");
+    f.set("wait", "true");
+    f.ready("wait_review");
+    let worker = f.spawn_stdout(&["run", "--once"]);
+    f.until(|| f.bin.join("sampled").is_file());
+    assert_eq!(f.ok(&["status"])["worker"]["provider"], "claude");
+    f.ok(&["agents", "--claude-review-fallback", "off"]);
+    f.clear_wait();
+    assert_eq!(
+        parse(worker.wait_with_output().unwrap())["worker"]["mode"],
+        "limited"
+    );
+    assert!(!f.calls().contains("review"));
+    let pending = f.ok(&["show", "1"]);
+    assert_eq!(pending["provider"], "codex");
+    assert_eq!(pending["waiting_on"], "codex");
+    assert!(pending["task"]["verification"]["reviewer"].is_null());
+}
+
+#[test]
+fn claude_review_fallback_leaves_incomplete_diffs_with_codex() {
+    for mode in ["binary_review", "large_review"] {
+        let f = Fixture::new();
+        f.ok(&["agents", "--claude-review-fallback", "on"]);
+        f.ready(mode);
+        let t = f.once();
+        assert_eq!(t["waiting_on"], "codex", "{t}");
+        assert_eq!(t["task"]["status"], "queued");
+        assert!(!f.calls().contains("claude"));
+        f.set("used", "10");
+        f.ok(&["usage"]);
+        assert_eq!(f.once()["task"]["status"], "done");
+        assert_eq!(f.calls().matches("quick").count(), 1);
+    }
+}
+
+#[test]
+fn claude_review_fallback_reserves_the_correct_parallel_slot_and_waits_for_verified_usage() {
+    use shiftkiln::{Active, Phase, Provider, Recheck, WaitGraph};
+    let f = Fixture::new();
+    f.ready("wait_review");
+    f.once();
+    f.ok(&["agents", "--claude-review-fallback", "on"]);
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["add", "second fixture task"]);
+    f.ok(&["parallel", "on"]);
+    let mut s = Store::open(Some(f.home.clone())).unwrap().read().unwrap();
+    let at = now();
+    s.tasks[1].phase = Phase::Implement;
+    s.active = Some(Active {
+        id: 2,
+        phase: Phase::Implement,
+        since: at,
+        probing: false,
+        deadline_at: None,
+    });
+    assert_eq!(s.next_step(at), None);
+    let step = s.explain(&s.tasks[0], at, &WaitGraph::new(&s));
+    assert_eq!(step.provider, Some(Provider::Claude));
+    assert_eq!(step.reason, "provider_busy");
+    s.active = None;
+    assert_eq!(s.next_step(at), Some(1));
+    s.codex.recheck = Some(Recheck {
+        at: at + 10,
+        count: 1,
+    });
+    assert_eq!(s.next_step(at), Some(2));
+    s.codex.recheck = None;
+    s.codex.usage.as_mut().unwrap().windows[0].resets_at = None;
+    assert_eq!(s.next_step(at), Some(2));
+}
+
+#[test]
+fn design_questions_stay_held_until_an_answer_and_keep_html_out_of_the_next_prompt() {
+    for phase in ["implement", "review"] {
+        let f = Fixture::new();
+        if phase == "implement" {
+            f.ok(&["implementer", "claude"]);
+            f.set("claude_mode", "design");
+            f.ready("ok");
+        } else {
+            f.ok(&["agents", "--claude-review-fallback", "on"]);
+            f.set("claude_mode", "review_question");
+            f.ready("wait_review");
+        }
+        let t = f.once();
+        assert_eq!(t["needs_input"], true, "{phase}: {t}");
+        assert_eq!(t["task"]["blocker"]["provider"], "claude");
+        assert!(
+            t["task"]["blocker"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("<h1>Choices</h1>")
+        );
+        let calls = f.calls();
+        f.once();
+        assert_eq!(f.calls(), calls);
+        if phase == "implement" {
+            f.set("claude_mode", "ok");
+            f.set("capture", "1");
+            f.ok(&["retry", "1", "--note", "Choose B"]);
+            let done = f.once();
+            assert_eq!(done["task"]["status"], "done");
+            let next = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+            assert!(next.contains("Prefer B.") && next.contains("Choose B"));
+            assert!(
+                next.contains("self-contained responsive HTML")
+                    && !next.contains("<h1>Choices</h1>")
+            );
+            assert!(
+                done["task"]["previous_question"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<h1>Choices</h1>")
+            );
+        }
+    }
 }

@@ -188,7 +188,6 @@ fn selected_versions_follow_the_task_through_all_roles_without_private_history()
     );
     let old = decide(&f, "credit", "Provide printed receipts.", &source);
     let other = decide(&f, "refunds", "Unrelated refunds.", &source);
-    f.set("mode", "ok");
     f.set("capture", "yes");
     let args = [
         "add",
@@ -262,9 +261,7 @@ fn no_attachment_keeps_old_tasks_and_unrelated_work_private() {
     f.set("capture", "yes");
     f.ready("ok");
     let saved = f.home.join("queue.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
-    state["version"] = 8.into();
-    fs::write(&saved, serde_json::to_vec(&state).unwrap()).unwrap();
+    f.edit_state(|s| s["version"] = 8.into());
     let before = fs::read(&saved).unwrap();
     assert_eq!(f.ok(&["spec", "list"]).as_array().unwrap().len(), 1);
     assert_eq!(fs::read(&saved).unwrap(), before);

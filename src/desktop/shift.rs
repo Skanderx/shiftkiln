@@ -11,7 +11,7 @@ fn clock(at: i64) -> String {
         .unwrap_or_else(|_| "Unknown".into())
 }
 
-fn hours(schedule: Option<&Schedule>) -> String {
+pub(super) fn hours(schedule: Option<&Schedule>) -> String {
     schedule.map_or_else(|| "All hours".into(), Schedule::label)
 }
 
@@ -174,7 +174,7 @@ fn reading_age(now: i64, checked: i64) -> String {
 }
 
 impl Panel {
-    fn shift_title(&self, view: &Overview, at: i64) -> (String, String) {
+    fn shift_title(&self, view: &Overview, at: i64, stacked: bool) -> (String, String) {
         let count = self
             .state
             .tasks
@@ -183,6 +183,7 @@ impl Panel {
             .count();
         let queued = match count {
             0 => "No queued tasks".to_string(),
+            n if stacked => format!("{n} queued"),
             1 => "1 task queued".to_string(),
             n => format!("{n} tasks queued"),
         };
@@ -200,11 +201,7 @@ impl Panel {
                         self.state
                             .running()
                             .map(|a| {
-                                let step = if a.probing {
-                                    "Checking usage"
-                                } else {
-                                    a.phase.step_label()
-                                };
+                                let step = a.step_label();
                                 let project = self
                                     .state
                                     .task(a.id)
@@ -344,36 +341,17 @@ impl Panel {
             description.push_str(&format!(" Deadline {}.", local_time(t)));
         }
         resets.sort_unstable();
-        let nearest = resets
-            .first()
-            .map(|(time, p)| format!("{p} reset {}", clock(*time)));
-        let next_reset = if checkpoint.is_none() {
-            resets
-                .get(1)
-                .map(|(time, p)| format!("{p} reset {}", clock(*time)))
-        } else {
-            None
-        };
+        let shown = if checkpoint.is_some() { 1 } else { 2 };
         let legend = row()
             .flex_wrap()
             .justify_between()
             .gap(px(6.))
-            .when_some(nearest, |r, t| {
-                r.child(
-                    row()
-                        .gap(px(5.))
-                        .child(div().bg(rgb(WHITE)).w(px(2.)).h(px(9.)))
-                        .child(label(t, 12., MIST)),
-                )
-            })
-            .when_some(next_reset, |r, t| {
-                r.child(
-                    row()
-                        .gap(px(5.))
-                        .child(div().bg(rgb(WHITE)).w(px(2.)).h(px(9.)))
-                        .child(label(t, 12., MIST)),
-                )
-            })
+            .children(resets.iter().take(shown).map(|(time, p)| {
+                row()
+                    .gap(px(5.))
+                    .child(div().bg(rgb(WHITE)).w(px(2.)).h(px(9.)))
+                    .child(label(format!("{p} reset {}", clock(*time)), 12., MIST))
+            }))
             .when_some(checkpoint, |r, t| {
                 r.child(
                     row()
@@ -414,13 +392,8 @@ impl Panel {
     pub(super) fn shift(&self, width: f32, cx: &Context<Self>) -> Div {
         let at = now();
         let view = self.state.overview(self.online, at);
-        let (title, mut detail) = self.shift_title(&view, at);
         let stacked = width < 670.;
-        if stacked && view.mode == Mode::Paused {
-            detail = detail
-                .replace(" tasks queued", " queued")
-                .replace("1 task queued", "1 queued");
-        }
+        let (title, detail) = self.shift_title(&view, at, stacked);
         let show_art = width >= 845. || (stacked && width >= 465.);
         let art = if stacked {
             104.

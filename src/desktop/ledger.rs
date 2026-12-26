@@ -4,6 +4,17 @@ use crate::{Event, Phase, StepOutcome, Task};
 use gpui::{Div, relative};
 use gpui_base::TestSupportExt as _;
 
+/// The approval in a summary line, then the title of the report.
+fn review_titles(t: &Task) -> (&'static str, &'static str) {
+    if t.verification.self_reviewed {
+        ("Self-reviewed", "Self-review")
+    } else if t.reviewer() == Some(crate::Provider::Claude) {
+        ("Claude approved", "Claude review")
+    } else {
+        ("Codex approved", "Codex review")
+    }
+}
+
 // Rows count from newest. Match the retained log suffix, including the
 // selected event, so same-second attempts and repeated messages stay distinct.
 pub(super) fn retained_row(old: &[Event], new: &[Event], row: usize) -> Option<usize> {
@@ -446,7 +457,7 @@ impl Panel {
                         .flex_wrap()
                         .gap(px(8.))
                         .child(
-                            secondary("keep", "Keep task", Act::Keep, cx)
+                            secondary("keep", "Keep task", Act::Home, cx)
                                 .track_focus(&self.keep_focus),
                         )
                         .child(
@@ -524,8 +535,14 @@ impl Panel {
         if let Some(b) = &t.blocker {
             let provider = b.provider.label();
             let (heading, glyph, instruction) = if t.needs_input() {
-                let (question, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
-                report = Some((provider, context.trim()));
+                let message = self
+                    .comparison
+                    .as_ref()
+                    .map_or_else(|| b.message(), |p| p.notes());
+                let (question, context) = message.split_once('\n').unwrap_or((message, ""));
+                if self.comparison.is_none() {
+                    report = Some((provider, context.trim()));
+                }
                 (
                     format!("{provider} asks"),
                     ANSWER,
@@ -540,7 +557,7 @@ impl Panel {
                         if self.retry_note {
                             "Retry returns to Claude. Clear and hide the note to check existing edits instead."
                         } else {
-                            "Check the current edits without restarting Claude. Codex reviews them if checks pass."
+                            "Check the current edits without restarting implementation. A separate review follows."
                         },
                         15.,
                         INK,
@@ -619,10 +636,31 @@ impl Panel {
                 "Retry checks the same combined commit. To change it, cancel and requeue the task.",
             ));
         } else if t.needs_input() || self.retry_note {
+            if t.needs_input()
+                && let Some(preview) = &self.comparison
+            {
+                if let Some((_, notes)) = preview.notes().split_once('\n')
+                    && !notes.trim().is_empty()
+                {
+                    held = held.child(replies::markdown("design-notes", notes.trim()));
+                }
+                held = held.child(preview.panel(cx));
+            }
+            let fallback = self.state.claude_review_fallback
+                && t.benchmark.is_none()
+                && t.review_mode() != crate::ReviewMode::SameSession;
             let (field, instructions) = if t.needs_input() {
                 (
                     "Your answer",
-                    if t.implementer == crate::Provider::Claude {
+                    if fallback {
+                        "Your answer may go to OpenAI and Anthropic. Implementation and checks restart."
+                    } else if t.review_mode() == crate::ReviewMode::SameSession {
+                        if t.implementer == crate::Provider::Claude {
+                            "Claude receives your answer. Implementation and checks restart."
+                        } else {
+                            "Codex receives your answer. Implementation and checks restart."
+                        }
+                    } else if t.implementer == crate::Provider::Claude {
                         "Claude and Codex receive your answer. Implementation and checks restart."
                     } else {
                         "Codex receives your answer for implementation and review. Checks restart."
@@ -631,7 +669,7 @@ impl Panel {
             } else {
                 (
                     "Retry note (optional)",
-                    if t.implementer == crate::Provider::Claude {
+                    if fallback || t.implementer == crate::Provider::Claude {
                         "A note replaces prior guidance for Claude and Codex and restarts implementation and checks. Leave blank to retry this step."
                     } else {
                         "A note replaces prior guidance for Codex and restarts implementation and checks. Leave blank to retry this step."
@@ -750,21 +788,17 @@ impl Panel {
                     format!(
                         "{} implemented  ·  Checks passed  ·  {}",
                         t.implementer.label(),
-                        if t.verification.self_reviewed {
-                            "Self-reviewed"
-                        } else {
-                            "Codex approved"
-                        }
+                        review_titles(t).0
                     )
                 } else {
-                    t.role_summary()
+                    self.state.role_summary(t, now())
                 })),
         );
         if let Some(risk) = t.verification.risk {
             body = body.child(small(format!(
                 "{} · {}",
                 risk.explanation(),
-                t.review_label()
+                t.review_label_for(self.state.reviewer_for(t, now()))
             )));
         }
         if self.inbox.merged(t) {
@@ -916,22 +950,20 @@ impl Panel {
                     .child(label(spec.text.clone(), 14., INK)),
             );
         }
+        if let Some(question) = &t.previous_question {
+            if let Some(preview) = &self.comparison
+                && !t.needs_input()
+            {
+                body = body
+                    .child(replies::report("Previous question", preview.notes(), 1600))
+                    .child(preview.panel(cx));
+            } else {
+                body = body.child(replies::report("Previous question", question, 1600));
+            }
+        }
         for (title, text, limit) in [
-            (
-                "Previous question",
-                t.previous_question.as_deref().unwrap_or_default(),
-                1600,
-            ),
             ("Implementation", t.implementation.as_str(), 2400),
-            (
-                if t.verification.self_reviewed {
-                    "Self-review"
-                } else {
-                    "Codex review"
-                },
-                t.review.as_str(),
-                2400,
-            ),
+            (review_titles(t).1, t.review.as_str(), 2400),
         ] {
             if !text.is_empty() {
                 body = body.child(replies::report(title, text, limit));

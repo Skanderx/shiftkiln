@@ -321,11 +321,7 @@ fn validate(title: &str, text: &str, max: usize) -> Result<()> {
         "Use a single-line title of 1–240 bytes"
     );
     ensure!(
-        !text.trim().is_empty()
-            && text.len() <= max
-            && !text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+        crate::store::plain_text(text, max),
         "Use 1–{max} bytes of plain text"
     );
     Ok(())

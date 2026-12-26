@@ -103,10 +103,7 @@ pub fn button(
 ) -> Button {
     Button::new(id)
         .accessibility_label(name)
-        .flex()
         .flex_none()
-        .items_center()
-        .justify_center()
         .cursor_pointer()
         .min_h(px(36.))
         .px(px(12.))
@@ -147,8 +144,6 @@ pub fn primary(id: &'static str, name: &'static str, act: Act, cx: &Context<Pane
 pub fn secondary(id: &'static str, name: &'static str, act: Act, cx: &Context<Panel>) -> Button {
     brick::key(button(id, name, act, cx).px(px(14.)), Finish::Cream, false).child(name)
 }
-// Only the face changes shape. The original button retains its selected state,
-// accessible label, click target and keyboard shortcut.
 pub fn nav(
     id: &'static str,
     name: &'static str,

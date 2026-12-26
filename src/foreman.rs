@@ -213,10 +213,8 @@ impl Brief {
             let a = &step.active;
             let label = if !self.worker_online {
                 "Interrupted"
-            } else if a.probing {
-                "Checking usage"
             } else {
-                a.phase.step_label()
+                a.step_label()
             };
             let provider = step
                 .provider

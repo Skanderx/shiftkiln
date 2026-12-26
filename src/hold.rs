@@ -113,11 +113,7 @@ impl Store {
     pub fn check_edits(&self, id: u64) -> Result<Task> {
         self.update(|state| {
             ensure!(!state.is_active(id), "Wait for the current step to finish");
-            let task = state
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == id)
-                .context("No task with this ID")?;
+            let task = state.task_mut(id).context("No task with this ID")?;
             ensure!(
                 task.can_check_edits(),
                 "Only a file-only implementation waiting on host checks can hand off its edits"
@@ -130,7 +126,6 @@ impl Store {
                 .context("Missing implementation report")?;
             task.implementation = report.message().to_owned();
             task.phase = task.first_check();
-            task.review.clear();
             task.interrupted = false;
             task.status = Status::Queued;
             task.note = "Existing edits queued for checks and independent review.".into();

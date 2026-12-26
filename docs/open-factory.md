@@ -92,9 +92,9 @@ harness:
 Test keyboard navigation and focus restoration at the smallest supported width.
 ```
 
-Omit `harness` to use the owner's implementation choice. An explicit harness must match it. Codex is the independent reviewer on every path. A mismatch blocks submission. A workflow cannot switch providers, bypass usage checks or choose model flags.
+Omit `harness` to use the owner's implementation choice. An explicit harness must match it. Codex is the primary independent reviewer on every path. Only the owner can allow [Claude review fallback](agent-settings.md#review-fallback). A mismatch blocks submission. A workflow cannot switch providers, bypass usage checks or choose model flags.
 
-By default an imported workflow keeps a separate review. Only the owner can choose **Apply to project workflows** in [agent settings](agent-settings.md). This permits the project's review text to be sent to the implementer as criteria. It can change the effective review path on ungated tasks, including those with a Codex review worker. The stored definition and fingerprint are unchanged. Human gates, combined work, corrections and replays retain a separate Codex review.
+By default an imported workflow keeps a separate review. Only the owner can choose **Apply to project workflows** in [agent settings](agent-settings.md). This permits the project's review text to be sent to the implementer as criteria. It can change the effective review path on ungated tasks, including those with a Codex review worker. The stored definition and fingerprint are unchanged. Human gates, combined work, corrections and replays retain a separate review. Benchmark replays always keep Codex.
 
 Use `skills/<id>/SKILL.md` for both roles or `workers/<worker>/skills/<id>/SKILL.md` for one worker. A local skill overrides the shared skill of the same name. Give it frontmatter with `name` matching the directory and a nonempty `description`, followed by the instructions. A stage prompt can also be `{file: stages/layout.md}`. The guidance limit is 16 KiB per role, including shared text, the worker, stage and skills.
 

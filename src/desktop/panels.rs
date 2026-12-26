@@ -737,13 +737,7 @@ impl Panel {
             } else if active {
                 self.state
                     .active_for(t.id)
-                    .map_or("", |a| {
-                        if a.probing {
-                            "Checking usage"
-                        } else {
-                            a.phase.step_label()
-                        }
-                    })
+                    .map_or("", |a| a.step_label())
                     .to_owned()
             } else {
                 t.implementer.label().to_string()
@@ -759,13 +753,6 @@ impl Panel {
             let selected = self.screen == Screen::Detail(t.id);
             let id = format!("#{}", t.id);
             let title = bold(t.title.clone(), 15., INK).truncate();
-            let secondary = if compact && (active || delayed || decisions) {
-                format!("{id}  ·  {detail}  ·  {project}")
-            } else if compact {
-                format!("{id}  ·  {project}  ·  {detail}")
-            } else {
-                detail.clone()
-            };
             let mut b = button(
                 ("task", t.id),
                 format!("{id} {}. {status}. {project}. {detail}", t.title),
@@ -800,10 +787,10 @@ impl Panel {
             if compact || t.status == Status::Held || delayed || decisions {
                 b = b.child(
                     col().flex_1().gap(px(3.)).child(title).child(
-                        small(if compact {
-                            secondary
+                        small(if compact && (active || delayed || decisions) {
+                            format!("{id}  ·  {detail}  ·  {project}")
                         } else {
-                            format!("{id}  ·  {project}  ·  {secondary}")
+                            format!("{id}  ·  {project}  ·  {detail}")
                         })
                         .truncate(),
                     ),
@@ -1024,11 +1011,7 @@ impl Panel {
             .state
             .running()
             .map(|a| {
-                let stage = if a.probing {
-                    "Checking usage"
-                } else {
-                    a.phase.step_label()
-                };
+                let stage = a.step_label();
                 format!(
                     "{stage}  ·  Task #{}  ·  {}",
                     a.id,
@@ -1145,8 +1128,7 @@ impl Panel {
             .w_full()
             .max_w(px(page_width))
             .gap(px(14.))
-            .px(px(pad))
-            .py(px(pad.min(24.)))
+            .p(px(pad))
             .when_some(self.flash(cx), |s, flash| s.child(flash))
             .child(body);
         center.child(
@@ -1161,6 +1143,7 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_preview(w, cx);
         let viewport = w.viewport_size();
         let width = f32::from(viewport.width);
         let wide = width >= 920.;

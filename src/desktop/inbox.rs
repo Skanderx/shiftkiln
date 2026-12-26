@@ -136,9 +136,10 @@ impl Panel {
                 ));
             }
             if v.reviewed && v.full_ms.is_none() {
-                panel = panel.child(small(
-                    "Codex approved this diff. Full verification is still pending.",
-                ));
+                panel = panel.child(small(format!(
+                    "{} approved this diff. Full verification is still pending.",
+                    t.reviewer().unwrap_or(crate::REVIEWER).label()
+                )));
             }
             if let (Some(implementation), Some(quick)) = (v.implementation_ms, v.quick_ms)
                 && quick > implementation

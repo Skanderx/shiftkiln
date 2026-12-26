@@ -283,6 +283,7 @@ impl Panel {
         Ok(Preferences {
             implementer: self.implementer,
             agents: self.agents,
+            claude_review_fallback: self.claude_review_fallback,
             foreman: self.foreman,
             parallel: self.parallel,
             claude_limit: limit(&self.form.claude_limit)?,
@@ -357,10 +358,7 @@ impl Panel {
 
     pub(super) fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
         let saved = self.state.preferences();
-        let saved_hours = saved
-            .schedule
-            .as_ref()
-            .map_or_else(|| "All hours".to_owned(), Schedule::label);
+        let saved_hours = super::shift::hours(saved.schedule.as_ref());
         let slots = if saved.parallel {
             "Up to two tasks"
         } else {
@@ -379,6 +377,7 @@ impl Panel {
                     .child(small("Local checks still apply.")),
             )
             .child(self.review_choices(cx))
+            .child(self.review_fallback_choices(cx))
             .child(line())
             .child(
                 row()
@@ -470,7 +469,7 @@ impl Panel {
                 }
             })
             .child(hint(
-                "Hours, limits and parallel work apply to queued tasks. Keep the Mac and worker running.",
+                "Hours, limits, review fallback and parallel work apply to queued tasks. Keep the Mac and worker running.",
             ));
         let changed = self.settings_start != saved && self.error.is_none();
         let title = row()
@@ -505,7 +504,9 @@ impl Panel {
                         saved.implementer.label(),
                         saved.agents.review.label()
                     )))
-                    .child(small("Queued tasks keep their agent choices.")),
+                    .child(small(
+                        "Queued tasks keep their implementer and review mode.",
+                    )),
             );
         col()
             .gap(px(if width < 430. { 12. } else { 16. }))
@@ -735,7 +736,6 @@ impl Panel {
                 s.when_some(project, |s, p| s.child(repo_summary(p)))
             })
             .when(!self.repositories && project.is_some(), |s| {
-                // Details retains the full path and launch commands.
                 s.child(small(path).truncate())
             })
     }

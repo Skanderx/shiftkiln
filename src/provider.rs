@@ -34,11 +34,44 @@ pub enum Reply {
     Limited,
 }
 
+pub(crate) const REVIEW_SCHEMA: &str = r#"{
+    "type":"object", "additionalProperties":false, "required":["verdict","summary"],
+    "properties":{"verdict":{"type":"string","enum":["approve","revise","blocked"]},"summary":{"type":"string"}}
+}"#;
+
 impl Reply {
+    pub(crate) fn review(text: &str, provider: Provider) -> Result<Self> {
+        let name = provider.label();
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Verdict {
+            verdict: String,
+            summary: String,
+        }
+        // Serde also accepts an array of positional values for a struct.
+        ensure!(text.trim_start().starts_with('{'), "Invalid {name} review");
+        let verdict: Verdict =
+            serde_json::from_str(text).map_err(|_| anyhow::anyhow!("Invalid {name} review"))?;
+        ensure!(
+            (1..=32_768).contains(&verdict.summary.trim().len()),
+            "Empty {name} review"
+        );
+        match verdict.verdict.as_str() {
+            "approve" => Ok(Reply::Approved(verdict.summary)),
+            "revise" => Ok(Reply::Revise(verdict.summary)),
+            "blocked" => Ok(Reply::Blocked(verdict.summary)),
+            _ => anyhow::bail!("Invalid {name} verdict"),
+        }
+    }
+
     /// Both implementers use one explicit stop signal in their final response.
     /// A blocker can only hold work. Text can never authorize a commit.
     pub(crate) fn implementation(text: String) -> Self {
-        let body = text.trim();
+        let mut body = text.trim();
+        // A self-review line never hides a blocker reported right below it.
+        if body.starts_with("SELF_REVIEW:") {
+            body = body.split_once('\n').map_or("", |(_, rest)| rest.trim());
+        }
         let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
         let reason = if matches!(first.trim(), "BLOCKED" | "**BLOCKED**") {
             Some(rest)
@@ -176,6 +209,39 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_self_review_line_cannot_hide_a_blocker() {
+        for text in [
+            "SELF_REVIEW: checked\n**BLOCKED**\nWhich row?",
+            "SELF_REVIEW: checked\n\nBLOCKED: Which row?",
+        ] {
+            assert!(
+                matches!(Reply::implementation(text.into()), Reply::Blocked(reason) if reason == "Which row?"),
+                "{text}"
+            );
+        }
+        let text = "SELF_REVIEW: checked\nBLOCKED_COUNT is now zero";
+        assert!(
+            matches!(Reply::implementation(text.into()), Reply::Complete(body) if body == text)
+        );
+    }
+
+    #[test]
+    fn a_verdict_must_be_one_unambiguous_object() {
+        for text in [
+            r#"["approve","ok"]"#,
+            r#"{"verdict":"revise","verdict":"approve","summary":"ok"}"#,
+            r#"{"verdict":"approve","summary":"ok"} {}"#,
+        ] {
+            assert!(Reply::review(text, Provider::Codex).is_err(), "{text}");
+        }
+        let text = " \n{\"verdict\":\"approve\",\"summary\":\"ok\"}\n";
+        assert!(matches!(
+            Reply::review(text, Provider::Codex),
+            Ok(Reply::Approved(_))
+        ));
     }
 
     #[test]

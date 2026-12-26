@@ -1,6 +1,6 @@
 # Choose how many calls a task needs
 
-Open [**Settings → Review**](interface/settings.png). The choice applies to new tasks. Existing tasks keep their settings through waits, repairs and restarts. Local verification and human acceptance gates still apply.
+Open [**Settings → Review**](interface/settings.png). The review mode applies to new tasks. Existing tasks keep their implementer and review mode through waits, repairs and restarts. Local verification and human acceptance gates still apply.
 
 Use [**Compare all**](interface/settings-compare.png) to read the pros and cons of each option without changing your choices. **Show selected** returns to your draft. Only **Save settings** applies edits.
 
@@ -8,11 +8,24 @@ The usage example updates as you type. An 80% Claude limit aims to leave 20% of 
 
 | Review | Use it for | A successful first attempt |
 | --- | --- | --- |
-| **Independent** (default) | Code that benefits from a second opinion | Implementation, then a fresh read-only Codex call |
+| **Independent** (default) | Code that benefits from a second opinion | Implementation, then a fresh read-only call with Codex by default |
 | **Same session** | Routine edits you can verify with good local checks | One Claude or Codex call covers implementation and self-review |
 | **By risk** | Queues with a mix of documentation and code | The worker accepts same-session review for small documentation edits and requests independent review otherwise |
 
 For a first trial, leave research off and try **Same session** on a small task with a clear acceptance test. Check the recipient line before submitting. Its planned call count covers a successful first attempt, including research when selected. Repairs, questions and new attempts after an interruption can add calls. The task detail identifies the review path. Use **Activity** to see actual calls and reported tokens. A smaller call count does not guarantee a particular token saving.
+
+## Review fallback
+
+The default is **Wait for Codex**. If you select **Use Claude** under **If Codex reaches its usage limit**, save the setting to allow Claude Sonnet to take independent reviews. This includes reviews already waiting, reviews required by project workflows and a separate review of Claude’s own implementation. The setting permits sending the task, selected specs, staged diff, review instructions and project context to Anthropic even if Codex wrote the change.
+
+```sh
+shiftkiln agents --claude-review-fallback on
+shiftkiln agents --claude-review-fallback off
+```
+
+Shiftkiln needs a confirmed Codex usage window at your threshold with a future reset. Claude must pass its own account and usage checks. When both providers are limited the worker rechecks at the earlier opportunity within your work hours. Codex gets priority again after reset. Disabling fallback during a probe prevents the call. An admitted review finishes with its original provider.
+
+This never switches research, implementation, repairs or same-session reviews. Login problems, ambiguous meters, review findings and held tasks still need their usual resolution. Benchmark replays keep their fixed reviewer. A binary, unreadable or larger than 256 KiB diff waits for Codex because the file-only reviewer needs the complete patch. Local checks and human gates still apply.
 
 ## What counts as review
 

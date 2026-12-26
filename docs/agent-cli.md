@@ -24,6 +24,24 @@ To include a selected spec in a task, pass `--spec ID` to `add` for each current
 
 Use `shiftkiln --json foreman` for a short local update while the worker runs. Add a task ID to focus on its wait, check receipts and reviewer. The brief leaves out titles, task text, paths and local output. It never starts a model. See [agent settings](agent-settings.md) for optional questions. Leave `--ask`, preference changes and extra research calls to the owner unless they request them.
 
+## Ask for a design decision
+
+Use `BLOCKED` on the first line and `QUESTION:` on the next. A reviewer puts the question and supporting material in the summary of a `blocked` verdict. Give a plain-text recommendation and the tradeoff. Include one fenced `html` block under 12,000 characters. For a large redesign, compare about three genuinely different arrangements and wait for the owner. Ordinary questions need only text.
+
+````text
+BLOCKED
+QUESTION: Should the task list stay visible?
+I recommend A for switching tasks quickly. B gives the editor more space.
+
+```html
+<style>section{display:flex;gap:1em}aside{background:#eee;padding:1em}</style>
+<section><aside>A. Task list</aside><article>Revision and checks</article></section>
+<details><summary>B. Full editor</summary><article>Revision and checks</article></details>
+```
+````
+
+For an existing document, use `PREVIEW: docs/interface-options/index.html` or a standalone Markdown link to a relative HTML file in the task worktree. Use ordinary path components made of letters, digits, underscores, dots and hyphens. Hidden components, symlinks and parent traversal are rejected. The viewer accepts a document up to 256 KiB and embeds up to 2 MiB of regular sibling images. Use CSS, local fragment links, radio buttons and details. Scripts, file inputs and outbound navigation are disabled. A preview cannot send an answer or change a task. Inline HTML stays in the local question, outside subsequent prompts.
+
 ## Review an unexplained stop with Codex
 
 For a real investigation, give a separate reviewing agent read-only access and allow only `shiftkiln --json audit`. Keep operational data out of tests. Use this one-shot instruction for Codex.
@@ -80,9 +98,11 @@ Use `bench plan`, `bench report` and `bench compare BASELINE CANDIDATE` to inspe
 
 ## Submit once
 
-Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives independent reviews. A same-session task uses its implementer for both roles.
+Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex is the primary independent reviewer. Read `claude_review_fallback` in `status` or `agents` for the owner’s live permission to use Claude during confirmed Codex usage waits. Only change this preference at the owner’s request. A same-session task uses its implementer for both roles.
 
 Read `agents` for future defaults. On `add`, pin the effective policy with `--expect-review independent|same-session|by-risk` and the scan choice with `--expect-research on|off`. They apply to the original plan on key reuse. An explicit `--research on|off` overrides only this submission. Never set a preference to get past a mismatch. Gated and combined work, corrections, replays and workflows without owner consent keep independent review.
+
+The fallback setting applies to queued and new independent reviews. `show` and `plan --explain` report the selected provider for the next review. `proof` and the task’s `verification.reviewer` identify the independent reviewer after approval. Use `independently_approved` to distinguish an actual approval from an assignment. [Review fallback](agent-settings.md#review-fallback) lists the exceptions.
 
 Starting with queue v8, task summaries expose `agents`, effective `review_mode`, and `review_path` after routing. `reviewer` is nullable while the worker awaits a risk decision. Read `proof ID` for `self_reviewed`, `independently_approved`, and the optional local `risk` reason. Self-review is bundled into the implementation call. It never asserts a fresh independent verdict.
 

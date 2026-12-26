@@ -17,20 +17,26 @@ impl Panel {
 
     pub(super) fn disclosure(&self, cx: &App) -> String {
         let mode = self.draft_review(cx);
+        let fallback = self.state.claude_review_fallback && mode != ReviewMode::SameSession;
         let recipients = match (self.implementer, mode) {
+            _ if fallback => "Anthropic and OpenAI",
             (Provider::Claude, ReviewMode::SameSession) => "Anthropic",
             (Provider::Claude, _) => "Anthropic and OpenAI",
             _ => "OpenAI",
         };
+        let reviewer = if fallback { "Codex or Claude" } else { "Codex" };
         let plan = match mode {
             ReviewMode::SameSession => {
                 format!("{} implements and self-reviews", self.implementer.label())
             }
             ReviewMode::Independent => {
-                format!("{} implements · Codex reviews", self.implementer.label())
+                format!(
+                    "{} implements · {reviewer} reviews",
+                    self.implementer.label()
+                )
             }
             ReviewMode::ByRisk => format!(
-                "{} implements · Codex reviews larger or non-doc changes",
+                "{} implements · {reviewer} reviews larger or non-doc changes",
                 self.implementer.label()
             ),
         };

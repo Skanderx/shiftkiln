@@ -31,7 +31,7 @@ impl Panel {
                     p.notice = Some(if p.state.paused {
                         format!("Task #{id} queued for checks. Resume when you’re ready.")
                     } else {
-                        format!("Task #{id} queued for checks and Codex review.")
+                        format!("Task #{id} queued for checks and independent review.")
                     });
                 }
                 cx.notify();

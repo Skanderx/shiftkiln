@@ -4,7 +4,7 @@ Open **Queue → Needs you** to answer questions, inspect held checks, integrate
 
 ![A finished task in Needs you. Codex suggests rotating the paper while holding the ruler. The checklist still reads zero of two, and a passed check has one local file.](interface/verification.png)
 
-Under **Verification**, choose **Show files** beside a check to see what the host saved for that attempt. A screenshot can show where the ruler ended up. To check whether it stayed aligned throughout a turn, try the gesture yourself. **Codex suggests checking** highlights one behavior from the review. It leaves your checklist unchanged.
+Under **Verification**, choose **Show files** beside a check to see what the host saved for that attempt. A screenshot can show where the ruler ended up. To check whether it stayed aligned throughout a turn, try the gesture yourself. The reviewer can suggest one behavior to check. It leaves your checklist unchanged.
 
 Run `shiftkiln proof 1` to inspect the tree, earlier checks, missing evidence and local folders for task 1. On a recurring failure, **Save regression draft** prepares a private case at the starting commit for a project with an active [workflow](open-factory.md). It never launches a replay.
 
@@ -44,7 +44,7 @@ For a nested project, append `--project App/Paperfold.xcodeproj` or `--workspace
 
 Use **How to try it** on a new task to supply one action and expected result per line. The CLI equivalent is repeatable `--step`. Both agents see these steps. Without explicit steps, the normal implementation turn can suggest up to three `TRY:` lines. If none are available, the checklist uses the acceptance criteria or task title. No extra model turn is needed.
 
-Check the steps as you go. They survive a restart. **Accept** becomes available when all are checked. It records your decision locally. Automated checks, Codex approval and your decision stay separate. Acceptance never merges or pushes. By default, dependent work can start from a completed commit before you review it.
+Check the steps as you go. They survive a restart. **Accept** becomes available when all are checked. It records your decision locally. Automated checks, reviewer approval and your decision stay separate. Acceptance never merges or pushes. By default, dependent work can start from a completed commit before you review it.
 
 A [workflow with an acceptance gate](open-factory.md#route-a-task-and-wait-for-a-human) shows its question in task detail. New dependent work waits for your approval. A correction you explicitly queue can proceed immediately. If you request a fix, those dependents follow its reviewed commit and wait for your acceptance there. Other branches can continue. Restarting a review leaves already prepared worktrees pinned to their existing commits.
 

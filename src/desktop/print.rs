@@ -1,5 +1,4 @@
-//! The workshop is a full-colour, local vector scene. Render it just once at
-//! twice its largest layout size. The small status plates remain tintable.
+//! Local vector artwork, rendered once at high resolution and cached.
 use super::*;
 use gpui::{Div, RenderImage, SvgRenderer, img, svg};
 use std::sync::LazyLock;

@@ -138,8 +138,12 @@ impl Task {
 
     /// Prepare reserves Git, but opening a third draft for a busy provider
     /// would not make forward progress.
-    pub(crate) fn conflict(&self, other: &Task) -> Option<&'static str> {
-        if self.provider().is_some() && self.provider() == other.required_provider() {
+    pub(crate) fn conflict(
+        &self,
+        other: &Task,
+        required: Option<Provider>,
+    ) -> Option<&'static str> {
+        if self.provider().is_some() && self.provider() == required {
             Some("provider_busy")
         } else if self.resource() == other.resource() {
             match self.resource() {
@@ -228,7 +232,7 @@ impl State {
             related: None,
             first_blocker: None,
             resource: t.resource(),
-            provider: t.required_provider(),
+            provider: self.required_provider(t, at),
             next_at: None,
             downstream: graph.downstream(t.id),
         };
@@ -276,7 +280,10 @@ impl State {
         } else if let Some(active) = self.active.as_ref() {
             if !self.parallel || self.second.is_some() {
                 "slots_full"
-            } else if let Some(reason) = self.task(active.id).ok().and_then(|busy| busy.conflict(t))
+            } else if let Some(reason) = self
+                .task(active.id)
+                .ok()
+                .and_then(|busy| busy.conflict(t, info.provider))
             {
                 info.related = Some(active.id);
                 reason

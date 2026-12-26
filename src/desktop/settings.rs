@@ -133,8 +133,8 @@ impl Panel {
                     option(
                         "review-independent",
                         "Independent",
-                        "A fresh Codex session can catch overlooked mistakes.",
-                        "A second call takes time and uses Codex quota.",
+                        "A fresh session can catch overlooked mistakes.",
+                        "A second call takes time and uses reviewer quota.",
                     ),
                 ),
                 (
@@ -152,7 +152,7 @@ impl Panel {
                         "review-risk",
                         "By risk",
                         "Small documentation edits can skip a separate review call.",
-                        "Even a one-line code change needs a Codex review.",
+                        "Even a one-line code change needs a separate review.",
                     ),
                 ),
             ],
@@ -169,6 +169,37 @@ impl Panel {
                 has_workflows && (mode != ReviewMode::Independent || self.compare_settings),
                 |s| s.child(self.workflow_choices(cx)),
             )
+    }
+
+    pub(super) fn review_fallback_choices(&self, cx: &Context<Self>) -> Div {
+        col()
+            .gap(px(7.))
+            .child(bold("If Codex reaches its usage limit", 15., INK))
+            .child(self.choices(
+                self.claude_review_fallback,
+                Act::ReviewFallback,
+                &[
+                    (
+                        false,
+                        option(
+                            "fallback-wait",
+                            "Wait for Codex",
+                            "Keeps separate reviews with Codex.",
+                            "Reviews wait until usage resets.",
+                        ),
+                    ),
+                    (
+                        true,
+                        option(
+                            "fallback-claude",
+                            "Use Claude",
+                            "Claude can take queued and new independent reviews.",
+                            "Shares code and task details with Anthropic and uses Claude quota.",
+                        ),
+                    ),
+                ],
+                cx,
+            ))
     }
 
     fn workflow_choices(&self, cx: &Context<Self>) -> Div {
@@ -188,7 +219,7 @@ impl Panel {
         let keep = option(
             "workflow-off",
             "Keep independent review",
-            "A separate Codex session checks every project workflow.",
+            "A separate session checks every project workflow.",
             "Even small edits need an extra review call.",
         );
         let info = if on { &apply } else { &keep };
@@ -217,10 +248,7 @@ impl Panel {
                 s.child(keep.note(self.compare_settings, !on && active))
             })
             .when(self.compare_settings || on, |s| {
-                s.child(apply.note(self.compare_settings, on))
-            })
-            .when(self.compare_settings || on, |s| {
-                s.child(small(
+                s.child(apply.note(self.compare_settings, on)).child(small(
                     "Approval gates, corrections, replays and combined branches still require a separate review.",
                 ))
             })

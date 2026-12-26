@@ -1,5 +1,16 @@
 use super::*;
 
+/// The owner's own combined commit, with both tasks as parents in order.
+fn join_tasks(f: &Fixture, message: &str) -> String {
+    let (tree, one, two) = (
+        "shiftkiln/task-1^{tree}",
+        "shiftkiln/task-1",
+        "shiftkiln/task-2",
+    );
+    let args = ["commit-tree", tree, "-p", one, "-p", two, "-m", message];
+    git(&f.repo, &args)
+}
+
 #[test]
 fn factory_starter_validates_offline_without_changing_the_queue() {
     let f = Fixture::new();
@@ -19,7 +30,6 @@ fn factory_starter_validates_offline_without_changing_the_queue() {
 fn factory_import_pins_worker_text_and_keeps_local_policy_in_charge() {
     let f = Fixture::new();
     f.set("capture", "1");
-    f.set("mode", "ok");
     let init = f.ok(&["factory", "init", "--repository", "demo/source"]);
     let fingerprint = init["fingerprint"].as_str().unwrap();
     f.bad(&["factory", "import", "--expect", "something-else"]);
@@ -96,7 +106,6 @@ fn workflow(f: &Fixture) {
 fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch() {
     let f = Fixture::new();
     workflow(&f);
-    f.set("mode", "ok");
     f.set("capture", "1");
     f.ok(&[
         "add",
@@ -136,7 +145,6 @@ fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch()
 fn a_confirmed_correction_can_fix_a_gate_and_releases_children_on_the_corrected_commit() {
     let f = Fixture::new();
     workflow(&f);
-    f.set("mode", "ok");
     f.ok(&[
         "add",
         "fixture task",
@@ -179,7 +187,6 @@ fn a_confirmed_correction_can_fix_a_gate_and_releases_children_on_the_corrected_
 #[test]
 fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.ok(&["add", "left fixture task"]);
     f.ok(&["add", "right fixture task"]);
     f.bad(&["add", "invalid", "--after", "2", "--after", "2"]);
@@ -223,19 +230,7 @@ fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
         .to_owned();
     f.bad(&["integrate", "3", &left]);
     f.bad(&["integrate", "3", "HEAD"]);
-    let joined = git(
-        &f.repo,
-        &[
-            "commit-tree",
-            "shiftkiln/task-1^{tree}",
-            "-p",
-            "shiftkiln/task-1",
-            "-p",
-            "shiftkiln/task-2",
-            "-m",
-            "Tested together",
-        ],
-    );
+    let joined = join_tasks(&f, "Tested together");
     f.ok(&["integrate", "3", &joined]);
     assert_eq!(f.ok(&["plan"])["next_step"], 3);
     assert_eq!(f.calls(), calls);
@@ -305,7 +300,6 @@ fn benchmark_replay_is_deliberate_pinned_idempotent_and_scored_from_evidence() {
     assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 1);
     assert_eq!(f.ok(&["status"])["paused"], true);
     assert!(f.calls().is_empty());
-    f.set("mode", "ok");
     f.set("tokens", "yes");
     f.ok(&["resume"]);
     let result = f.once();
@@ -338,7 +332,6 @@ fn benchmark_replay_is_deliberate_pinned_idempotent_and_scored_from_evidence() {
 fn local_check_gets_the_stable_case_even_after_the_queue_number_changes() {
     let f = Fixture::new();
     benchmark_fixture(&f);
-    f.set("mode", "ok");
     f.ok(&["add", "reserved fixture task"]);
     f.ok(&["cancel", "1"]);
     f.ok(&[
@@ -418,7 +411,6 @@ fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
     f.ok(&["parallel", "on"]);
     f.ok(&["implementer", "claude"]);
     f.ok(&["add", "fixture task", "--step", "Try switching tabs"]);
-    f.set("mode", "ok");
     f.ok(&["resume"]);
     f.once();
     f.ok(&["review", "1", "pass", "1"]);
@@ -516,26 +508,13 @@ fn benchmark_refuses_unavailable_commits_and_provider_mismatches_before_insertin
 #[test]
 fn failed_integration_check_is_held_before_usage_or_model_calls_and_cannot_be_skipped() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.ok(&["add", "first fixture task"]);
     f.ok(&["add", "second fixture task"]);
     f.ok(&["add", "child fixture task", "--after", "1", "--after", "2"]);
     f.ok(&["resume"]);
     f.once();
     f.ok(&["run", "--once"]);
-    let joined = git(
-        &f.repo,
-        &[
-            "commit-tree",
-            "shiftkiln/task-1^{tree}",
-            "-p",
-            "shiftkiln/task-1",
-            "-p",
-            "shiftkiln/task-2",
-            "-m",
-            "Combine",
-        ],
-    );
+    let joined = join_tasks(&f, "Combine");
     f.ok(&["integrate", "3", &joined]);
     let before = f.calls();
     f.set("fixture-check", "#!/bin/sh\nexit 1\n");
@@ -659,7 +638,6 @@ fn claude_replay_uses_its_pinned_specialist_after_settings_change_and_waits_for_
     f.ok(&["implementer", "claude"]);
     benchmark_fixture(&f);
     f.set("capture", "yes");
-    f.set("mode", "ok");
     f.set("used", "85");
     f.ok(&[
         "bench",
@@ -751,7 +729,6 @@ fn gated_approval_stays_visible_in_main_and_drafts_are_local_importable_cases() 
     let f = Fixture::new();
     workflow(&f);
     let base = git(&f.repo, &["rev-parse", "HEAD"]);
-    f.set("mode", "ok");
     f.ok(&[
         "add",
         "fixture task",
