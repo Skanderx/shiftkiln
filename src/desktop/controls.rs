@@ -11,7 +11,7 @@ use gpui_base::{
     input::{IndentInline, InputState, OutdentInline, TextareaState},
 };
 
-// Wada 167 and 296. Slate casing, ecru wall and cream reading surface.
+// Wada 167 and 296. Slate navigation and cream reading surface.
 pub const PAPER: u32 = 0xf3ebd2;
 pub const WHITE: u32 = 0xfcf8ec;
 pub const INK: u32 = 0x253338;

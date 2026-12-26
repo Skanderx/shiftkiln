@@ -13,6 +13,8 @@ pub struct HumanReview {
     pub passed: BTreeSet<usize>,
     pub accepted_at: Option<i64>,
     pub saved: bool,
+    #[serde(default)]
+    pub deferred: bool,
     pub draft: Option<FixDraft>,
     pub fix_id: Option<u64>,
     pub(crate) screenshot: Option<String>,
@@ -92,6 +94,7 @@ pub enum ReviewEdit {
     Accept,
     Restart,
     SaveGuide(bool),
+    Defer(bool),
     Draft {
         step: usize,
         note: String,
@@ -262,8 +265,19 @@ impl Store {
                 None
             };
             let task = &mut state.tasks[pos];
+            let optional = task.acceptance_gate().is_none();
             let human = &mut task.human;
+            if !matches!(edit, ReviewEdit::SaveGuide(_) | ReviewEdit::Defer(_)) {
+                human.deferred = false;
+            }
             match edit {
+                ReviewEdit::Defer(value) => {
+                    ensure!(
+                        optional && human.status() == HumanStatus::Pending,
+                        "Only optional, pending reviews can be deferred"
+                    );
+                    human.deferred = value;
+                }
                 ReviewEdit::Step(n, passed) => {
                     ensure!(
                         human.status() == HumanStatus::Pending,

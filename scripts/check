@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
 python3 -I tests/try_ios.py
+python3 -I tests/memory_backup.py
 if [[ "$(uname -s)" == Darwin ]]; then
     cargo clippy --locked --features ui-tests --all-targets -- -D warnings
     cargo test --locked --features ui-tests

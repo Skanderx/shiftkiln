@@ -321,10 +321,17 @@ impl Panel {
                         })),
                 );
         if let Some(r) = f.routes.iter().find(|r| &r.name == chosen) {
+            let review = self.draft_review(cx);
             body = body.child(small(format!(
-                "{} → local checks → {}",
-                r.implement_worker, r.review_worker
+                "{} · {} · local checks",
+                r.implement_worker,
+                review.label()
             )));
+            if review != ReviewMode::Independent {
+                body = body.child(small(
+                    "The implementer receives this workflow’s review instructions.",
+                ));
+            }
             if let Some(p) = r.implementer.filter(|p| *p != self.implementer) {
                 body = body.child(label(
                     format!(

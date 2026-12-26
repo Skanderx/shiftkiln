@@ -1,8 +1,16 @@
 # Try a finished change
 
-In **Queue → Finished**, open a task marked **To try**. Its detail shows the local commit, the automated result and your checklist. You can try an older result while the worker is paused or busy on another task. The queue can keep moving while you review.
+Open **Queue → Needs you** to answer questions, inspect held checks, integrate work or try a result. The list puts decisions with more downstream work first. **Finished** still lists every completed result. Its detail shows the local commit, the automated result and your checklist. You can try an older result while the worker is paused or busy on another task. The queue can keep moving while you review.
 
-![A finished Paperfold task shows the reviewed commit, an iOS launch button and two steps for checking ruler alignment.](interface/try.png)
+![A finished task in Needs you. Codex suggests rotating the paper while holding the ruler. The checklist still reads zero of two, and a passed check has one local file.](interface/verification.png)
+
+Under **Verification**, choose **Show files** beside a check to see what the host saved for that attempt. A screenshot can show where the ruler ended up. To check whether it stayed aligned throughout a turn, try the gesture yourself. **Codex suggests checking** highlights one behavior from the review. It leaves your checklist unchanged.
+
+Run `shiftkiln proof 1` to inspect the tree, earlier checks, missing evidence and local folders for task 1. On a recurring failure, **Save regression draft** prepares a private case at the starting commit for a project with an active [workflow](open-factory.md). It never launches a replay.
+
+**Later** sets an optional review aside. Choose **Show … in main or deferred** to find it again, or open **Finished** and choose **Restore review**. The CLI equivalents are `shiftkiln review 7 defer` and `shiftkiln review 7 restore`. Required approvals and correction drafts stay visible.
+
+The app checks up to 4,096 commits in each repository's local main branch. It refreshes on opening the inbox. A match only establishes ancestry. Reverts can change behavior, and a squash, missing branch or shallow history can hide an integration. Only your explicit acceptance can release a gate.
 
 ## Set up Try once per repository
 

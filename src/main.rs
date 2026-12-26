@@ -1,15 +1,19 @@
 #[path = "cli/audit.rs"]
 mod audit;
+#[path = "cli/decisions.rs"]
+mod decisions;
 #[path = "cli/factory.rs"]
 mod factory_cli;
+#[path = "cli/memory.rs"]
+mod memory_cli;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use factory_cli::{BenchAction, FactoryAction, bench, factory};
 use serde::Serialize;
 use serde_json::json;
 use shiftkiln::{
-    Provider, REVIEWER, ReviewEdit, Schedule, Screenshot, State, Status, Store, Submission, Task,
-    Worker, local_time, now,
+    Provider, ReviewEdit, Schedule, Screenshot, State, Status, Store, Submission, Task, Worker,
+    local_time, now,
 };
 use std::{
     io::{self, Read},
@@ -36,6 +40,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Find local project sources. Nothing is sent to a provider.
+    Memory(memory_cli::Sources),
+    /// Read or revise a project requirement with its evidence.
+    Spec(memory_cli::Specs),
     /// Plan, queue or evaluate historical cases. Only queue creates work.
     Bench {
         #[command(subcommand)]
@@ -69,6 +77,9 @@ enum Action {
         /// Task context. Use - to read from stdin.
         #[arg(long)]
         prompt: Option<String>,
+        /// Attach a current spec ID to this task's model calls. Repeat up to 8 times.
+        #[arg(long = "spec")]
+        specs: Vec<i64>,
         /// What must be true for this change to count as done.
         #[arg(long)]
         accept: Option<String>,
@@ -90,6 +101,15 @@ enum Action {
         /// Reject the task if the selected implementer differs from this provider.
         #[arg(long)]
         expect_implementer: Option<Provider>,
+        /// Require this effective review policy, including workflow restrictions.
+        #[arg(long, value_enum)]
+        expect_review: Option<shiftkiln::ReviewMode>,
+        /// Reject changes to the expected research selection.
+        #[arg(long, value_parser = ["on", "off"])]
+        expect_research: Option<String>,
+        /// Override light research for this task only. On spends a separate call.
+        #[arg(long, value_parser = ["on", "off"])]
+        research: Option<String>,
         /// Choose a named route in the imported factory (default if omitted).
         #[arg(long)]
         route: Option<String>,
@@ -100,7 +120,19 @@ enum Action {
     /// Pin an existing combined commit for a task with several prerequisites.
     Integrate { id: u64, commit: String },
     /// Show independent branches, their pinned bases and unfinished prerequisites.
-    Plan,
+    Plan {
+        /// Include the first blocker, downstream tasks and resource availability.
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Decisions across repositories, ordered by downstream work then age.
+    Inbox {
+        /// Include optional reviews already in local main or set aside.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect local verification and evidence for a task.
+    Proof { id: u64 },
     /// Allow two independent Git tasks to overlap. One call per provider and one check at a time.
     Parallel {
         #[arg(value_parser = ["on", "off"])]
@@ -130,7 +162,32 @@ enum Action {
     Resume,
     /// Set the daily local work window (22:00-07:00) or allow all hours (off).
     Schedule { range: String },
-    /// Choose who implements future tasks. Codex reviews every task.
+    /// Inspect a local, redacted live brief. A question requires a configured provider.
+    Foreman {
+        id: Option<u64>,
+        /// Ask a single status question. Use - to read it from stdin.
+        #[arg(long, requires = "provider")]
+        ask: Option<String>,
+        /// Must match the foreman in Settings.
+        #[arg(long, value_enum, requires = "ask")]
+        provider: Option<Provider>,
+    },
+    /// View or change the foreman and agent defaults for future tasks.
+    Agents {
+        /// Local status is free. Choose a provider to allow explicit questions.
+        #[arg(long, value_enum)]
+        foreman: Option<shiftkiln::Foreman>,
+        /// Independent starts a separate read-only Codex review. Same-session asks the builder to review its own edits.
+        #[arg(long, value_enum)]
+        review: Option<shiftkiln::ReviewMode>,
+        /// Start a separate five-minute read-only scan with Haiku or GPT-6 Luna.
+        #[arg(long, value_parser = ["on", "off"])]
+        research: Option<String>,
+        /// Let the implementer see project review instructions on ungated routes.
+        #[arg(long, value_parser = ["on", "off"])]
+        include_workflows: Option<String>,
+    },
+    /// Choose who implements future tasks.
     Implementer { provider: Provider },
     /// Stop starting calls to a provider at this percentage used.
     Limit {
@@ -181,6 +238,10 @@ enum ReviewAction {
     Accept,
     /// Clear the decision and replay this guide.
     Restart,
+    /// Set an optional review aside without accepting it.
+    Defer,
+    /// Return a deferred review to the inbox.
+    Restore,
     /// Pin this guide in the new task form for the same repository.
     SaveGuide,
     /// Remove this guide from the new task form.
@@ -218,15 +279,17 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
 fn summary(t: &Task, s: &State) -> serde_json::Value {
     json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
-        "implementer":t.implementer,"reviewer":REVIEWER,"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+        "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
         "human_review":(t.status == Status::Done).then(||t.human.status()),
+        "spec_ids": t.specs.iter().map(|spec| spec.id).collect::<Vec<_>>(),
         "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
-        "phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
+        "stage":t.phase.stage(),"phase":t.phase,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),"attempts":t.attempts,"commit":t.commit,"updated_at":t.updated_at})
 }
 
-fn plan(store: &Store, as_json: bool) -> Result<()> {
+fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
     let s = store.read()?;
     let at = now();
+    let graph = explain.then(|| shiftkiln::WaitGraph::new(&s));
     let mut items = Vec::new();
     let mut ready = Vec::new();
     let mut lines = Vec::new();
@@ -275,11 +338,16 @@ fn plan(store: &Store, as_json: bool) -> Result<()> {
             t.branch(),
             t.title
         ));
-        items.push(
-            json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
-            "title":t.title,"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
-            "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)}),
-        );
+        let mut item = json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
+            "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),
+            "title":t.title,"stage":t.phase.stage(),"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
+            "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)});
+        if let Some(graph) = &graph {
+            let info = s.explain(t, at, graph);
+            lines.push(decisions::explanation(&info));
+            item["explanation"] = serde_json::to_value(info)?;
+        }
+        items.push(item);
     }
     let next = s.next_step(at);
     let mode = if s.parallel {
@@ -303,12 +371,12 @@ fn plan(store: &Store, as_json: bool) -> Result<()> {
     if !s.parallel && ready.len() + s.running().count() > 1 {
         output.push_str("\nUse shiftkiln parallel on to overlap independent tasks.");
     }
-    emit(
-        as_json,
-        &json!({"parallel":s.parallel,"paused":s.paused,"next_step":next,
-        "ready":ready,"running":s.running().map(|a|a.id).collect::<Vec<_>>(),"tasks":items}),
-        output,
-    )
+    let mut report = json!({"parallel":s.parallel,"paused":s.paused,"next_step":next,
+        "ready":ready,"running":s.running().map(|a|a.id).collect::<Vec<_>>(),"tasks":items});
+    if explain {
+        report["capacity"] = decisions::capacity(&s, store.online()?, at, &mut output);
+    }
+    emit(as_json, &report, output)
 }
 
 fn status(store: &Store, as_json: bool) -> Result<()> {
@@ -353,15 +421,17 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         "One task at a time"
     };
     let msg = format!(
-        "{} · {}{deadline}\nWorker {worker} · {hours} local · {concurrency}\nNew tasks · {} implements · Codex reviews\n{usage}\n{queued} queued · {held} held{input} · {done} done · {to_review} to review",
+        "{} · {}{deadline}\nWorker {worker} · {hours} local · {concurrency}\nNew tasks · {} implements · {} · Foreman {}\n{usage}\n{queued} queued · {held} held{input} · {done} done · {to_review} to review",
         v.mode.label(),
         v.reason,
-        s.implementer.label()
+        s.implementer.label(),
+        s.agents.summary(),
+        s.foreman.label()
     );
     emit(
         as_json,
         &json!({"version":s.version,"worker":v,"factories":s.factories.iter().map(|(root,f)|json!({"root":root,"factory":f.summary()})).collect::<Vec<_>>(),"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
-        "implementer":s.implementer,"reviewer":REVIEWER,
+        "implementer":s.implementer,"reviewer":s.agents.review.reviewer(s.implementer),"agents":s.agents,"foreman":s.foreman,
         "providers":{"codex":s.codex,"claude":s.claude},
         "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"to_review":to_review,"active":s.active,"running":s.running().collect::<Vec<_>>(),"parallel":s.parallel,"projects":s.projects}),
         msg,
@@ -399,7 +469,7 @@ fn review_view(t: &Task) -> serde_json::Value {
     json!({
         "id": t.id, "commit": t.commit, "status": t.human.status(),
         "revision": t.human.revision, "steps": t.guide(), "passed": t.human.passed,
-        "saved": t.human.saved, "accepted_at": t.human.accepted_at,
+        "saved": t.human.saved, "accepted_at": t.human.accepted_at, "deferred":t.human.deferred,
         "has_screenshot": t.human.has_screenshot(), "fix_id": t.human.fix_id,
     })
 }
@@ -456,6 +526,8 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
         Some(ReviewAction::Uncheck { step }) => Some(ReviewEdit::Step(step, false)),
         Some(ReviewAction::Accept) => Some(ReviewEdit::Accept),
         Some(ReviewAction::Restart) => Some(ReviewEdit::Restart),
+        Some(ReviewAction::Defer) => Some(ReviewEdit::Defer(true)),
+        Some(ReviewAction::Restore) => Some(ReviewEdit::Defer(false)),
         Some(ReviewAction::SaveGuide) => Some(ReviewEdit::SaveGuide(true)),
         Some(ReviewAction::UnsaveGuide) => Some(ReviewEdit::SaveGuide(false)),
         None => None,
@@ -481,6 +553,9 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
     if let Some(fix) = task.human.fix_id {
         lines.push(format!("Correction · shiftkiln show {fix}"));
     }
+    if task.human.deferred {
+        lines.push(format!("Deferred · shiftkiln review {id} restore"));
+    }
     if task.human.saved {
         lines.push(format!("Guide saved · add --guide-from {id}"));
     }
@@ -501,11 +576,24 @@ fn execute(cli: Cli) -> Result<()> {
     let auditing = matches!(cli.command, Some(Action::Audit));
     let store = if auditing {
         Store::inspect(cli.home).map_err(|_| anyhow::anyhow!("audit_unavailable"))?
+    } else if matches!(
+        cli.command,
+        Some(
+            Action::Inbox { .. }
+                | Action::Proof { .. }
+                | Action::Plan { explain: true }
+                | Action::Memory(_)
+                | Action::Spec(_)
+        )
+    ) {
+        Store::inspect(cli.home)?
     } else {
         Store::open(cli.home)?
     };
     let j = cli.json;
     match cli.command.unwrap_or(Action::Status) {
+        Action::Memory(args) => args.run(&store, j),
+        Action::Spec(args) => args.run(&store, j),
         Action::Factory { action } => factory(&store, action, j),
         Action::Bench { action } => bench(&store, action, j),
         Action::Init {
@@ -538,12 +626,16 @@ fn execute(cli: Cli) -> Result<()> {
         Action::Add {
             title,
             prompt,
+            specs,
             accept,
             steps,
             guide_from,
             key,
             after,
             expect_implementer,
+            expect_review,
+            expect_research,
+            research,
             route,
             expect_factory,
             repo,
@@ -562,6 +654,7 @@ fn execute(cli: Cli) -> Result<()> {
                 repo: repo.as_deref(),
                 title: &title,
                 prompt: &details,
+                specs: &specs,
                 acceptance: accept.as_deref(),
                 steps: &steps,
                 guide_from,
@@ -569,6 +662,9 @@ fn execute(cli: Cli) -> Result<()> {
                 after: after.first().copied(),
                 also_after: after.get(1..).unwrap_or_default(),
                 expected: expect_implementer,
+                expect_review,
+                expect_research: expect_research.map(|v| v == "on"),
+                research: research.map(|v| v == "on"),
                 route: route.as_deref(),
                 expect_factory: expect_factory.as_deref(),
             })?;
@@ -577,11 +673,11 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &summary(&t, &s),
                 format!(
-                    "#{} · {} · {} · {} implements · Codex reviews\n{}",
+                    "#{} · {} · {} · {}\n{}",
                     t.id,
                     t.status_label(s.is_active(t.id)),
                     t.title,
-                    t.implementer.label(),
+                    t.role_summary(),
                     s.overview(store.online()?, now()).reason
                 ),
             )
@@ -596,7 +692,9 @@ fn execute(cli: Cli) -> Result<()> {
                 ),
             )
         }
-        Action::Plan => plan(&store, j),
+        Action::Plan { explain } => plan(&store, j, explain),
+        Action::Inbox { all } => decisions::inbox(&store, j, all),
+        Action::Proof { id } => decisions::proof(&store, j, id),
         Action::Parallel { mode } => {
             store.set_parallel(mode == "on")?;
             status(&store, j)
@@ -630,10 +728,22 @@ fn execute(cli: Cli) -> Result<()> {
                     stats.check_ms as f64 / 1000.
                 ),
                 format!(
+                    "Research {:.1}s · Implement {:.1}s · Quick {:.1}s · Review {:.1}s · Full {:.1}s · Integration {:.1}s",
+                    stats.research_ms as f64 / 1000.,
+                    stats.implementation_ms as f64 / 1000.,
+                    stats.quick_check_ms as f64 / 1000.,
+                    stats.review_ms as f64 / 1000.,
+                    stats.full_check_ms as f64 / 1000.,
+                    stats.integration_ms as f64 / 1000.
+                ),
+                format!(
                     "Provider limits {} · Step errors {} · Interruptions {}",
                     stats.limits, stats.failures, stats.interruptions
                 ),
             ];
+            if let Some(verdicts) = stats.verification.description() {
+                lines.push(verdicts);
+            }
             for (label, p) in [
                 ("Claude", &stats.providers.claude),
                 ("Codex", &stats.providers.codex),
@@ -651,9 +761,9 @@ fn execute(cli: Cli) -> Result<()> {
                     },
                 );
                 lines.push(format!(
-                    "{label} · Attempts {} · Reviews {} · {:.1}s · {tokens}",
-                    p.attempts,
-                    p.reviews,
+                    "{label} · Calls {} · Research {} · Independent reviews {} · Self-reviews {} · {:.1}s · {tokens}",
+                    p.attempts, p.research,
+                    p.reviews, p.self_reviews,
                     p.elapsed_ms as f64 / 1000.
                 ));
             }
@@ -675,7 +785,7 @@ fn execute(cli: Cli) -> Result<()> {
                 lines.push(format!(
                     "#{}  {state:<10} {:<12} {} implements · {} · {}{wait}{human}",
                     t.id,
-                    t.phase.label(),
+                    t.phase.step_label(),
                     t.implementer.label(),
                     t.project.name(),
                     t.title
@@ -705,11 +815,11 @@ fn execute(cli: Cli) -> Result<()> {
                 ),
                 format!(
                     "{} · {} implementation {}",
-                    t.phase.label(),
+                    t.phase.step_label(),
                     t.attempts,
                     if t.attempts == 1 { "call" } else { "calls" }
                 ),
-                format!("{} implements · Codex reviews", t.implementer.label()),
+                t.role_summary(),
                 t.prompt.clone(),
                 format!(
                     "Branch {}\nWorktree {}\nCheck logs {}",
@@ -718,6 +828,12 @@ fn execute(cli: Cli) -> Result<()> {
                     logs.display()
                 ),
             ];
+            for spec in &t.specs {
+                lines.push(format!(
+                    "Attached spec {} #{}  {}\n{}",
+                    spec.key, spec.id, spec.title, spec.text
+                ));
+            }
             if let Some(f) = &t.factory {
                 lines.push(format!("{} · {} · {}", f.name, f.route.name, f.fingerprint));
                 if let Some(gate) = t.acceptance_gate() {
@@ -789,7 +905,7 @@ fn execute(cli: Cli) -> Result<()> {
                 lines.push(format!(
                     "{}  {}  {}s  {}",
                     local_time(e.at),
-                    e.phase.label(),
+                    e.phase.step_label(),
                     e.seconds,
                     e.message
                 ))
@@ -798,7 +914,9 @@ fn execute(cli: Cli) -> Result<()> {
             let mut task = serde_json::to_value(t)?;
             if let Some(fields) = task.as_object_mut() {
                 fields.remove("local_failure");
+                fields.remove("research_notes");
                 fields.remove("human");
+                fields.insert("stage".into(), json!(t.phase.stage()));
                 fields.insert(
                     "factory".into(),
                     json!(t.factory.as_ref().map(|f| f.summary())),
@@ -825,7 +943,7 @@ fn execute(cli: Cli) -> Result<()> {
                 j,
                 &json!({
                     "task":task,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),
-                    "reviewer":REVIEWER, "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+                    "reviewer":t.reviewer(),"review_path":t.review_path(),"review_mode":t.review_mode(), "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
                     "active":s.active_for(id),
                     "events":events,
                     "branch":t.branch(),
@@ -865,6 +983,56 @@ fn execute(cli: Cli) -> Result<()> {
                 Some(range.parse()?)
             })?;
             status(&store, j)
+        }
+        Action::Foreman { id, ask, provider } => {
+            if let (Some(mut question), Some(p)) = (ask, provider) {
+                if question == "-" {
+                    question.clear();
+                    io::stdin().take(1025).read_to_string(&mut question)?;
+                    ensure!(question.len() <= 1024, "Question too long.");
+                }
+                let answer = store.ask_foreman(p, id, &question)?;
+                emit(j, &answer, &answer.answer)
+            } else {
+                let brief = store.read()?.brief(store.online()?, id, now())?;
+                emit(j, &brief, brief.lines().join("\n"))
+            }
+        }
+        Action::Agents {
+            review,
+            research,
+            include_workflows,
+            foreman,
+        } => {
+            let before = store.read()?.preferences();
+            let mut edited = before.clone();
+            if let Some(v) = foreman {
+                edited.foreman = v;
+            }
+            if let Some(mode) = review {
+                edited.agents.review = mode;
+            }
+            if let Some(v) = research {
+                edited.agents.research = v == "on";
+            }
+            if let Some(v) = include_workflows {
+                edited.agents.include_workflows = v == "on";
+            }
+            if before != edited {
+                store.configure(&before, edited)?;
+            }
+            let state = store.read()?;
+            let mut agents = serde_json::to_value(state.agents)?;
+            agents["foreman"] = json!(state.foreman);
+            emit(
+                j,
+                &agents,
+                format!(
+                    "{} · Foreman {}",
+                    state.agents.summary(),
+                    state.foreman.label()
+                ),
+            )
         }
         Action::Implementer { provider } => {
             store.set_implementer(provider)?;

@@ -19,6 +19,8 @@ pub struct Submission<'a> {
     pub repo: Option<&'a Path>,
     pub title: &'a str,
     pub prompt: &'a str,
+    /// Exact revisions selected when drafting. Empty keeps project memory private.
+    pub specs: &'a [i64],
     pub acceptance: Option<&'a str>,
     pub steps: &'a [String],
     pub guide_from: Option<u64>,
@@ -26,6 +28,9 @@ pub struct Submission<'a> {
     pub after: Option<u64>,
     pub also_after: &'a [u64],
     pub expected: Option<Provider>,
+    pub expect_review: Option<crate::ReviewMode>,
+    pub expect_research: Option<bool>,
+    pub research: Option<bool>,
     pub route: Option<&'a str>,
     /// Empty means the caller saw a repository without a definition.
     pub expect_factory: Option<&'a str>,
@@ -34,7 +39,7 @@ pub struct Submission<'a> {
 /// Callers cannot bypass approval or override a Git base through Submission.
 /// Only a confirmed owner correction or a validated replay uses these paths.
 pub(crate) enum Origin<'a> {
-    New,
+    New(&'a Store),
     Correction,
     Replay {
         base: &'a str,
@@ -68,10 +73,24 @@ fn decode_state(bytes: &[u8]) -> Result<State> {
             }
             serde_json::from_value(old)?
         }
-        2..=5 => serde_json::from_slice(bytes)?,
-        QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
+        2..=6 => serde_json::from_slice(bytes)?,
+        // v7 already has tree-bound receipts. Keep them intact and default to
+        // separate review and no extra sessions on every existing task.
+        7 | 8 | QUEUE_VERSION => return Ok(serde_json::from_slice(bytes)?),
         _ => bail!("Unsupported queue version. Check for a newer Shiftkiln release."),
     };
+    // The previous worker ran the full check before review. Finish its current
+    // candidate in that order, without repeating checks or losing approvals.
+    for t in &mut state.tasks {
+        t.verification = Default::default();
+        t.verification.legacy_order = matches!(
+            t.phase,
+            Phase::QuickCheck | Phase::Check | Phase::Review | Phase::Commit
+        );
+    }
+    if version == 6 {
+        return Ok(state);
+    }
     state.factories.clear();
     for t in &mut state.tasks {
         t.factory = None;
@@ -379,7 +398,7 @@ impl Store {
     }
 
     pub fn submit(&self, input: Submission<'_>) -> Result<Task> {
-        self.update(|s| Self::append(s, input, Origin::New))
+        self.update(|s| Self::append(s, input, Origin::New(self)))
     }
 
     pub(crate) fn append(s: &mut State, input: Submission<'_>, origin: Origin<'_>) -> Result<Task> {
@@ -390,14 +409,27 @@ impl Store {
             guide_from,
             title,
             prompt,
+            specs,
             acceptance,
             key,
             after,
             also_after,
             expected,
+            expect_review,
+            expect_research,
+            research,
             route,
             expect_factory,
         } = input;
+        let check_agents = |t: &Task| -> Result<()> {
+            ensure!(
+                expect_review.is_none_or(|mode| mode == t.review_mode())
+                    && expect_research.is_none_or(|on| on == t.agents.research)
+                    && research.is_none_or(|on| on == t.agents.research),
+                "Review or research differs from the expected plan. Confirm the agent settings before submitting."
+            );
+            Ok(())
+        };
         let check_factory = |actual: Option<&str>| -> Result<()> {
             ensure!(
                 expect_factory.is_none_or(|p| p == actual.unwrap_or_default()),
@@ -503,6 +535,7 @@ impl Store {
             ensure!(
                 t.title == title
                     && t.prompt == prompt
+                    && t.specs.iter().map(|item| item.id).eq(specs.iter().copied())
                     && t.acceptance.as_deref() == acceptance
                     && t.steps == steps
                     && t.guide_from == guide_from
@@ -516,6 +549,7 @@ impl Store {
                 "That key belongs to a different task. Inspect it or use a new key."
             );
             check_provider(t.implementer)?;
+            check_agents(t)?;
             check_factory(t.factory.as_ref().map(|f| f.fingerprint.as_str()))?;
             return Ok(t.clone());
         }
@@ -554,9 +588,24 @@ impl Store {
             .checked_add(1)
             .context("Task ID overflow")?;
         let at = now();
+        let pinned = match origin {
+            Origin::New(store) if !specs.is_empty() => {
+                crate::memory::Memory::pin(store, &project.root, specs)?
+            }
+            _ => Vec::new(),
+        };
         let task = Task {
             id,
             implementer: s.implementer,
+            agents: if matches!(origin, Origin::New(_)) {
+                crate::AgentSettings {
+                    research: research.unwrap_or(s.agents.research),
+                    ..s.agents
+                }
+            } else {
+                Default::default()
+            },
+            research_notes: String::new(),
             // Try uses the current registration, never a command from task data.
             project: Project {
                 try_command: None,
@@ -564,6 +613,7 @@ impl Store {
             },
             title: title.into(),
             prompt: prompt.into(),
+            specs: pinned,
             acceptance: acceptance.map(str::to_owned),
             steps,
             guide_from,
@@ -591,6 +641,7 @@ impl Store {
             base: String::new(),
             tree: String::new(),
             local_failure: String::new(),
+            verification: Default::default(),
             commit: None,
             note: String::new(),
             blocker: None,
@@ -602,6 +653,7 @@ impl Store {
             revised: false,
             interrupted: false,
         };
+        check_agents(&task)?;
         s.tasks.push(task.clone());
         Ok(task)
     }
@@ -685,6 +737,22 @@ impl Store {
                 edited.claude_limit,
             )?;
             merge(&mut s.parallel, &original.parallel, edited.parallel)?;
+            merge(&mut s.foreman, &original.foreman, edited.foreman)?;
+            merge(
+                &mut s.agents.review,
+                &original.agents.review,
+                edited.agents.review,
+            )?;
+            merge(
+                &mut s.agents.research,
+                &original.agents.research,
+                edited.agents.research,
+            )?;
+            merge(
+                &mut s.agents.include_workflows,
+                &original.agents.include_workflows,
+                edited.agents.include_workflows,
+            )?;
             merge(&mut s.schedule, &original.schedule, edited.schedule)
         })
     }
@@ -736,7 +804,7 @@ impl Store {
             // implementation and fresh verification, never straight to commit.
             if !note.trim().is_empty() {
                 ensure!(t.phase!=Phase::Integration,"Retry the combined check without a note. To replace this base, cancel and requeue the task.");
-                if !t.base.is_empty() {
+                if !t.base.is_empty() && t.phase != Phase::Research {
                     t.phase = Phase::Implement;
                 }
                 t.guidance = note.trim().into();
@@ -747,9 +815,22 @@ impl Store {
                 }
                 t.feedback.clear();
                 t.tree.clear();
+                t.verification.reset();
                 t.review.clear();
             }
-            t.revised = false;
+            // Retrying an interrupted check is a local operation. A failed
+            // rerun must not silently replenish a spent model repair.
+            let local_rerun = note.trim().is_empty()
+                && matches!(t.phase, Phase::QuickCheck | Phase::Check)
+                && t.verification.last_check().is_some_and(|r| {
+                    r.phase == t.phase
+                        && r.attempt == t.attempts
+                        && r.tree == t.tree
+                        && r.outcome() == "incomplete"
+                });
+            if !local_rerun {
+                t.revised = false;
+            }
             t.interrupted = false;
             t.blocker = None;
             t.status = Status::Queued;

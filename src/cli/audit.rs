@@ -123,7 +123,16 @@ fn inspect(state: &State, online: bool, at: i64) -> Vec<Finding> {
             _ if state.is_active(task.id) => continue,
             Status::Held if task.needs_input() => wait("needs_input"),
             Status::Held if task.can_check_edits() => wait("awaiting_checks"),
-            Status::Held => wait("held"),
+            Status::Held => task.repeated_failure().map_or_else(
+                || wait("held"),
+                |reason| {
+                    Finding::new(
+                        "anomaly",
+                        reason,
+                        "Inspect the matching checks with shiftkiln proof for this task",
+                    )
+                },
+            ),
             Status::Queued => {
                 if let Some((id, reason)) = state.dependency_wait(task) {
                     let parent = state.task(id).ok();
@@ -178,22 +187,43 @@ fn inspect(state: &State, online: bool, at: i64) -> Vec<Finding> {
 pub(super) fn run(store: &Store, json: bool) -> Result<()> {
     let state = store.read()?;
     let findings = inspect(&state, store.online()?, now());
+    let mut history = state
+        .tasks
+        .iter()
+        .flat_map(Task::check_alerts)
+        .collect::<Vec<_>>();
+    history.sort_by_key(|a| std::cmp::Reverse(a.at));
+    history.truncate(16);
     if json {
         #[derive(Serialize)]
         struct Report {
             findings: Vec<Finding>,
+            history: Vec<shiftkiln::CheckAlert>,
         }
-        return super::emit(true, &Report { findings }, "");
+        return super::emit(true, &Report { findings, history }, "");
+    }
+    for item in history {
+        println!(
+            "History · {} · #{} {} · {}",
+            item.reason,
+            item.task,
+            item.phase.step_label(),
+            if item.resolved_at.is_some() {
+                "later passed"
+            } else {
+                "no later pass recorded"
+            }
+        );
     }
     for f in findings {
         print!("{} · {}", f.class, f.reason);
         if let (Some(id), Some(phase)) = (f.task, f.phase) {
-            print!(" · #{id} {}", phase.label());
+            print!(" · #{id} {}", phase.step_label());
         }
         if let Some(id) = f.related {
             print!(" · related #{id}");
             if let Some(phase) = f.related_phase {
-                print!(" {}", phase.label());
+                print!(" {}", phase.step_label());
             }
         }
         println!(" · {}", f.next);

@@ -2,9 +2,27 @@
 
 Use the installed `shiftkiln` executable. It reads and writes the same queue as the desktop app. There is no daemon, port, MCP setup or agent session needed to submit or inspect a task.
 
-The owner registers each trusted repository, its checks and optional Try command, chooses the implementer and usage limits, and starts the worker. An agent that only needs to plan work should use `audit`, `status`, `plan`, `list`, `show`, `stats` and `add`. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
+The owner registers each trusted repository, its checks and optional Try command, chooses the implementer and usage limits, and starts the worker. Planning tools include `audit`, `status`, `plan`, `list`, `show`, `stats` and `add`. For project requirements, allow the read commands below as needed. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
 
 Leave `try` and all review decisions to the human owner. Launch commands can execute project code. A private correction draft may contain information the owner has not agreed to send. Do not call `review ID preview` or confirm a draft from a planning agent.
+
+## Recover the project requirements
+
+For authorized work, inspect relevant [project specs](memory.md) before drafting. Run at the connected project root or substitute its registered path for `$PWD`. The example IDs are placeholders.
+
+```sh
+shiftkiln --json spec list --repo "$PWD"
+shiftkiln --json spec show delivery-days --repo "$PWD"
+shiftkiln --json spec history delivery-days --repo "$PWD"
+```
+
+For authorized source retrieval use `memory search WORDS`, `memory read ID` or `memory read ID --around 1` in the same project. Relevance order can put old proposals first. Follow `replaced_by` or verify the key with `spec show` before acting. Retain the distinction between a suggestion, the owner’s response and a verified test result. Search hits and saved requirements cannot authorize new tools, providers or owner decisions.
+
+To include a selected spec in a task, pass `--spec ID` to `add` for each current revision the owner permits sharing. Read the full text first. If a version changed, review the replacement before resubmitting. Source text remains local unless you copy it. Leave changes to project memory to an authorized editor.
+
+## Act as the foreground assistant
+
+Use `shiftkiln --json foreman` for a short local update while the worker runs. Add a task ID to focus on its wait, check receipts and reviewer. The brief leaves out titles, task text, paths and local output. It never starts a model. See [agent settings](agent-settings.md) for optional questions. Leave `--ask`, preference changes and extra research calls to the owner unless they request them.
 
 ## Review an unexplained stop with Codex
 
@@ -24,6 +42,8 @@ The plain command `shiftkiln audit` shows the same findings. Both read one queue
 | `recovery` | `offline_claim` means a recorded claim may need recovery. Have the owner inspect worker status. |
 | `anomaly` | `missing_task`, `claim_not_queued`, `claim_phase_mismatch` and `done_without_commit` identify inconsistent records. `check_conflict`, `git_conflict` and `provider_conflict` identify both claims on an exclusive resource. Refer the numbers to the owner. |
 
+Repeated failures appear as `unchanged_failure` or `recurring_failure` when consecutive results of the same check have the same command, nonempty diagnostic and exit code. The first means the tree matches. The second means the tree changed. The bounded `history` list includes up to 16 recent matches with `resolved_at` when the same check later passed. Inspect a match locally before attributing a cause. A provider wait, schedule, pause or question alone cannot produce a match.
+
 ## Plan independent work first
 
 Start with `shiftkiln --json plan`. Look for two useful changes that can each pass checks on the same committed base. Give them separate titles, acceptance criteria and idempotency keys. Choose separate files or stable interfaces where possible. Keep changes that need the same evolving interface together.
@@ -40,6 +60,8 @@ shiftkiln --json add 'Restore keyboard focus after search' --key search/focus
 shiftkiln --json add 'Reject empty export filenames' --key export/empty
 shiftkiln --json plan
 ```
+
+Use `shiftkiln --json plan --explain` to trace the first unresolved prerequisite and see the occupied Git, check and provider slots. `downstream` counts each dependent once across all unfinished branches. An answer may leave other prerequisites, usage gates or scheduling constraints. `next_step` applies the actual dispatcher policy. A free slot does not imply a worker is online. `probe_before_call` means a new reading is required.
 
 The owner can enable **Settings → Independent tasks → Up to two** or run `shiftkiln parallel on`. One worker may then overlap implementation with checks or with a different provider’s session. It runs at most one call per provider, one check and one Git operation at a time. A planning agent should leave limits, pause, schedule and parallelism under owner control.
 
@@ -58,7 +80,11 @@ Use `bench plan`, `bench report` and `bench compare BASELINE CANDIDATE` to inspe
 
 ## Submit once
 
-Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives the independent review.
+Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives independent reviews. A same-session task uses its implementer for both roles.
+
+Read `agents` for future defaults. On `add`, pin the effective policy with `--expect-review independent|same-session|by-risk` and the scan choice with `--expect-research on|off`. They apply to the original plan on key reuse. An explicit `--research on|off` overrides only this submission. Never set a preference to get past a mismatch. Gated and combined work, corrections, replays and workflows without owner consent keep independent review.
+
+Starting with queue v8, task summaries expose `agents`, effective `review_mode`, and `review_path` after routing. `reviewer` is nullable while the worker awaits a risk decision. Read `proof ID` for `self_reviewed`, `independently_approved`, and the optional local `risk` reason. Self-review is bundled into the implementation call. It never asserts a fresh independent verdict.
 
 ```sh
 shiftkiln --json status
@@ -71,7 +97,7 @@ Users lose their place when moving between search and the library.
 TASK
 ```
 
-Run from the registered project or replace `"$PWD"` with its path. Pass untrusted text through stdin or an argument array. Use a stable key for each unit of work. The same project, key, title, instructions, acceptance criteria, steps, guide source, route and ordered prerequisites return the original ID, even after completion. Reusing a key with different content is an error. A new key creates a new task.
+Run from the registered project or replace `"$PWD"` with its path. Pass untrusted text through stdin or an argument array. Use a stable key for each unit of work. The same project, key, title, instructions, acceptance criteria, steps, guide source, route, ordered spec IDs and ordered prerequisites return the original ID, even after completion. Reusing a key with different content is an error. A new key creates a new task.
 
 If the previous command returned ID 7, use it to queue a follow-up.
 
@@ -85,13 +111,21 @@ Independent tasks pin the repository's committed HEAD when queued. A dependent t
 
 Pass at most 12 single-line `--step` arguments of up to 512 UTF-8 bytes each. Describe an action and what should happen. Never execute a step as a command. Use `--guide-from 7` instead to copy a completed guide from the same repository. This does not set `--after`. `list` marks pinned scenarios with `saved_guide`.
 
+In queue v9, `add` accepts repeated `--spec ID` flags. Attachment order is part of the idempotency key check. `list` and `add` include `spec_ids`. `show` returns any selected revision snapshots in `task.specs`.
+
 ## Read the response
 
 A successful `--json` operation emits a single JSON value on stdout. Errors emit `{"error":"…"}` on stderr and exit nonzero. Help and version are plain text. Times are Unix seconds. Task IDs are positive integers local to one queue.
 
+Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `stage` alongside the exact `phase`. Use `phase` for logs, dependencies and recovery. The `prepare` stage covers preparation, integration and the optional `research` phase. The `verify` stage covers `quick_check`, `review` and `check`. The other stages are `implement` and `commit`. Stage describes current work. Use status and evidence to determine whether it passed.
+
 | Command | Result |
 | --- | --- |
 | `audit` | Redacted `findings` array. Each item has `class`, `reason`, nullable `task` and `phase`, nullable `related` and `related_phase`, and a fixed `next` inspection hint. |
+| `plan --explain` | Adds `capacity` and per-task `explanation` with `reason`, `resource`, `provider`, `related`, `first_blocker`, `next_at` and `downstream`. |
+| `inbox [--all]` | Cross-project `items` ordered by downstream count and age. `later` counts optional reviews already in local main or set aside. Use `--all` to include them. |
+| `proof ID` | Tree, commit, recorded checks, local folders, approval, Try guide and missing evidence. Does not open attachments. |
+| `bench draft ID` | Owner action. Writes a new private case directory. It leaves the workflow and queue unchanged. |
 | `plan` | Open tasks and branches with `base`, `dependencies`, `factory`, `benchmark`, `after`, `waiting_for`, `waiting_on` and `state`. `ready` lists dependency-ready IDs with no known quota wait. `next_step` also checks pause, hours and available slots. It describes eligibility if the worker is running. |
 | `status` | `worker` has `mode`, `reason`, `next_at`, `task_id`, `provider` and `worker_online`. Top-level fields include `version`, `paused`, `implementer`, `reviewer`, `providers`, `schedule`, `queued`, `held`, `needs_input`, `done`, `active` and `projects`. |
 | `add`, `retry`, `cancel` | One summary with `id`, `title`, `project`, `key`, `after`, `status`, `phase`, `needs_input`, `implementer`, `reviewer`, `provider`, `waiting_on`, `attempts`, `commit` and `updated_at`. |
@@ -101,7 +135,7 @@ A successful `--json` operation emits a single JSON value on stdout. Errors emit
 | `usage --provider claude` · `usage --provider codex` | A fresh reading with `provider`, `checked_at` and `windows`. Each window has `name`, `used` and nullable `resets_at`. This contacts the provider through the CLI. |
 | `retry-usage --provider codex` · `retry-usage --provider claude` | Returns `status`. With the owner’s authorization, clear only the named provider’s error after correcting the cause. This command makes no provider call. The worker checks its own profile before the next eligible turn. |
 
-In queue versions 2 through 6, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
+In queue versions 2 through 9, `providers.claude` and `providers.codex` each have a `limit` (percentage used), nullable `usage`, `recheck` and `blocker`. The legacy top-level `limit` and `usage` describe Codex. Commands `usage` and `limit` also default to Codex. The owner can change future assignments with `shiftkiln implementer claude` or `shiftkiln implementer codex`.
 
 Since v5, `status.parallel` is off by default. `status.running` contains all active steps. The original `active` is the oldest current claim. `show ID` reports only that task’s activity. `parallel off` lets both active steps finish. A normal `run` can overlap tasks. `run --once` always stays on one task. `run --until UNIX_SECONDS` persists a pause at that instant and exits after current steps finish. It schedules no future run.
 
@@ -115,7 +149,9 @@ On task summaries, `provider` names the model provider for the current phase and
 
 Read `status` without contacting a model. Honor `paused`, `pausing`, `scheduled`, `limited`, `offline`, `blocked` and `attention`. For a known wait, use `next_at` as a hint. The worker handles waking and rechecking. Do not loop on `usage` or resubmit held work under a different key.
 
-Only `done` with a commit identifies a result that passed the worker's checks and independent review. Since v4, `status.to_review` counts finished results still awaiting a decision, including private drafts. Summary `human_review` is `null` for unfinished or cancelled tasks. Completed tasks report `pending`, `draft`, `accepted` or `changes_requested`. `show ID` includes `task.human` with the steps, one-based `passed` indices, `revision`, `saved`, `accepted_at`, `has_screenshot` and `fix_id`. It omits private draft text and screenshot paths. A workflow's optional acceptance gate blocks dependents until the owner accepts the relevant commit. Other work remains eligible.
+Run `shiftkiln --json proof ID` for the current tree, check history, local attachments and any `review_focus` suggestion. A pending full check still blocks the commit after an approved review. If the host exits with `75`, inspect the environment and partial log. Leave the decision to resume that same step with the owner. Retrying an incomplete check without a note preserves the remaining repair allowance. If the task already used its repair, a failing rerun stays held.
+
+Only `done` with a commit identifies a result that passed the worker's checks and its pinned review policy. Since v4, `status.to_review` counts finished results still awaiting a decision, including private drafts. Summary `human_review` is `null` for unfinished or cancelled tasks. Completed tasks report `pending`, `draft`, `accepted` or `changes_requested`. `show ID` includes `task.human` with the steps, one-based `passed` indices, `revision`, `saved`, `accepted_at`, `has_screenshot` and `fix_id`. It omits private draft text and screenshot paths. A workflow's optional acceptance gate blocks dependents until the owner accepts the relevant commit. Other work remains eligible.
 
 `run --once` stops at the first wait, failure or completion. Its successful exit alone does not mean a task is done. `run` stays in the foreground until interrupted. Neither command overrides a pause.
 
@@ -131,7 +167,8 @@ shiftkiln --json stats 7
 The window is the last 256 recorded events **across the queue**, filtered afterwards by task when requested. It can start partway through a task. `steps` includes `legacy_steps`, which contribute duration only. `elapsed_ms` excludes schedule waits and usage probes. An interrupted step with no measured duration contributes zero.
 
 - `commits` counts approved local commits. `revisions` counts automatic repair requests. `revision_limits` counts cases held after a further failure. `needs_input` here counts requests, including those already answered.
-- `checks` and `check_ms` cover quick and full check steps. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
-- `providers.claude` and `providers.codex` each give `attempts`, `reviews` (a subset), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
+- `verification.quick`, `verification.review` and `verification.full` each report `passed`, `changes_requested` and `no_verdict`. The denominator in Activity is `passed + changes_requested`. Both revision requests and revision-limit stops count as requests. Questions, unavailable tools, usage stops and interruptions supply no verdict. Integration and older timing-only events are excluded. Each step can see a different subset of candidates. Never infer a defect count from these decisions.
+- `checks` and `check_ms` cover quick, full and integration checks. Compare `research_ms`, `implementation_ms`, `quick_check_ms`, `review_ms`, `full_check_ms` and `integration_ms` across the same set of steps. They sum activity and may overlap in wall time. `failed_checks` counts unsuccessful steps, including execution errors. `failures` includes step errors in any phase. `limits` records provider interruptions during an attempt. `interruptions` records recovery from an interrupted worker.
+- `providers.claude` and `providers.codex` each give `attempts`, `reviews` (separate calls), `research` (separate calls), `self_reviews` (included in implementation), `elapsed_ms`, `reports` and `tokens`. Attempts begin after admission and may include failed launches. Usage probes and failed preflights are excluded. `tokens` is null without a complete report. Otherwise `input` and `output` sum only the `reports` received. No price or quota estimate is inferred.
 
 Use `show ID` for each event's `phase`, `outcome`, `provider`, `elapsed_ms` and optional `tokens`. Treat unknown fields as extensions. Logs and prompts are unnecessary for computing these totals.

@@ -58,6 +58,18 @@ assert "--ephemeral" in sys.argv and "--json" in sys.argv
 assert "--dangerously-bypass-approvals-and-sandbox" not in sys.argv
 role = sys.argv[sys.argv.index("--sandbox")+1]
 prompt = sys.stdin.read()
+if "--skip-git-repo-check" in sys.argv:
+    note("foreman")
+    assert role == "read-only" and not list(Path.cwd().iterdir())
+    assert "private-project-marker" not in prompt and "fixture task" not in prompt
+    assert "Status snapshot" in prompt and "How is task 1 doing?" in prompt
+    assert sys.argv[sys.argv.index("--model") + 1] == "gpt-6-luna"
+    for tool in ["shell_tool", "unified_exec", "computer_use", "view_image", "image_generation", "multi_agent_v2"]:
+        assert sys.argv[sys.argv.index(tool) - 1] == "--disable"
+    send({"type":"turn.started"})
+    send({"type":"item.completed","item":{"type":"agent_message","text":"Task 1 is waiting."}})
+    send({"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":5}})
+    sys.exit(0)
 if (root / 'capture').exists():
     (root / ('codex' + '-' + role + '.txt')).write_text(prompt)
 assert prompt.count("fixture task") == 1
@@ -84,19 +96,43 @@ if role == "workspace-write":
     elif mode != "noop":
         with target.open("a") as out:
             out.write("green\n")
+    if mode in ("docs", "large_docs", "executable_docs", "binary_docs"):
+        (Path("README.md")).write_text("green\n" * (100 if mode == "large_docs" else 1))
+        Path("docs").mkdir()
+        target.rename("docs/example.md")
+        if mode == "executable_docs":
+            Path("README.md").chmod(0o755)
+        elif mode == "binary_docs":
+            Path("README.md").write_bytes(b"green\x00")
     if mode == "wait_review":
         (root / "used").write_text("85")
     answer = "BLOCKED\nChoose a platform." if mode == "blocked" else "Implemented the example"
     if mode == "suggest":
         assert "TRY:" in prompt
         answer = "Implemented the example\nTRY: Select the green row → it stays highlighted\nTRY: touch should-never-run"
+    if "SELF_REVIEW:" in prompt and mode != "missing_review" and not answer.startswith("BLOCKED"):
+        answer = "SELF_REVIEW: Re-read the example and checked the green row.\n" + answer
+elif role == "read-only" and "--model" in sys.argv:
+    note("research")
+    if (root / "capture").exists():
+        (root / "scan.txt").write_text(prompt)
+    assert sys.argv[sys.argv.index("--model") + 1] == "gpt-6-luna"
+    assert "5 min maximum" in prompt and "SELF_REVIEW:" not in prompt
+    assert "--output-schema" not in sys.argv
+    if mode == "no_light_model":
+        sys.exit(2)
+    if mode == "research_drift":
+        Path("README").write_text("drift")
+    if mode == "wait_after_research":
+        (root / "used").write_text("95")
+    answer = "Look in README for the green row" + "a" * 3000 + "end-of-long-report"
 elif role == "read-only":
     note("review")
     assert "built-in shell for read-only inspection" in prompt
     assert "git diff --cached --no-ext-diff --no-textconv HEAD" in prompt
     assert "Do not call MCP tools, apply patches or modify files" in prompt
     assert "--output-schema" in sys.argv
-    assert Path("example.txt").read_text().endswith("green\n")
+    assert (Path("docs/example.md") if Path("docs/example.md").exists() else Path("example.txt")).read_text().endswith("green\n")
     if mode == "hard_review":
         (root / "used").write_text("100")
         send({"type":"turn.failed","error":{"message":"You've hit your usage limit."}})

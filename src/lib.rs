@@ -1,14 +1,23 @@
 //! Shiftkiln's CLI and native app share the same queue, dispatch policy and worker.
 mod activity;
+mod agents;
+pub use agents::{AgentSettings, ChangeRisk, ReviewMode};
+mod decisions;
+mod evidence;
+pub use decisions::*;
+pub use evidence::{CheckAlert, CheckRecord, Verification};
 mod capture;
 mod check;
 mod claude;
 mod codex;
 mod factory;
 pub use factory::{Assignment, Benchmark, Factory, ReplayPlan, Route};
+mod foreman;
+pub use foreman::{Answer, Brief, Foreman};
 mod harness;
 mod hold;
 mod launch;
+pub mod memory;
 mod model;
 pub use launch::Trial;
 mod provider;

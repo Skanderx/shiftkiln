@@ -101,6 +101,9 @@ impl Task {
             !self.revised || candidate != self.tree,
             "The revision left the failed change untouched. Inspect the findings and retry with a note."
         );
+        self.review.clear();
+        self.local_failure.clear();
+        self.verification.begin(&candidate, self.attempts);
         self.tree = candidate;
         Ok(())
     }
@@ -120,6 +123,7 @@ impl Store {
                 "Only a file-only implementation waiting on host checks can hand off its edits"
             );
             task.stage_edits(&self.worktree(id))?;
+            task.verification.handoff = true;
             let report = task
                 .blocker
                 .take()

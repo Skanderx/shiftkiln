@@ -203,7 +203,7 @@ impl Panel {
                                 let step = if a.probing {
                                     "Checking usage"
                                 } else {
-                                    a.phase.label()
+                                    a.phase.step_label()
                                 };
                                 let project = self
                                     .state
@@ -226,6 +226,7 @@ impl Panel {
                     format!("Checking {provider} usage")
                 } else {
                     match a.phase {
+                        crate::Phase::Research => format!("{provider} is researching"),
                         crate::Phase::Implement => format!("{provider} is implementing"),
                         crate::Phase::Review => format!("{provider} is reviewing"),
                         crate::Phase::Prepare => "Preparing the worktree".into(),
@@ -481,6 +482,20 @@ impl Panel {
                         .test_support(),
                 ),
             );
+        let status = status.child(
+            super::brick::key(
+                button(
+                    "foreman",
+                    "Open foreman brief",
+                    Act::Go(Screen::Foreman),
+                    cx,
+                ),
+                super::brick::Finish::Tab,
+                true,
+            )
+            .px(px(10.))
+            .child(if width < 365. { "Brief" } else { "Foreman" }),
+        );
         let top = if stacked {
             col()
                 .gap(px(2.))
@@ -506,14 +521,7 @@ impl Panel {
             .child(self.usage_bar(width, cx))
     }
 
-    fn usage_summary(
-        &self,
-        provider: Provider,
-        width: f32,
-        at: i64,
-        separate_limit: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn usage_summary(&self, provider: Provider, width: f32, at: i64, cx: &Context<Self>) -> Div {
         let quota = self.state.quota(provider);
         let name = provider.label();
         let id = if provider == Provider::Claude {
@@ -576,11 +584,18 @@ impl Panel {
         } else if failed {
             readings = row().child(bold("Unavailable", 13., RED));
         }
+        // A refresh must not move the list while a task is open. Keep the
+        // warning on the provider line even in the narrowest two-column view.
+        if crossed {
+            summary.push_str(" Limit reached.");
+        }
         let limit = label(
-            if crossed {
-                format!("{}% limit hit", quota.limit)
-            } else {
+            if !crossed {
                 format!("{}% limit", quota.limit)
+            } else if width < 160. {
+                format!("Hit {}%", quota.limit)
+            } else {
+                format!("{}% limit hit", quota.limit)
             },
             12.,
             if crossed { AMBER } else { MUTED },
@@ -604,18 +619,12 @@ impl Panel {
         let toggle = if compact {
             // Keep both providers and the first task visible together, even
             // at the smallest Mac window. Every actual reading stays named.
-            let headline = if separate_limit {
-                col()
-                    .child(row().justify_between().child(provider).child(arrow))
-                    .child(limit)
-            } else {
-                row()
-                    .justify_between()
-                    .gap(px(if width < 140. { 2. } else { 4. }))
-                    .child(provider)
-                    .child(limit)
-                    .child(arrow)
-            };
+            let headline = row()
+                .justify_between()
+                .gap(px(if width < 140. { 2. } else { 4. }))
+                .child(provider)
+                .child(limit)
+                .child(arrow);
             toggle.child(
                 col()
                     .flex_1()
@@ -643,23 +652,11 @@ impl Panel {
         } else {
             inner
         };
-        // A limit warning can occupy a second line. Give both providers
-        // the same arrangement so their names and readings line up.
         let at = now();
-        let separate_limit = dual
-            && available < 170.
-            && [Provider::Claude, Provider::Codex].into_iter().any(|p| {
-                let quota = self.state.quota(p);
-                quota.usage.as_ref().is_some_and(|u| {
-                    u.windows
-                        .iter()
-                        .any(|m| m.used >= quota.limit && m.resets_at.is_none_or(|end| end > at))
-                })
-            });
         let reading = |provider| {
             col()
                 .flex_1()
-                .child(self.usage_summary(provider, available, at, separate_limit, cx))
+                .child(self.usage_summary(provider, available, at, cx))
         };
         let mut readings = row().items_start().gap(px(inset));
         if dual {

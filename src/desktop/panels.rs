@@ -42,7 +42,7 @@ fn scrollable(id: &'static str, handle: &ScrollHandle, content: Div) -> Div {
 fn category(status: Status) -> Filter {
     match status {
         Status::Queued => Filter::Current,
-        Status::Held => Filter::Held,
+        Status::Held => Filter::Decisions,
         _ => Filter::Finished,
     }
 }
@@ -73,8 +73,8 @@ impl Panel {
         let compact = width < 650.;
         let screen = match self.screen {
             Screen::Detail(_) | Screen::Feedback | Screen::Launcher => self.origin(),
-            Screen::Repository | Screen::Factory => Screen::Settings,
-            Screen::Add => Screen::Queue,
+            Screen::Repository | Screen::Factory | Screen::Memory => Screen::Settings,
+            Screen::Add | Screen::Foreman => Screen::Queue,
             s => s,
         };
         let choices = [
@@ -261,7 +261,7 @@ impl Panel {
                 } else {
                     "Review the result"
                 },
-                "Shiftkiln runs checks and a separate Codex review before committing locally. You choose what to merge.",
+                "Shiftkiln checks and reviews edits before committing locally. You choose what to merge.",
             ),
         ];
         let journey = if narrow { col() } else { row().items_start() }
@@ -319,24 +319,27 @@ impl Panel {
         let compact = width < 465.;
         let items = [
             ("current", "Queue", Filter::Current),
-            ("held", "Held", Filter::Held),
+            ("held", "Needs you", Filter::Decisions),
             ("finished", "Finished", Filter::Finished),
         ];
         // Reserve space for multi-digit counts before shortening the action.
         let items = items.map(|(id, title, filter)| {
-            let count = self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| category(t.status) == filter)
-                .count();
+            let count = if filter == Filter::Decisions {
+                self.inbox.count()
+            } else {
+                self.state
+                    .tasks
+                    .iter()
+                    .filter(|t| category(t.status) == filter)
+                    .count()
+            };
             (id, title, filter, count)
         });
         let extra_digits: usize = items
             .iter()
             .map(|(_, _, _, n)| n.to_string().len() - 1)
             .sum();
-        let room = width - 8. * extra_digits as f32;
+        let room = width - 29. - 8. * extra_digits as f32;
         let tight = room < 305.;
         let stacked = room < 264.;
         let height = if stacked {
@@ -391,7 +394,7 @@ impl Panel {
                     count.to_string(),
                     if active {
                         PAPER
-                    } else if filter == Filter::Held && count > 0 {
+                    } else if filter == Filter::Decisions && count > 0 {
                         AMBER
                     } else {
                         MUTED
@@ -415,7 +418,7 @@ impl Panel {
             16.
         }))
         .text_size(px(if compact { 13. } else { 14. }))
-        .when(room >= 420. || stacked, |s| s.child(icon(ADD, 14., WHITE)))
+        .when(room >= 420., |s| s.child(icon(ADD, 14., WHITE)))
         .child(copy);
         row()
             .w_full()
@@ -477,7 +480,7 @@ impl Panel {
             } else {
                 (
                     "attention",
-                    format!("{} held  ·  #{}", t.phase.label(), t.id),
+                    format!("{} held  ·  #{}", t.phase.step_label(), t.id),
                     t.blocker
                         .as_ref()
                         .map_or(t.note.as_str(), |b| b.message())
@@ -582,17 +585,47 @@ impl Panel {
         })
     }
 
-    fn task_list(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn filtered_tasks(&self) -> Vec<&Task> {
+        if self.filter == Filter::Decisions {
+            return self
+                .inbox
+                .visible()
+                .filter_map(|d| self.state.task(d.id).ok())
+                .collect();
+        }
         let mut tasks = self
             .state
             .tasks
             .iter()
             .filter(|t| category(t.status) == self.filter)
             .collect::<Vec<_>>();
-        if self.filter != Filter::Current {
+        if self.filter == Filter::Finished {
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         }
+        tasks
+    }
+
+    fn task_list(&self, width: f32, cx: &Context<Self>) -> Div {
+        let decisions = self.filter == Filter::Decisions;
+        let tasks = self.filtered_tasks();
         let mut list = col().w_full();
+        if decisions {
+            let later = self.inbox.rows.len() - self.inbox.count();
+            if later > 0 {
+                let caption = format!(
+                    "{} {later} in main or deferred",
+                    if self.inbox.later { "Hide" } else { "Show" }
+                );
+                list = list.child(
+                    row().pb(px(7.)).child(
+                        button("toggle-later", caption.clone(), Act::ToggleLater, cx)
+                            .aria_expanded(self.inbox.later)
+                            .text_color(rgb(TEAL))
+                            .child(caption),
+                    ),
+                );
+            }
+        }
         let attention = if self.filter == Filter::Current {
             self.attention(width, cx)
         } else {
@@ -674,7 +707,22 @@ impl Panel {
                 Status::Held if t.blocker.is_some() => (t.status_label(false), AMBER),
                 Status::Held => ("Held", RED),
             };
-            let detail = if let Some(reason) = waiting {
+            let decision = decisions
+                .then(|| self.inbox.rows.get(i))
+                .flatten()
+                .filter(|d| d.id == t.id);
+            let status = decision.map_or(status, |d| d.action.label());
+            let detail = if t.status == Status::Done && t.finished_commit().is_err() {
+                "Commit unavailable".into()
+            } else if self.inbox.merged(t) {
+                if t.human.deferred {
+                    "In main · Deferred".into()
+                } else {
+                    "In local main".into()
+                }
+            } else if t.human.deferred {
+                "Deferred".into()
+            } else if let Some(reason) = waiting {
                 reason
             } else if t.can_check_edits() {
                 "Check existing edits".into()
@@ -693,18 +741,25 @@ impl Panel {
                         if a.probing {
                             "Checking usage"
                         } else {
-                            a.phase.label()
+                            a.phase.step_label()
                         }
                     })
                     .to_owned()
             } else {
                 t.implementer.label().to_string()
             };
+            let detail = if let Some(d) = decision
+                && !d.downstream.is_empty()
+            {
+                format!("{} downstream · {detail}", d.downstream.len())
+            } else {
+                detail
+            };
             let project = self.queue_project(t);
             let selected = self.screen == Screen::Detail(t.id);
             let id = format!("#{}", t.id);
             let title = bold(t.title.clone(), 15., INK).truncate();
-            let secondary = if compact && (active || delayed) {
+            let secondary = if compact && (active || delayed || decisions) {
                 format!("{id}  ·  {detail}  ·  {project}")
             } else if compact {
                 format!("{id}  ·  {project}  ·  {detail}")
@@ -742,7 +797,7 @@ impl Panel {
                         |s| s.bg(rgb(ink)),
                     ),
             );
-            if compact || t.status == Status::Held || delayed {
+            if compact || t.status == Status::Held || delayed || decisions {
                 b = b.child(
                     col().flex_1().gap(px(3.)).child(title).child(
                         small(if compact {
@@ -765,13 +820,24 @@ impl Panel {
                     row()
                         .justify_end()
                         .flex_none()
-                        .when(!compact, |s| s.w(px(85.)))
+                        .when(!compact, |s| s.w(px(if decisions { 124. } else { 85. })))
                         .child(bold(status, 13., ink)),
                 ),
             );
         }
         if tasks.is_empty() && offset == 0 {
-            let waiting = self.state.to_review();
+            let waiting = self
+                .inbox
+                .rows
+                .iter()
+                .filter(|r| {
+                    !r.later
+                        && self
+                            .state
+                            .task(r.id)
+                            .is_ok_and(|t| t.status == Status::Done)
+                })
+                .count();
             if self.filter == Filter::Current && waiting > 0 {
                 let label = if waiting == 1 {
                     "1 result ready to review".to_string()
@@ -790,7 +856,7 @@ impl Panel {
                             .child(secondary(
                                 "see-finished",
                                 "Review results",
-                                Act::Pick(Filter::Finished),
+                                Act::Pick(Filter::Decisions),
                                 cx,
                             )),
                     )
@@ -801,9 +867,9 @@ impl Panel {
                     "No tasks queued",
                     "Choose New task or run shiftkiln add in Terminal.",
                 ),
-                Filter::Held => (
-                    "Nothing on hold",
-                    "Tasks that need attention will appear here.",
+                Filter::Decisions => (
+                    "Nothing needs your attention",
+                    "Questions, reviews and integrations appear here.",
                 ),
                 Filter::Finished => (
                     "No finished tasks",
@@ -845,7 +911,7 @@ impl Panel {
     }
 
     pub(super) fn flash(&self, cx: &Context<Self>) -> Option<Div> {
-        if self.screen == Screen::Add && self.implementer != self.state.implementer {
+        if self.screen == Screen::Add && self.changed_agents() {
             return None;
         }
         let text = self.error.as_ref().or(self.notice.as_ref())?;
@@ -904,6 +970,7 @@ impl Panel {
         let what = match self.screen {
             Screen::Settings => "Discard your settings changes?",
             Screen::Repository => "Discard the repository details?",
+            Screen::Memory => "Discard these edits to project memory?",
             Screen::Detail(_) => "Discard your reply?",
             Screen::Feedback => "Discard this feedback edit?",
             Screen::Launcher => "Discard the Try command change?",
@@ -961,7 +1028,7 @@ impl Panel {
                 let stage = if a.probing {
                     "Checking usage"
                 } else {
-                    a.phase.label()
+                    a.phase.step_label()
                 };
                 format!(
                     "{stage}  ·  Task #{}  ·  {}",
@@ -1004,12 +1071,7 @@ impl Panel {
         let n = if self.screen == Screen::Activity {
             self.state.events.len().min(self.per_page)
         } else {
-            self.state
-                .tasks
-                .iter()
-                .filter(|t| category(t.status) == self.filter)
-                .take(self.per_page)
-                .count()
+            self.filtered_tasks().len().min(self.per_page)
                 + usize::from(self.filter == Filter::Current && self.attention_task().is_some())
         };
         if n == 0 {
@@ -1028,10 +1090,9 @@ impl Panel {
     }
 
     fn content(&self, width: f32, wide: bool, cx: &Context<Self>) -> Div {
-        let layout_width = width.min(1324.);
         let split = matches!(self.screen, Screen::Detail(_)) && wide;
         let mut center = row().flex_1().min_h_0().w_full().items_stretch();
-        let mut page_width = layout_width;
+        let mut page_width = width;
         if split {
             let left = (width * 0.39).clamp(364., 500.);
             page_width = (width - left).min(880.);
@@ -1058,6 +1119,7 @@ impl Panel {
             Screen::Detail(_)
                 | Screen::Repository
                 | Screen::Factory
+                | Screen::Memory
                 | Screen::Add
                 | Screen::Settings
                 | Screen::Launcher
@@ -1069,9 +1131,11 @@ impl Panel {
         let inner = page_width - 2. * pad;
         let body = match self.screen {
             Screen::Queue => self.queue_panel(inner, false, cx),
+            Screen::Foreman => self.foreman_panel(cx),
             Screen::Activity => self.activity_panel(inner, false, cx),
             Screen::Settings => self.settings(inner, cx),
             Screen::Factory => self.factory_page(cx),
+            Screen::Memory => self.memory_page(cx),
             Screen::Repository => self.connect(inner, cx),
             Screen::Launcher => self.launcher_form(cx),
             Screen::Feedback => self.feedback_form(cx),
@@ -1100,22 +1164,16 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = f32::from(w.viewport_size().width);
-        let shell = super::brick::Layout::new(view, f32::from(w.viewport_size().height));
-        let width = shell.width;
+        let viewport = w.viewport_size();
+        let width = f32::from(viewport.width);
+        let wide = width >= 920.;
         while self.list_focus.len() < self.per_page + 1 {
             self.list_focus.push(cx.focus_handle());
         }
         let app = col()
             .id("app")
             .size_full()
-            .relative()
-            .items_center()
-            .px(px(shell.gutter))
-            .pt(px(shell.top))
-            .pb(px(shell.top + 6.))
-            .bg(rgb(0xc2ae93))
-            .child(super::brick::wall(shell.top + 1.))
+            .bg(rgb(PAPER))
             .text_color(rgb(INK))
             .font_family(".SystemUIFont")
             .text_size(px(15.))
@@ -1133,6 +1191,9 @@ impl Render for Panel {
             .on_action(
                 cx.listener(|p, _: &Activity, w, cx| p.act(Act::Go(Screen::Activity), w, cx)),
             )
+            .on_action(
+                cx.listener(|p, _: &ProjectMemory, w, cx| p.act(Act::Go(Screen::Memory), w, cx)),
+            )
             .on_action(cx.listener(|p, _: &Submit, w, cx| p.act(Act::Save, w, cx)))
             .on_action(cx.listener(|p, _: &Refresh, w, cx| p.act(Act::Refresh(None), w, cx)))
             .on_action(cx.listener(|p, _: &TogglePause, w, cx| {
@@ -1140,20 +1201,10 @@ impl Render for Panel {
             }))
             .on_key_down(cx.listener(Self::list_keys));
         if self.closing {
-            return app.child(
-                shell
-                    .frame()
-                    .child(self.closing_panel(width).rounded(px(9.))),
-            );
+            return app.child(self.closing_panel(width));
         }
         if self.pending.is_some() {
-            return app.child(
-                shell.frame().pt(px(shell.rim)).child(
-                    self.discard_prompt(width, cx)
-                        .rounded(px(8.))
-                        .bg(rgb(PAPER)),
-                ),
-            );
+            return app.child(self.discard_prompt(width, cx));
         }
         // A refresh can dismiss the dialog outside an input action.
         if let Some(handle) = self.return_focus.take() {
@@ -1168,29 +1219,37 @@ impl Render for Panel {
                 .into_iter()
                 .find(|field| field.focus_handle(cx).is_focused(w))
                 .map(|field| field.entity_id())
+        } else if self.screen == Screen::Memory {
+            use gpui::Focusable;
+            let f = &self.form;
+            [&f.lookup, &f.memory_title, &f.reference, &f.citations]
+                .into_iter()
+                .find(|field| field.focus_handle(cx).is_focused(w))
+                .map(|field| field.entity_id())
+                .or_else(|| {
+                    f.body
+                        .focus_handle(cx)
+                        .is_focused(w)
+                        .then_some(f.body.entity_id())
+                })
         } else {
             None
         };
         if repo_field != self.focused_repo_field {
             self.focused_repo_field = repo_field;
             if repo_field.is_some() {
-                self.reveal_repo_field.set(repo_field);
+                self.reveal_input.set(repo_field);
             }
         }
-        let content = self.content(width, view >= 920., cx);
-        if view >= 920.
-            && let Some(anchor) = self.reveal.take()
-        {
+        let content = self.content(width, wide, cx);
+        if wide && let Some(anchor) = self.reveal.take() {
             anchor.scroll_to(w, cx);
         }
         let paper = col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(8.))
             .overflow_hidden()
-            .bg(rgb(PAPER))
-            .shadow(lip(0xc9bfa3, 3.))
             .when_some(self.review_ui.running_task(), |s, id| {
                 s.child(
                     row()
@@ -1222,10 +1281,9 @@ impl Render for Panel {
                 |s| s.child(self.form_footer(width, cx)),
             );
         app.child(
-            shell
-                .frame()
-                .child(self.navigation(width, shell.short, cx))
-                .child(paper),
+            self.navigation(width, viewport.height < px(570.), cx)
+                .bg(rgb(NIGHT)),
         )
+        .child(paper)
     }
 }

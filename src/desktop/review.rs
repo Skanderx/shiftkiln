@@ -463,6 +463,14 @@ impl Panel {
         let done = t.human.passed.len();
         let count = guide.len();
         let pending = status == HumanStatus::Pending;
+        if let Some(focus) = t.review_focus() {
+            body = body.child(
+                col()
+                    .gap(px(3.))
+                    .child(bold("Codex suggests checking", 13., TEAL))
+                    .child(label(focus.to_owned(), 14., INK)),
+            );
+        }
         let pin = if saved { "Saved" } else { "Save guide" };
         body = body.child(
             row()
@@ -533,6 +541,18 @@ impl Panel {
                         .flex_wrap()
                         .justify_between()
                         .child(secondary("report", "Needs a fix", action(Edit), cx))
+                        .when(t.acceptance_gate().is_none(), |s| {
+                            s.child(secondary(
+                                "defer-review",
+                                if t.human.deferred {
+                                    "Restore review"
+                                } else {
+                                    "Later"
+                                },
+                                action(Defer),
+                                cx,
+                            ))
+                        })
                         .child(
                             primary("accept", "Accept", action(Accept), cx)
                                 .disabled_when(done != count),

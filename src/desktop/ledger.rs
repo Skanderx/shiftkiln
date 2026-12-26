@@ -34,6 +34,7 @@ fn outcome(e: &Event, older: &[Event]) -> (&'static str, &'static str, u32) {
     }
     match e.outcome {
         StepOutcome::Passed => ("Passed", CHECK, TEAL),
+        StepOutcome::SelfReviewed => ("Self-reviewed", CHECK, TEAL),
         StepOutcome::Committed => ("Committed", BRANCH, TEAL),
         StepOutcome::Revision if check => ("Failed · repair requested", REFRESH, RED),
         StepOutcome::RevisionLimit if check => ("Failed · repair limit reached", ALERT, RED),
@@ -83,29 +84,12 @@ fn session_tokens(s: &crate::SessionStats) -> String {
 }
 
 fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
-    let phases = [
-        Phase::Prepare,
-        Phase::Integration,
-        Phase::Implement,
-        Phase::QuickCheck,
-        Phase::Check,
-        Phase::Review,
-        Phase::Commit,
-    ];
+    // One stage while the owner waits. The exact action remains visible
+    // and keeps its own log, timing and retry command.
+    let stage = t.phase.stage();
     let mut rail = row().gap(px(5.));
-    let mut index = 0;
-    let mut total = 0;
-    for phase in phases {
-        if phase == Phase::QuickCheck && t.project.quick.is_none()
-            || phase == Phase::Integration && t.also_after.is_empty()
-        {
-            continue;
-        }
-        total += 1;
-        let current = phase == t.phase && !matches!(t.status, Status::Done | Status::Cancelled);
-        if current {
-            index = total;
-        }
+    for item in crate::Stage::ALL {
+        let current = item == stage && !matches!(t.status, Status::Done | Status::Cancelled);
         let ink = if current {
             if t.status == Status::Held {
                 AMBER
@@ -129,23 +113,22 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
                 .flex_1()
                 .gap(px(5.))
                 .child(div().h(px(5.)).w_full().bg(rgb(fill)).rounded(px(1.5)))
-                .when(!compact, |s| s.child(label(phase.label(), 12., ink))),
+                .when(!compact, |s| s.child(label(item.label(), 12., ink))),
         );
     }
-    let status = if t.status == Status::Done {
-        "Committed".into()
-    } else if t.status == Status::Cancelled {
-        format!("Cancelled during {}", t.phase.label())
-    } else if t.status == Status::Held {
-        format!("Held  ·  Step {index} of {total}  ·  {}", t.phase.label())
-    } else {
-        format!("{}  ·  Step {index} of {total}", t.phase.label())
+    let step = t.phase.step_label();
+    let status = match t.status {
+        Status::Done => "Committed".into(),
+        Status::Cancelled => format!("Cancelled during {step}"),
+        Status::Held => format!("Held · {step}"),
+        Status::Queued if step != stage.label() => format!("{} · {step}", stage.label()),
+        Status::Queued => step.into(),
     };
     col().gap(px(8.)).child(bold(status, 14., INK)).child(rail)
 }
 
 impl Panel {
-    fn activity_summary(&self, width: f32) -> Div {
+    fn activity_summary(&self, width: f32, cx: &Context<Self>) -> Div {
         let stats = self.state.stats(None);
         let compact = width < 530.;
         let elapsed = duration(stats.elapsed_ms / 1000);
@@ -167,6 +150,63 @@ impl Panel {
                     .child(eyebrow(total, TEAL)),
             )
             .child(hint(sentence));
+        if let Some(verdicts) = stats.verification.description() {
+            report = report.child(small(verdicts));
+        }
+        if compact {
+            let open = self.show_breakdown;
+            let title = if open {
+                "Hide timing and usage"
+            } else {
+                "Show timing and usage"
+            };
+            report = report.child(
+                row().child(
+                    button("activity-breakdown", title, Act::ToggleBreakdown, cx)
+                        .aria_expanded(open)
+                        .px(px(4.))
+                        .text_color(rgb(TEAL))
+                        .child(icon(if open { UP } else { DOWN }, 14., TEAL))
+                        .child(title),
+                ),
+            );
+            if !open {
+                return report;
+            }
+        }
+        let research = stats.providers.codex.research + stats.providers.claude.research;
+        let same = stats.providers.codex.self_reviews + stats.providers.claude.self_reviews;
+        if research + same > 0 {
+            report = report.child(small(format!(
+                "{} · {}",
+                count(same, "same-session review"),
+                count(research, "research call")
+            )));
+        }
+        if stats.checks > 0 || stats.review_ms > 0 || stats.research_ms > 0 {
+            let time = |ms| {
+                if ms > 0 && ms < 1000 {
+                    format!("{ms} ms")
+                } else {
+                    duration(ms / 1000)
+                }
+            };
+            let parts = [
+                ("Research", stats.research_ms),
+                ("Implement", stats.implementation_ms),
+                ("Quick", stats.quick_check_ms),
+                ("Review", stats.review_ms),
+                ("Full", stats.full_check_ms),
+                ("Integration", stats.integration_ms),
+            ]
+            .into_iter()
+            .filter(|(_, ms)| *ms > 0)
+            .map(|(name, ms)| format!("{name} {}", time(ms)))
+            .collect::<Vec<_>>();
+            if !parts.is_empty() {
+                report = report.child(small(parts.join(" · ")));
+            }
+        }
         if stats.legacy_steps > 0 {
             report = report.child(small(format!(
                 "Timing only for {}.",
@@ -301,7 +341,7 @@ impl Panel {
         }
         let mut body = col()
             .gap(px(if width < 530. { 10. } else { 16. }))
-            .when(!split, |s| s.child(self.activity_summary(width)))
+            .when(!split, |s| s.child(self.activity_summary(width, cx)))
             .child(if split {
                 section("Activity")
             } else if width < 530. {
@@ -323,7 +363,7 @@ impl Panel {
             let name = format!(
                 "Open task #{} {title}. {}. {status}. {elapsed}. {context}. {}",
                 e.id,
-                e.phase.label(),
+                e.phase.step_label(),
                 e.message
             );
             let start = prior != Some(e.id);
@@ -368,7 +408,7 @@ impl Panel {
                                 row()
                                     .flex_wrap()
                                     .gap_x(px(8.))
-                                    .child(bold(e.phase.label(), 14., INK))
+                                    .child(bold(e.phase.step_label(), 14., INK))
                                     .child(label(status, 13., ink)),
                             )
                             .child(small(replies::preview(&e.message)).truncate())
@@ -424,6 +464,7 @@ impl Panel {
             match t.phase {
                 Phase::Check => "Retry full check",
                 Phase::QuickCheck => "Retry quick check",
+                Phase::Research => "Retry research",
                 Phase::Implement => "Retry implementation",
                 Phase::Review => "Retry review",
                 Phase::Integration => "Retry integration",
@@ -542,7 +583,7 @@ impl Panel {
             {
                 let reason = limit.map_or_else(
                     || "Revision limit reached".to_owned(),
-                    |e| format!("{} · Revision limit reached", e.phase.label()),
+                    |e| format!("{} · Revision limit reached", e.phase.step_label()),
                 );
                 // Match the Previous findings prompt in harness.rs without
                 // shortening the report displayed below the actions.
@@ -653,7 +694,7 @@ impl Panel {
             let e = &events[i];
             let (status, _, ink) = outcome(e, &events[..i]);
             let (elapsed, context) = activity_timing(e);
-            let title = format!("Selected step · #{id} · {}", e.phase.label());
+            let title = format!("Selected step · #{id} · {}", e.phase.step_label());
             let result = format!("{status} · {elapsed}");
             body = body.child(
                 col()
@@ -686,7 +727,7 @@ impl Panel {
                 .gap(px(6.))
                 .child(eyebrow(
                     if recovering {
-                        format!("#{id}  ·  {state}  ·  {}", t.phase.label())
+                        format!("#{id}  ·  {state}  ·  {}", t.phase.step_label())
                     } else {
                         format!("#{id}  ·  {state}  ·  {}", t.project.name())
                     },
@@ -707,13 +748,36 @@ impl Panel {
                     t.project.name()
                 } else if t.status == Status::Done {
                     format!(
-                        "{} implemented  ·  Checks passed  ·  Codex approved",
-                        t.implementer.label()
+                        "{} implemented  ·  Checks passed  ·  {}",
+                        t.implementer.label(),
+                        if t.verification.self_reviewed {
+                            "Self-reviewed"
+                        } else {
+                            "Codex approved"
+                        }
                     )
                 } else {
-                    format!("{} implements  ·  Codex reviews", t.implementer.label())
+                    t.role_summary()
                 })),
         );
+        if let Some(risk) = t.verification.risk {
+            body = body.child(small(format!(
+                "{} · {}",
+                risk.explanation(),
+                t.review_label()
+            )));
+        }
+        if self.inbox.merged(t) {
+            body = body.child(small(if t.human.deferred {
+                "In local main · Personal review deferred."
+            } else if t.human.status() == crate::HumanStatus::Pending {
+                "In local main · Your review is still open."
+            } else {
+                "Commit found in local main."
+            }));
+        } else if t.human.deferred {
+            body = body.child(small("Personal review deferred."));
+        }
         if recovering {
             body = body.gap(px(9.)).child(self.held(t, cx));
         }
@@ -742,6 +806,9 @@ impl Panel {
             ));
         }
         body = body.child(phase_rail(t, active, width < 535.));
+        if let Some(panel) = self.evidence_panel(t, cx) {
+            body = body.child(panel);
+        }
         if t.status != Status::Held && !t.note.is_empty() {
             body = body.child(if !t.feedback.is_empty() && t.note.ends_with(&t.feedback) {
                 replies::markdown("repair-note", &t.note)
@@ -824,6 +891,31 @@ impl Panel {
                 )));
             }
         }
+        body = body.child(
+            row().child(
+                button(
+                    "remember-task",
+                    "Save task instructions and acceptance criteria to project memory",
+                    Act::Memory(MemoryAct::Capture(t.id)),
+                    cx,
+                )
+                .text_color(rgb(TEAL))
+                .px(px(0.))
+                .child("Save brief to memory"),
+            ),
+        );
+        for spec in &t.specs {
+            body = body.child(
+                col()
+                    .gap(px(5.))
+                    .child(bold(
+                        format!("Attached spec #{}  {}", spec.id, spec.title),
+                        14.,
+                        INK,
+                    ))
+                    .child(label(spec.text.clone(), 14., INK)),
+            );
+        }
         for (title, text, limit) in [
             (
                 "Previous question",
@@ -831,7 +923,15 @@ impl Panel {
                 1600,
             ),
             ("Implementation", t.implementation.as_str(), 2400),
-            ("Codex review", t.review.as_str(), 2400),
+            (
+                if t.verification.self_reviewed {
+                    "Self-review"
+                } else {
+                    "Codex review"
+                },
+                t.review.as_str(),
+                2400,
+            ),
         ] {
             if !text.is_empty() {
                 body = body.child(replies::report(title, text, limit));
@@ -868,7 +968,7 @@ impl Panel {
                                 .flex_wrap()
                                 .gap(px(7.))
                                 .child(icon(glyph, 15., ink))
-                                .child(bold(e.phase.label(), 14., INK))
+                                .child(bold(e.phase.step_label(), 14., INK))
                                 .child(label(result, 13., ink)),
                         )
                         .child(small(format!("{context} · {elapsed}"))),

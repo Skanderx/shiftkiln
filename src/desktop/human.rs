@@ -15,6 +15,7 @@ pub(super) enum ReviewAct {
     Pin,
     Accept,
     Restart,
+    Defer,
     Edit,
     Step(usize),
     PickImage,
@@ -371,6 +372,7 @@ impl Panel {
                     Pin => ReviewEdit::SaveGuide(!task.human.saved),
                     Accept => ReviewEdit::Accept,
                     Restart => ReviewEdit::Restart,
+                    Defer => ReviewEdit::Defer(!task.human.deferred),
                     Confirm(parent, revision) if parent == id && !self.review_ui.discarding => {
                         ReviewEdit::QueueFix(revision)
                     }

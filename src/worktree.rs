@@ -80,6 +80,20 @@ pub fn root(dir: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(top)?)
 }
 
+/// One local walk per project. Only positive matches are evidence. A squash,
+/// missing ref or truncated history tells us nothing about personal acceptance.
+pub(crate) fn recent_main(repo: &Path) -> std::collections::HashSet<String> {
+    read(
+        repo,
+        &["rev-list", "--max-count=4096", "refs/heads/main", "--"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|sha| oid(sha).is_ok())
+    .map(str::to_owned)
+    .collect()
+}
+
 pub fn source_commit(repo: &Path) -> Result<String> {
     let commit = read(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     oid(&commit)?;
@@ -264,6 +278,101 @@ fn guard_files(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Only new or edited regular documentation qualifies. Compare immutable
+/// objects, without rename detection, external diff programs or text filters.
+pub(crate) fn change_risk(dir: &Path, base: &str, tree: &str) -> Result<crate::ChangeRisk> {
+    use crate::ChangeRisk::{LargeDiff, OtherChange, SmallDocs, Unknown};
+    oid(base)?;
+    oid(tree)?;
+    let diff = |format: &str| {
+        read(
+            dir,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-commit-id",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-abbrev",
+                format,
+                base,
+                tree,
+                "--",
+            ],
+        )
+    };
+    let raw = diff("--raw")?;
+    let mut entries = raw.split_terminator('\0');
+    let mut files = 0;
+    while let Some(header) = entries.next() {
+        files += 1;
+        if files > 4 {
+            return Ok(LargeDiff);
+        }
+        let Some(path) = entries.next() else {
+            return Ok(Unknown);
+        };
+        let doc = matches!(path, "README.md" | "README.txt")
+            || path.strip_prefix("docs/").is_some_and(|p| {
+                (p.ends_with(".md") || p.ends_with(".txt"))
+                    && p.split('/').all(|part| {
+                        !part.starts_with('.')
+                            && !matches!(
+                                part.to_ascii_lowercase().as_str(),
+                                "agents.md"
+                                    | "claude.md"
+                                    | "skill.md"
+                                    | "security.md"
+                                    | "copilot-instructions.md"
+                            )
+                    })
+            });
+        let fields: Vec<_> = header.split_ascii_whitespace().collect();
+        if !doc
+            || !matches!(
+                fields.as_slice(),
+                [":000000", "100644", _, _, "A"] | [":100644", "100644", _, _, "M"]
+            )
+        {
+            return Ok(OtherChange);
+        }
+        for blob in &fields[2..=3] {
+            if blob.bytes().all(|b| b == b'0') {
+                continue;
+            }
+            oid(blob)?;
+            if read(dir, &["cat-file", "-s", blob])?.parse::<usize>()? > 16_384 {
+                return Ok(LargeDiff);
+            }
+            if read(dir, &["cat-file", "blob", blob])?.contains('\0') {
+                return Ok(OtherChange);
+            }
+        }
+    }
+    let stats = diff("--numstat")?;
+    let mut lines = 0usize;
+    let mut counted = 0;
+    for file in stats.split_terminator('\0') {
+        let mut row = file.splitn(3, '\t');
+        for _ in 0..2 {
+            let Some(n) = row.next().and_then(|s| s.parse::<usize>().ok()) else {
+                return Ok(OtherChange);
+            };
+            lines = lines.saturating_add(n);
+        }
+        counted += 1;
+    }
+    Ok(if files == 0 || files != counted || lines == 0 {
+        Unknown
+    } else if lines > 80 {
+        LargeDiff
+    } else {
+        SmallDocs
+    })
 }
 
 pub fn snapshot(dir: &Path, id: u64, base: &str) -> Result<String> {

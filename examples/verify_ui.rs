@@ -1,5 +1,5 @@
 //! Offline native interaction smoke test. Only synthetic tasks are displayed.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use gpui::{
     AnyWindowHandle, ElementId, HeadlessAppContext, InputEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, point, px, size,
@@ -69,6 +69,25 @@ impl Screen {
         let image = self.app.capture_screenshot(self.window)?;
         let path = self.out.join(format!("{name}.png"));
         image.save(&path)?;
+        // Reuse the existing synthetic captures as local check evidence.
+        // No second render and no real project data in the screenshots.
+        if matches!(
+            name,
+            "queue"
+                | "held"
+                | "detail"
+                | "activity"
+                | "settings"
+                | "try"
+                | "add"
+                | "verification"
+                | "factory-preview"
+        ) && let Some(folder) = std::env::var_os("SHIFTKILN_PROOF_DIR")
+        {
+            let file = PathBuf::from(folder).join(format!("{name}.png"));
+            let mut dest = fs::File::create_new(file)?;
+            std::io::copy(&mut fs::File::open(&path)?, &mut dest)?;
+        }
         println!("Captured {name} {:?}", image.dimensions());
         self.app.update_window(self.window, |_, w, _| {
             for item in test_support::snapshots(w) {
@@ -190,7 +209,7 @@ impl Screen {
                 let item =
                     test_support::find(w, &[], &id).unwrap_or_else(|| panic!("Missing {id:?}"));
                 let b = item.bounds();
-                // Use the actual scroll viewport. The housing, tabs and pinned
+                // Use the actual scroll viewport. The tabs and pinned
                 // form footer can all hide the centre of a partially visible key.
                 let page = test_support::find(w, &[], &"main".into())
                     .expect("Missing scroll viewport")
@@ -324,6 +343,35 @@ XCTAssertEqual(preview.angle, 30)
     Ok(())
 }
 
+// The scroll viewport fills the window below the tabs. Only the controls keep a reading inset.
+fn fills_window(ui: &mut Screen, with_queue: bool) -> Result<()> {
+    let viewport = ui
+        .app
+        .update_window(ui.window, |_, w, _| w.viewport_size())?;
+    let page = ui.require("main")?.bounds();
+    let tabs = ui.require("queue")?.bounds();
+    ensure!(
+        page.left() == px(0.)
+            && page.right() == viewport.width
+            && page.top() == tabs.bottom()
+            && page.bottom() == viewport.height,
+        "Unexpected frame around the page: {page:?} in {viewport:?}"
+    );
+    if with_queue {
+        let first = ui.require("current")?.bounds();
+        let last = ui.require("new-task")?.bounds();
+        let pause = ui.require("pause")?.bounds();
+        ensure!(
+            first.left() > px(0.)
+                && first.left() <= px(24.)
+                && first.left() == viewport.width - last.right()
+                && last.right() == pause.right(),
+            "Queue and toolbar must use the same window margins at {viewport:?}"
+        );
+    }
+    Ok(())
+}
+
 fn rows_line_up(ui: &mut Screen) -> Result<()> {
     for row in [
         &["queue", "activity", "settings"][..],
@@ -447,6 +495,24 @@ fn main() -> Result<()> {
             "Could not create sample repository"
         );
     }
+    if std::env::args().any(|s| s == "--memory-only" || s == "--sweep") {
+        verify_memory(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--memory-only") {
+        return Ok(());
+    }
+    if std::env::args().any(|s| s == "--settings-only" || s == "--sweep") {
+        verify_settings_guide(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--settings-only") {
+        return Ok(());
+    }
+    if std::env::args().any(|s| s == "--agents-only" || s == "--sweep") {
+        verify_agents(tmp.path(), &repository, &out)?;
+    }
+    if std::env::args().any(|s| s == "--agents-only") {
+        return Ok(());
+    }
     if std::env::args().any(|s| s == "--factory-only" || s == "--sweep") {
         verify_factory(tmp.path(), &repository, &out)?;
     }
@@ -474,6 +540,7 @@ fn main() -> Result<()> {
     {
         let mut ui = Screen::new(&store, 1072., 736., &out)?;
         ui.shot("welcome")?;
+        fills_window(&mut ui, false)?;
         ui.absent("pause")?;
         ui.key("cmd-2")?;
         ui.shot("empty-activity")?;
@@ -516,7 +583,12 @@ fn main() -> Result<()> {
                 && ui.require("serial-tasks")?.checked() == Some(false),
             "Parallel work choice missing toggle state"
         );
+        ensure!(
+            ui.require("hours")?.bounds().bottom() <= ui.require("main")?.bounds().bottom(),
+            "Set hours must clear the settings footer"
+        );
         ui.click("hours")?;
+        ensure!(ui.require("hours")?.checked() == Some(true));
         ui.shot("settings")?;
         ensure!(
             ui.require("implement-claude")?.checked() == Some(true)
@@ -566,7 +638,12 @@ fn main() -> Result<()> {
         );
         store.set_limit(85)?;
         ui.click("settings")?;
+        ui.absent("reload")?;
         ui.click("always")?;
+        ensure!(
+            ui.require("always")?.checked() == Some(true),
+            "Expected all hours after choosing it"
+        );
         ui.tab_to_setting("Claude usage limit (%)")?;
         ui.key("cmd-a")?;
         ui.insert("60")?;
@@ -581,6 +658,11 @@ fn main() -> Result<()> {
             "Conflict saved part of the draft"
         );
         ui.shot("settings-conflict")?;
+        // Expanding the guide must leave the conflict and its recovery visible.
+        ui.click("compare-settings")?;
+        ui.require("reload")?;
+        ui.require("dismiss")?;
+        ui.click("compare-settings")?;
         ui.require("dismiss")?;
         ui.click("reload")?;
         ui.require("stay")?;
@@ -716,6 +798,7 @@ fn main() -> Result<()> {
     fs::write(&state, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1072., 736., &out)?;
     ui.shot("queue")?;
+    fills_window(&mut ui, true)?;
     ui.click("usage-claude")?;
     ui.require("refresh-claude")?;
     ui.shot("usage")?;
@@ -761,6 +844,12 @@ fn main() -> Result<()> {
     ensure!(!store.read()?.paused, "Resume failed");
     ui.click("pause")?;
     ensure!(store.read()?.paused, "Pause failed");
+    ensure!(
+        ui.require("held")?
+            .label()
+            .unwrap_or_default()
+            .contains("Needs you")
+    );
     ui.click("held")?;
     ui.shot("held")?;
     ui.click(("task", 4_u64))?;
@@ -1232,6 +1321,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         };
         let mut ui = Screen::new(store, width as f32, height, out)?;
         ui.shot(&format!("queue-{width}"))?;
+        fills_window(&mut ui, true)?;
         rows_line_up(&mut ui)?;
         let first = ui.require("question")?.bounds();
         ensure!(
@@ -1253,6 +1343,22 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
         if [320, 396, 768, 920, 1280].contains(&width) {
             ui.key("cmd-2")?;
             ui.shot(&format!("activity-{width}"))?;
+            fills_window(&mut ui, false)?;
+            if width <= 396 {
+                let latest = ui.require(("event", 0_usize))?.bounds();
+                ensure!(
+                    latest.bottom() <= ui.require("main")?.bounds().bottom(),
+                    "Activity summary clips the latest step at {width}"
+                );
+                ensure!(ui.require("activity-breakdown")?.expanded() == Some(false));
+                ui.click("activity-breakdown")?;
+                ensure!(ui.require("activity-breakdown")?.expanded() == Some(true));
+                ui.shot(&format!("activity-breakdown-{width}"))?;
+                ui.click("activity-breakdown")?;
+                ensure!(ui.require(("event", 0_usize))?.bounds() == latest);
+            } else {
+                ui.absent("activity-breakdown")?;
+            }
             ui.key("cmd-,")?;
             ui.shot(&format!("settings-{width}"))?;
             ui.require("save")?;
@@ -1374,6 +1480,7 @@ fn sweep(store: &Store, fixture: &serde_json::Value, out: &Path) -> Result<()> {
     for width in [320, 396, 840, 1072] {
         let mut ui = Screen::new(store, width as f32, 682., out)?;
         ui.shot(&format!("stress-{width}"))?;
+        fills_window(&mut ui, true)?;
         rows_line_up(&mut ui)?;
         ui.click("usage-claude")?;
         ui.shot(&format!("resets-{width}"))?;
@@ -1498,7 +1605,8 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     let worker = compact.require("worker")?;
     let summary = worker.label().unwrap_or_default();
     ensure!(
-        summary.contains("#1 Implement · client/api") && summary.contains("#2 Check · server/api"),
+        summary.contains("#1 Implement · client/api")
+            && summary.contains("#2 Full check · server/api"),
         "Ambiguous running projects: {summary}"
     );
     ensure!(
@@ -1549,7 +1657,7 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     );
     for (id, expected) in [
         (1_u64, "Running. client/api. Implement"),
-        (2, "Running. server/api. Check"),
+        (2, "Running. server/api. Full check"),
         (3, "Queued. orchard. Claude"),
         (5, "After #4 (held)"),
     ] {
@@ -1773,10 +1881,41 @@ fn verify_review(root: &Path, out: &Path) -> Result<()> {
     t.commit = Some(git(&dir, &["rev-parse", "HEAD"])?);
     t.status = Status::Done;
     t.phase = Phase::Commit;
-    t.review = "The alignment checks passed.".into();
+    t.review =
+        "The alignment checks passed.\nVERIFY: Rotate the paper while holding the ruler.".into();
+    t.attempts = 1;
+    t.verification.attempt = 1;
+    t.verification.tree = t.tree.clone();
+    t.verification.full_ms = Some(8200);
+    t.verification.reviewed = true;
+    let folder = store.logs(1).join("proof-example");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("ruler.txt"), "Synthetic check output")?;
+    t.verification
+        .recent
+        .push(serde_json::from_value(serde_json::json!({
+            "phase":"check", "attempt":1, "tree":t.tree, "elapsed_ms":8200,
+            "at":now(), "exit":0, "files":1, "proof":"proof-example"
+        }))?);
     let path = store.home().join("queue.json");
     fs::write(&path, serde_json::to_vec(&fixture)?)?;
     let mut ui = Screen::new(&store, 1100., 808., out)?;
+    ui.click("held")?;
+    ui.click(("task", 1_u64))?;
+    ui.reach(("proof", 0_usize))?;
+    ui.shot("verification")?;
+    ui.reach("defer-review")?;
+    ui.click("defer-review")?;
+    ensure!(store.read()?.task(1)?.human.deferred);
+    ui.key("escape")?;
+    ui.require("toggle-later")?;
+    ui.absent(("task", 1_u64))?;
+    ui.click("toggle-later")?;
+    ui.click(("task", 1_u64))?;
+    ui.reach("defer-review")?;
+    ui.click("defer-review")?;
+    ensure!(!store.read()?.task(1)?.human.deferred);
+    ui.key("escape")?;
     ui.click("finished")?;
     ui.click(("task", 1_u64))?;
     ui.click("setup-try")?;
@@ -2172,5 +2311,485 @@ fn verify_factory(root: &Path, repo: &Path, out: &Path) -> Result<()> {
         store.read()?.task(3)?.acceptance_gate().is_some(),
         "Reselecting the same repository reset the design workflow"
     );
+    Ok(())
+}
+
+// A comparison is a read-only view of the current draft. Check the native
+// controls and rendered notes, including options that start below the fold.
+fn verify_settings_guide(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let workflow = shiftkiln::Factory::init("demo/orchard", &tmp.join("guide-roles"))?;
+    for (width, height) in [(320, 454), (396, 690), (1072, 1020)] {
+        let store = Store::open(Some(tmp.join(format!("guidance-{width}"))))?;
+        store.register(repo, "cargo test", Some("cargo fmt --check"))?;
+        store.set_factory(repo, Some(workflow.clone()), Some(""))?;
+        store.set_implementer(Provider::Claude)?;
+        store.set_provider_limit(Provider::Claude, 80)?;
+        store.set_limit(85)?;
+        let file = store.home().join("queue.json");
+        let saved = fs::read(&file)?;
+        let mut ui = Screen::new(&store, width as f32, height as f32, out)?;
+        ui.key("cmd-,")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(false));
+        ui.absent("guide-implement-codex")?;
+        ui.tab_to_setting("Compare all")?;
+        ui.key("space")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(true));
+        ui.shot(&format!("compare-{width}"))?;
+        for choice in [
+            "implement-claude",
+            "implement-codex",
+            "review-independent",
+            "review-session",
+            "review-risk",
+            "workflow-off",
+            "workflow-on",
+            "research-off",
+            "research-on",
+            "foreman-local",
+            "foreman-claude",
+            "foreman-codex",
+            "serial-tasks",
+            "parallel-tasks",
+            "lower-limits",
+            "higher-limits",
+            "always",
+            "hours",
+            "connect",
+            "full-check",
+            "quick-check",
+            "try-command",
+            "share-hints",
+            "project-factory",
+        ] {
+            let id = format!("guide-{choice}");
+            ui.reach(id.clone())?;
+            let note = ui.require(id)?;
+            let label = note.label().unwrap_or_default();
+            ensure!(
+                note.role() == Some(gpui::Role::Note)
+                    && label.contains("Pro. ")
+                    && label.contains("Con. "),
+                "Missing tradeoff for {choice} at {width}"
+            );
+            let page = ui.require("main")?.bounds();
+            let b = note.bounds();
+            ensure!(
+                b.left() >= page.left()
+                    && b.right() <= page.right()
+                    && b.top() >= page.top()
+                    && b.bottom() <= page.bottom(),
+                "Clipped comparison for {choice} at {width}: {b:?}"
+            );
+            if choice == "review-risk" && width < 1072 {
+                ui.shot(&format!("compare-review-{width}"))?;
+            }
+        }
+        ui.shot(&format!("compare-projects-{width}"))?;
+        ui.reach("settings-repo")?;
+        ui.click("settings-repo")?;
+        ui.click("back")?;
+        ui.require("settings-repo")?;
+        ui.scroll(6000.)?;
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.absent("guide-review-risk")?;
+        ui.key("escape")?;
+        ui.require("foreman")?;
+        ensure!(
+            fs::read(&file)? == saved,
+            "Reading the comparison changed the queue"
+        );
+
+        ui.key("cmd-,")?;
+        ui.reach("implement-codex")?;
+        ui.click("implement-codex")?;
+        ui.absent("guide-implement-claude")?;
+        let choice = ui.require("implement-codex")?;
+        let description = choice.description().unwrap_or_default();
+        ensure!(description.contains("Pro. ") && description.contains("Con. "));
+        ui.reach("guide-implement-codex")?;
+        ensure!(
+            ui.require("guide-implement-codex")?
+                .label()
+                .is_some_and(|s| s.contains(description))
+        );
+        ui.reach("review-session")?;
+        ui.click("review-session")?;
+        ui.reach("guide-workflow-off")?;
+        ui.reach("include-workflows")?;
+        ui.click("include-workflows")?;
+        ui.absent("guide-workflow-off")?;
+        ui.reach("guide-workflow-on")?;
+        ui.reach("research-on")?;
+        ui.click("research-on")?;
+        ui.reach("guide-research-on")?;
+        ensure!(
+            ui.require("guide-research-on")?
+                .label()
+                .unwrap()
+                .contains(Provider::Codex.light_model())
+        );
+        ui.reach("foreman-claude")?;
+        ui.click("foreman-claude")?;
+        ui.reach("guide-foreman-claude")?;
+        ensure!(
+            ui.require("guide-foreman-claude")?
+                .label()
+                .unwrap()
+                .contains("Anthropic")
+        );
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.reach("implement-codex")?;
+        ensure!(ui.require("implement-codex")?.checked() == Some(true));
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("20% of Claude and 15% of Codex")
+        );
+        ui.shot(&format!("limit-guide-{width}"))?;
+        ui.tab_to_setting("Claude usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("100")?;
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("Claude has no quota set aside")
+        );
+        ui.tab_to_setting("Codex usage limit (%)")?;
+        ui.key("cmd-a")?;
+        ui.insert("100")?;
+        ui.reach("guide-limits")?;
+        ensure!(
+            ui.require("guide-limits")?
+                .label()
+                .unwrap()
+                .contains("no quota in reserve")
+        );
+        ui.key("shift-tab")?;
+        ui.key("cmd-a")?;
+        ui.insert("101")?;
+        ui.absent("guide-limits")?;
+        ui.reach("guide-lower-limits")?;
+        ui.key("cmd-a")?;
+        ui.insert("65")?;
+        ui.reach("guide-limits")?;
+        let corrected = ui.require("guide-limits")?;
+        let text = corrected.label().unwrap_or_default();
+        ensure!(text.contains("35% of Claude") && text.contains("Codex has no quota set aside"));
+        ui.click("back")?;
+        ui.click("discard")?;
+        ensure!(
+            fs::read(&file)? == saved,
+            "Comparing changed the draft or saved settings"
+        );
+
+        let original = store.read()?.preferences();
+        let mut preferences = original.clone();
+        preferences.parallel = true;
+        preferences.agents.review = shiftkiln::ReviewMode::SameSession;
+        preferences.agents.include_workflows = true;
+        store.configure(&original, preferences.clone())?;
+        ui.key("cmd-,")?;
+        ensure!(ui.require("compare-settings")?.expanded() == Some(false));
+        ui.shot(&format!("settings-guide-{width}"))?;
+        ui.reach("guide-workflow-on")?;
+        ensure!(
+            ui.require("guide-workflow-on")?
+                .label()
+                .unwrap_or_default()
+                .contains("Anthropic")
+        );
+        ui.reach("compare-settings")?;
+        ui.click("compare-settings")?;
+        ui.click("save")?;
+        ensure!(
+            store.read()?.preferences() == preferences,
+            "Comparing rewrote the saved choices"
+        );
+    }
+    Ok(())
+}
+
+fn verify_agents(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    use shiftkiln::{Foreman, ReviewMode};
+    let workflow = shiftkiln::Factory::init("demo/orchard", &tmp.join("agent-roles"))?;
+    for (width, height) in [(1072, 860), (396, 780), (320, 580)] {
+        let store = Store::open(Some(tmp.join(format!("agents-{width}"))))?;
+        store.register(repo, "cargo test", Some("cargo fmt --check"))?;
+        store.set_implementer(Provider::Claude)?;
+        if width != 396 {
+            store.set_factory(repo, Some(workflow.clone()), Some(""))?;
+        }
+        let mut ui = Screen::new(&store, width as f32, height as f32, out)?;
+        ui.click("foreman")?;
+        ui.shot(&format!("brief-{width}"))?;
+        ui.absent("ask-foreman")?;
+        ui.key("escape")?;
+        ui.click("settings")?;
+        ui.reach("review-independent")?;
+        ensure!(ui.require("review-independent")?.checked() == Some(true));
+        ui.click("review-risk")?;
+        ui.shot(&format!("risk-{width}"))?;
+        ui.reach("review-session")?;
+        ui.click("review-session")?;
+        if width != 396 {
+            ui.reach("include-workflows")?;
+            ensure!(ui.require("include-workflows")?.checked() == Some(false));
+            ui.click("include-workflows")?;
+            ensure!(ui.require("include-workflows")?.checked() == Some(true));
+            ui.shot(&format!("workflow-review-{width}"))?;
+        }
+        ui.reach("research-on")?;
+        ui.click("research-on")?;
+        ui.reach("foreman-codex")?;
+        ui.click("foreman-codex")?;
+        ensure!(ui.require("foreman-codex")?.checked() == Some(true));
+        ui.shot(&format!("agents-{width}"))?;
+        ui.click("save")?;
+        let state = store.read()?;
+        ensure!(state.agents.review == ReviewMode::SameSession && state.agents.research);
+        ensure!(state.foreman == Foreman::Codex && state.paused);
+        ensure!(state.agents.include_workflows == (width != 396));
+        ui.click("foreman")?;
+        ui.reach("ask-foreman")?;
+        ensure!(ui.require("ask-foreman")?.disabled() == Some(true));
+        ui.shot(&format!("foreman-{width}"))?;
+        ui.key("escape")?;
+        ui.key("cmd-n")?;
+        ui.insert("Find the plum tree")?;
+        let save = ui.require("save")?.bounds();
+        ensure!(
+            ui.app.update_window(ui.window, |_, w, _| {
+                test_support::snapshots(w).iter().any(|item| {
+                    item.label() == Some("Task title")
+                        && item.focused() == Some(true)
+                        && item.visible()
+                        && item.bounds().bottom() < save.top()
+                })
+            })?,
+            "New task hides the focused title at {width}"
+        );
+        ui.shot(&format!("new-session-{width}"))?;
+        let before = state.preferences();
+        let mut changed = before.clone();
+        changed.agents.review = ReviewMode::Independent;
+        store.configure(&before, changed)?;
+        ui.key("cmd-enter")?;
+        ensure!(
+            store.read()?.tasks.is_empty(),
+            "Changed recipients were accepted"
+        );
+        ensure!(ui.require("save")?.disabled() == Some(true));
+        ui.shot(&format!("review-changed-{width}"))?;
+        ui.click("adopt-implementer")?;
+        ui.reach("task-research")?;
+        ui.click("task-research")?;
+        ui.key("cmd-enter")?;
+        let saved = store.read()?;
+        let task = saved.task(1)?;
+        ensure!(task.review_mode() == ReviewMode::Independent && !task.agents.research);
+        ensure!(saved.agents.research, "A task edit changed global research");
+        ui.click("foreman")?;
+        ui.reach("brief-focus")?;
+        ui.shot(&format!("brief-task-{width}"))?;
+        ui.click("brief-focus")?;
+        ui.key("escape")?;
+        ui.reach("brief-back")?;
+        ui.click("brief-back")?;
+        ui.require("foreman")?;
+    }
+    Ok(())
+}
+
+fn verify_memory(tmp: &Path, repo: &Path, out: &Path) -> Result<()> {
+    let store = Store::open(Some(tmp.join("memory-queue")))?;
+    store.register(repo, "cargo test", None)?;
+    let db = store.memory(None)?;
+    let first = db.add(
+        "Orchard interview",
+        "We usually pick pears on Mondays.",
+        "April planning meeting",
+    )?;
+    let old = db.set(
+        "harvest",
+        "Harvest days",
+        "Plan for Monday.",
+        &[first.hit.id],
+        None,
+    )?;
+    let second = db.add(
+        "Delivery change",
+        "The bakery needs fresh fruit on Fridays.",
+        "May planning meeting",
+    )?;
+    let new = db.set(
+        "harvest",
+        "Harvest days",
+        "Pick pears on Friday morning, before the first delivery.",
+        &[second.hit.id],
+        Some(old.hit.id),
+    )?;
+    let mut ui = Screen::new(&store, 900., 760., out)?;
+    ui.key("cmd-3")?;
+    ui.shot("memory")?;
+    ui.click(("memory-record", new.hit.id as usize))?;
+    ui.shot("memory-spec")?;
+    ui.click("memory-previous")?;
+    ui.click(("memory-citation", first.hit.id as usize))?;
+    ui.shot("memory-original")?;
+    ui.key("escape")?;
+    ui.key("escape")?;
+    ui.key("escape")?;
+    ui.insert("bakery")?;
+    ui.key("enter")?;
+    ui.shot("memory-search")?;
+    ui.click(("memory-record", second.hit.id as usize))?;
+    ui.key("cmd-n")?;
+    ui.insert("Schedule the delivery")?;
+    ui.click("pick-specs")?;
+    ui.click(("attach-spec", new.hit.id as usize))?;
+    ui.shot("memory-attach")?;
+    let revised = db.set(
+        "harvest",
+        "Harvest days",
+        "Pack the fruit before Friday's first collection.",
+        &[second.hit.id],
+        Some(new.hit.id),
+    )?;
+    ui.key("cmd-enter")?;
+    ensure!(
+        store.read()?.tasks.is_empty(),
+        "An outdated draft was submitted"
+    );
+    ui.shot("memory-stale")?;
+    ui.reach("reload-specs")?;
+    ui.click("reload-specs")?;
+    ui.absent(("attach-spec", new.hit.id as usize))?;
+    ui.reach(("attach-spec", revised.hit.id as usize))?;
+    ui.click(("attach-spec", revised.hit.id as usize))?;
+    ui.key("cmd-enter")?;
+    let queued = store.read()?.task(1)?.clone();
+    ensure!(
+        queued.title == "Schedule the delivery"
+            && queued.specs.len() == 1
+            && queued.specs[0].id == revised.hit.id,
+        "Selected spec was lost"
+    );
+    drop(ui);
+    let mut compact = Screen::new(&store, 320., 528., out)?;
+    compact.key("cmd-3")?;
+    compact.shot("memory-320")?;
+    compact.reach("add-source")?;
+    compact.click("add-source")?;
+    compact.insert("Packaging")?;
+    compact.key("escape")?;
+    compact.shot("memory-discard")?;
+    compact.key("escape")?;
+    compact.key("tab")?;
+    compact.insert("Warehouse tour")?;
+    compact.key("tab")?;
+    compact.insert("The trays fit six pears.")?;
+    compact.shot("memory-new-source")?;
+    compact.key("cmd-enter")?;
+    let hit = db
+        .search("trays", 1, 0)?
+        .pop()
+        .context("The source did not save")?;
+    compact.reach("make-spec")?;
+    compact.click("make-spec")?;
+    compact.insert("Tray size")?;
+    compact.key("tab")?;
+    compact.insert("tray-size")?;
+    compact.key("tab")?;
+    compact.insert("Pack six pears per tray.")?;
+    compact.shot("memory-new-spec")?;
+    let viewport = compact.require("main")?.bounds();
+    ensure!(
+        compact.app.update_window(compact.window, |_, w, _| {
+            test_support::snapshots(w).iter().any(|s| {
+                s.label() == Some("Record text")
+                    && s.focused() == Some(true)
+                    && s.bounds().top() >= viewport.top()
+                    && s.bounds().bottom() <= viewport.bottom()
+            })
+        })?,
+        "The focused requirement field is outside the compact window"
+    );
+    compact.key("cmd-enter")?;
+    let spec = db.current("tray-size")?;
+    ensure!(
+        spec.sources == [hit.id] && spec.text == "Pack six pears per tray.",
+        "Lost source or changed requirement"
+    );
+    compact.reach("retire-spec")?;
+    compact.click("retire-spec")?;
+    compact.insert("New containers")?;
+    compact.key("cmd-enter")?;
+    ensure!(
+        db.current("tray-size").is_err() && db.read(spec.hit.id)?.hit.replaced_by.is_some(),
+        "Retired rule remained active"
+    );
+    drop(compact);
+
+    // A real installation can hold multiple unrelated project histories.
+    let other = tmp.join("market");
+    ensure!(
+        Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "clone",
+                "--local",
+                "--quiet"
+            ])
+            .arg(repo)
+            .arg(&other)
+            .status()?
+            .success(),
+        "Could not clone a second local fixture"
+    );
+    store.register(&other, "cargo test", None)?;
+    let mut multi = Screen::new(&store, 900., 780., out)?;
+    multi.key("cmd-3")?;
+    multi.shot("memory-projects")?;
+    multi.click(("choose-memory", 1usize))?;
+    multi.absent(("memory-record", revised.hit.id as usize))?;
+    multi.click("switch-memory")?;
+    multi.click(("choose-memory", 0usize))?;
+    multi.click(("memory-record", revised.hit.id as usize))?;
+    multi.click(("memory-citation", second.hit.id as usize))?;
+    multi.require(("memory-citation", revised.hit.id as usize))?;
+    multi.click("queue")?;
+    multi.reach(("task", 1_u64))?;
+    multi.click(("task", 1_u64))?;
+    multi.reach("remember-task")?;
+    multi.click("remember-task")?;
+    multi.require("make-spec")?;
+    ensure!(
+        db.search("Schedule", 5, 0)?
+            .iter()
+            .any(|h| h.source.as_deref() == Some("Shiftkiln task #1 at submission")),
+        "Task brief was not captured"
+    );
+    ensure!(
+        store
+            .inspect_memory(Some(&other))?
+            .search("Schedule", 5, 0)?
+            .is_empty(),
+        "Captured a brief into another project"
+    );
+    multi.click("settings")?;
+    multi.reach(("memory", 1usize))?;
+    multi.click(("memory", 1usize))?;
+    multi.require("add-source")?;
+    multi.absent(("memory-record", revised.hit.id as usize))?;
+    multi.key("escape")?;
+    multi.require(("memory", 1usize))?;
     Ok(())
 }

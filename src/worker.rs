@@ -52,6 +52,7 @@ impl Worker {
                 "Usage check interrupted. Measurement will restart.".to_string()
             } else if task.phase == Phase::Commit
                 && !task.review.is_empty()
+                && task.check_prerequisites().is_ok()
                 && let Ok(Some(hash)) = worktree::committed(
                     &self.store.worktree(task.id),
                     task.id,
@@ -213,20 +214,30 @@ impl Worker {
         let id = task.id;
         let phase = task.phase;
         let worktree = self.store.worktree(id);
-        let preflight = match phase {
-            Phase::Implement => worktree::check_base(&worktree, id, &task.base).and_then(|_| {
-                if let Some(cmd) = &task.project.quick {
-                    check::checked_args(cmd, Some(&worktree))
-                        .context("Cannot run the quick check")?;
-                }
-                check::checked_args(&task.project.check, Some(&worktree))
-                    .context("Cannot run the full check")?;
-                Ok(())
-            }),
+        let preflight = task.check_prerequisites().and_then(|()| match phase {
+            Phase::Implement | Phase::Research => worktree::check_base(&worktree, id, &task.base)
+                .and_then(|_| {
+                    if phase == Phase::Research || (task.agents.research && task.attempts == 0) {
+                        worktree::verify(
+                            &worktree,
+                            id,
+                            &task.base,
+                            &worktree::base_tree(&worktree, &task.base)?,
+                        )
+                        .context("The research checkout changed. Inspect it before retrying.")?;
+                    }
+                    if let Some(cmd) = &task.project.quick {
+                        check::checked_args(cmd, Some(&worktree))
+                            .context("Cannot run the quick check")?;
+                    }
+                    check::checked_args(&task.project.check, Some(&worktree))
+                        .context("Cannot run the full check")?;
+                    Ok(())
+                }),
             Phase::Review => worktree::verify(&worktree, id, &task.base, &task.tree)
                 .context("The checked tree changed. Inspect the worktree and retry with a note."),
             _ => Ok(()),
-        };
+        });
         let provider = task.provider();
         let budget = if preflight.is_ok()
             && let Some(p) = provider
@@ -244,6 +255,9 @@ impl Worker {
         let outcome =
             preflight.and_then(|_| self.execute(&mut task, parent.as_deref(), budget, &mut tokens));
         let elapsed = start.elapsed();
+        if phase == Phase::Implement && matches!(outcome, Ok(Change::Next(..))) {
+            task.verification.implementation_ms = Some(elapsed.as_millis() as u64);
+        }
         let limited = provider.filter(|_| matches!(outcome, Ok(Change::Limited)));
         let meter_guard = limited.map(|p| self.store.meter_lock(p)).transpose()?;
         if let Some(guard) = &meter_guard {
@@ -347,7 +361,7 @@ impl Worker {
                 return Ok(None);
             }
             let phase = s.task(id)?.phase;
-            let budget = Budget::start();
+            let budget = Budget::start(phase);
             s.claim(Active {
                 id,
                 phase,
@@ -381,27 +395,72 @@ impl Worker {
                     .context("Missing source commit. Cancel and requeue this task.")?;
                 t.base = worktree::prepare(&t.project.root, &dir, t.id, Some(source))?;
                 let next = if t.also_after.is_empty() {
-                    Phase::Implement
+                    t.first_model_phase()
                 } else {
                     t.tree = worktree::base_tree(&dir, &t.base)?;
                     Phase::Integration
                 };
                 Ok(Change::Next(next, "Created isolated task branch.".into()))
             }
+            Phase::Research => {
+                let original = worktree::base_tree(&dir, &t.base)?;
+                let response = run(t);
+                worktree::verify(&dir, t.id, &t.base, &original).context(
+                    "Files changed during research. Inspect the worktree before retrying.",
+                )?;
+                match response.with_context(|| format!(
+                    "{} research stopped. Check model availability before retrying. You can also queue a new task with research off.",
+                    t.implementer.light_model()
+                ))? {
+                    Reply::Limited => Ok(Change::Limited),
+                    Reply::Blocked(reason) => Ok(Change::Blocked(t.implementer, reason)),
+                    Reply::Complete(notes) => {
+                        t.research_notes = clean(&notes, 1800);
+                        ensure!(
+                            !t.research_notes.trim().is_empty(),
+                            "Research returned no findings."
+                        );
+                        Ok(Change::Next(
+                            Phase::Implement,
+                            "Read-only research ready for implementation.".into(),
+                        ))
+                    }
+                    _ => bail!("Unexpected research response. Inspect the worktree."),
+                }
+            }
             Phase::Implement => {
                 t.attempts = t.attempts.saturating_add(1);
                 let reply = run(t)?;
-                match reply {
+                let summary = match reply {
                     Reply::Limited => return Ok(Change::Limited),
                     Reply::Blocked(reason) => return Ok(Change::Blocked(t.implementer, reason)),
-                    Reply::Complete(summary) => t.implementation = report(&summary),
+                    Reply::Complete(summary) => summary,
                     _ => bail!("Unexpected implementation response. Inspect the worktree."),
-                }
+                };
                 t.stage_edits(&dir)?;
+                if t.review_mode() == crate::ReviewMode::ByRisk {
+                    t.verification.risk = Some(
+                        worktree::change_risk(&dir, &t.base, &t.tree)
+                            .unwrap_or(crate::ChangeRisk::Unknown),
+                    );
+                }
+                let (evidence, implementation) = t.split_report(&summary)?;
+                t.implementation = report(implementation);
+                if let Some(observation) = evidence {
+                    t.review = report(observation);
+                    t.verification.self_reviewed = true;
+                }
                 let next = t.first_check();
                 Ok(Change::Next(
                     next,
-                    format!("{} implementation ready for checks.", t.implementer.label()),
+                    if t.verification.self_reviewed {
+                        format!(
+                            "{} implemented and self-reviewed. Local checks pending.",
+                            t.implementer.label()
+                        )
+                    } else {
+                        format!("{} implementation ready for checks.", t.implementer.label())
+                    },
                 ))
             }
             Phase::Integration | Phase::QuickCheck | Phase::Check => {
@@ -419,25 +478,43 @@ impl Worker {
                 } else {
                     (t.project.check.as_str(), "check", 1800)
                 };
+                let cmd = cmd.to_owned();
                 let logs = self.store.logs(t.id);
                 private_dir(&logs)?;
+                let started = Instant::now();
                 let outcome = check::run_local(
                     &dir,
-                    cmd,
+                    &cmd,
                     &logs.join(format!("{}-{label}.log", t.attempts)),
                     Duration::from_secs(seconds),
                     t.project.share_check_hints,
                     None,
-                    t.benchmark.as_ref(),
-                )?;
-                verify().context(
+                    Some(t),
+                );
+                let unchanged = verify().context(
                     "Files changed during the check. Inspect the worktree and retry with a note.",
-                )?;
+                );
+                t.checked(
+                    started.elapsed().as_millis() as u64,
+                    outcome.as_ref().ok().filter(|_| unchanged.is_ok()),
+                );
+                unchanged?;
+                let outcome = outcome?;
                 // Local output may contain private environment details. It never
                 // becomes part of either prompt.
                 t.local_failure.clear();
                 if outcome.exit != 0 {
-                    t.local_failure = clean(&outcome.tail, 2048);
+                    t.local_failure = if outcome.tail.is_empty() {
+                        format!("Check exited with code {} and no output.", outcome.exit)
+                    } else {
+                        clean(&outcome.tail, 2048)
+                    };
+                    if outcome.exit == check::TEMPORARY_FAILURE {
+                        bail!(
+                            "{} could not finish (exit 75). Inspect the host and log. Retry this step without a note to keep the changes.",
+                            t.phase.label()
+                        );
+                    }
                     let mut reason =
                         format!("{} failed ({cmd}, exit {}).", t.phase.label(), outcome.exit);
                     if integration {
@@ -453,9 +530,13 @@ impl Worker {
                 }
                 Ok(Change::Next(
                     if integration {
-                        Phase::Implement
-                    } else if quick {
+                        t.first_model_phase()
+                    } else if t.verification.self_reviewed {
+                        if quick { Phase::Check } else { Phase::Commit }
+                    } else if quick && !t.review_first() {
                         Phase::Check
+                    } else if !quick && t.review_first() {
+                        Phase::Commit
                     } else {
                         Phase::Review
                     },
@@ -475,9 +556,19 @@ impl Worker {
                     )),
                     Reply::Approved(summary) => {
                         t.review = report(&summary);
+                        ensure!(!t.review.is_empty(), "Missing review verdict");
+                        t.verification.reviewed = true;
                         Ok(Change::Next(
-                            Phase::Commit,
-                            format!("{} read-only review approved.", harness::REVIEWER.label()),
+                            if t.review_first() {
+                                Phase::Check
+                            } else {
+                                Phase::Commit
+                            },
+                            if t.review_first() {
+                                "Codex approved the staged diff. Full verification pending.".into()
+                            } else {
+                                format!("{} read-only review approved.", harness::REVIEWER.label())
+                            },
                         ))
                     }
                     Reply::Revise(findings) => Ok(Change::Revise(report(&findings))),
@@ -520,12 +611,21 @@ fn defer_stale(quota: &mut Quota, provider: Provider, at: i64) {
 fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String) {
     match outcome {
         Ok(Change::Next(next, msg)) => {
+            let self_reviewed = task.phase == Phase::Implement && task.verification.self_reviewed;
             task.phase = next;
             task.interrupted = false;
-            (StepOutcome::Passed, msg)
+            (
+                if self_reviewed {
+                    StepOutcome::SelfReviewed
+                } else {
+                    StepOutcome::Passed
+                },
+                msg,
+            )
         }
         Ok(Change::Done(hash)) => {
             task.commit = Some(hash);
+            task.research_notes.clear();
             task.status = Status::Done;
             (
                 StepOutcome::Committed,
@@ -562,6 +662,10 @@ fn transition(task: &mut Task, outcome: Result<Change>) -> (StepOutcome, String)
             task.phase = Phase::Implement;
             task.interrupted = false;
             task.review.clear();
+            task.verification.reviewed = false;
+            task.verification.self_reviewed = false;
+            task.verification.risk = None;
+            task.verification.handoff = false;
             if task.revised {
                 task.status = Status::Held;
                 (

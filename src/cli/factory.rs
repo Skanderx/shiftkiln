@@ -30,6 +30,8 @@ impl Selection {
 
 #[derive(Subcommand)]
 pub(super) enum BenchAction {
+    /// Save a private, unactivated regression case pinned to a task's starting commit.
+    Draft { id: u64 },
     /// Check all pins locally without creating any tasks or contacting a provider.
     Plan(Selection),
     /// Queue one configuration. Reuse a run name to avoid duplicate work.
@@ -67,6 +69,17 @@ pub(super) enum BenchAction {
 
 pub(super) fn bench(store: &Store, action: BenchAction, j: bool) -> Result<()> {
     match action {
+        BenchAction::Draft { id } => {
+            let dir = store.draft_regression(id)?;
+            emit(
+                j,
+                &json!({"task":id,"directory":dir,"activated":false}),
+                format!(
+                    "Private draft · {}\nReview notes.json before importing any case. No replay queued.",
+                    dir.display()
+                ),
+            )
+        }
         BenchAction::Plan(selection) => {
             let plan = selection.plan(store)?;
             let mut lines = vec![format!(

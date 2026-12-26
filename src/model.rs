@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr};
 
 use crate::{Event, Meter};
 
-pub(crate) const QUEUE_VERSION: u32 = 6;
+pub(crate) const QUEUE_VERSION: u32 = 9;
 
 pub fn now() -> i64 {
     Timestamp::now().as_second()
@@ -149,17 +149,75 @@ impl Project {
 pub enum Phase {
     Prepare,
     Integration,
+    Research,
     Implement,
     QuickCheck,
     Check,
     Review,
     Commit,
 }
+/// Work shown to the owner. The worker retains the exact phase for
+/// resource admission, evidence and recovery within each stage.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Prepare,
+    Implement,
+    Verify,
+    Commit,
+}
+
+impl Stage {
+    pub const ALL: [Self; 4] = [Self::Prepare, Self::Implement, Self::Verify, Self::Commit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "Prepare",
+            Self::Implement => "Implement",
+            Self::Verify => "Verify",
+            Self::Commit => "Commit",
+        }
+    }
+}
+
 impl Phase {
+    pub fn stage(self) -> Stage {
+        match self {
+            Self::Prepare | Self::Integration | Self::Research => Stage::Prepare,
+            Self::Implement => Stage::Implement,
+            Self::QuickCheck | Self::Check | Self::Review => Stage::Verify,
+            Self::Commit => Stage::Commit,
+        }
+    }
+
+    pub fn step_label(self) -> &'static str {
+        match self {
+            Self::Integration => "Check combined base",
+            Self::Check => "Full check",
+            Self::Review => "Codex review",
+            phase => phase.label(),
+        }
+    }
+
+    fn worker_label(self, provider: Option<Provider>, probing: bool) -> String {
+        let step = if probing {
+            "Checking usage"
+        } else {
+            self.step_label()
+        };
+        match provider {
+            Some(p) if probing || self != Phase::Review => format!("{} · {step}", p.label()),
+            _ => step.to_owned(),
+        }
+    }
+
+    // These short names are also part of the stored check failure signature.
+    // Use step_label for display when no provider prefix is present.
     pub fn label(self) -> &'static str {
         match self {
             Self::Prepare => "Prepare",
             Self::Integration => "Integration",
+            Self::Research => "Research",
             Self::Implement => "Implement",
             Self::QuickCheck => "Quick check",
             Self::Check => "Check",
@@ -216,9 +274,16 @@ pub struct Task {
     pub id: u64,
     /// Pin the recipient of the task text and repository when the owner queues it.
     pub implementer: Provider,
+    #[serde(default)]
+    pub agents: crate::AgentSettings,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) research_notes: String,
     pub project: Project,
     pub title: String,
     pub prompt: String,
+    /// Exact opt-in snapshots, immutable across retries and later edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<crate::memory::Snapshot>,
     #[serde(default)]
     pub acceptance: Option<String>,
     #[serde(default)]
@@ -250,6 +315,8 @@ pub struct Task {
     pub base: String,
     #[serde(default)]
     pub local_failure: String,
+    #[serde(default)]
+    pub verification: crate::Verification,
     pub tree: String,
     pub commit: Option<String>,
     pub note: String,
@@ -294,7 +361,7 @@ impl Task {
         self.role().map(|role| role.provider)
     }
     // Avoid creating idle worktrees when an implementer is known to be unavailable.
-    fn required_provider(&self) -> Option<Provider> {
+    pub(crate) fn required_provider(&self) -> Option<Provider> {
         if self.phase == Phase::Prepare {
             Some(self.implementer)
         } else {
@@ -372,14 +439,14 @@ impl Default for Quota {
     }
 }
 
-enum Gate {
+pub(crate) enum Gate {
     Ready,
     Wait(i64, String),
     Blocked(String),
 }
 
 impl Quota {
-    fn gate(&self, at: i64) -> Gate {
+    pub(crate) fn gate(&self, at: i64) -> Gate {
         if let Some(reason) = &self.blocker {
             return Gate::Blocked(reason.clone());
         }
@@ -414,6 +481,10 @@ pub struct State {
     pub paused: bool,
     pub schedule: Option<Schedule>,
     pub implementer: Provider,
+    #[serde(default)]
+    pub agents: crate::AgentSettings,
+    #[serde(default)]
+    pub foreman: crate::Foreman,
     // Keep Codex's original on-disk field names when upgrading a v1 queue.
     #[serde(flatten)]
     pub codex: Quota,
@@ -438,6 +509,8 @@ impl Default for State {
             paused: true,
             schedule: None,
             implementer: Provider::Codex,
+            agents: Default::default(),
+            foreman: Default::default(),
             codex: Quota::default(),
             claude: Quota::default(),
             projects: vec![],
@@ -497,6 +570,8 @@ pub struct Overview {
 pub struct Preferences {
     pub parallel: bool,
     pub implementer: Provider,
+    pub agents: crate::AgentSettings,
+    pub foreman: crate::Foreman,
     pub codex_limit: u8,
     pub claude_limit: u8,
     pub schedule: Option<Schedule>,
@@ -507,6 +582,8 @@ impl State {
         Preferences {
             parallel: self.parallel,
             implementer: self.implementer,
+            agents: self.agents,
+            foreman: self.foreman,
             codex_limit: self.codex.limit,
             claude_limit: self.claude.limit,
             schedule: self.schedule.clone(),
@@ -695,14 +772,7 @@ impl State {
         let busy = self.task(active.id).ok()?;
         let ready =
             |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
-        let checking =
-            |phase| matches!(phase, Phase::QuickCheck | Phase::Check | Phase::Integration);
-        let git = |phase| matches!(phase, Phase::Prepare | Phase::Commit);
-        let compatible = |other: &&Task| {
-            !(busy.provider().is_some() && busy.provider() == other.required_provider()
-                || checking(busy.phase) && checking(other.phase)
-                || git(busy.phase) && git(other.phase))
-        };
+        let compatible = |other: &&Task| busy.conflict(other).is_none();
         // Even a conflicting ready draft prevents opening a third worktree.
         let mut candidates = self.tasks.iter().filter(ready);
         let mut prepared = candidates
@@ -746,7 +816,7 @@ impl State {
                     format!(
                         "Task #{} stopped during {}. Start the worker to recover.",
                         a.id,
-                        a.phase.label()
+                        a.phase.step_label()
                     ),
                     None,
                 );
@@ -756,7 +826,7 @@ impl State {
                     if a.probing {
                         "Checking usage"
                     } else {
-                        a.phase.label()
+                        a.phase.step_label()
                     }
                 };
                 let work = format!("#{} {} · #{} {}", a.id, step(a), b.id, step(b));
@@ -777,13 +847,8 @@ impl State {
                     None,
                 );
             }
-            let step = if a.probing {
-                "Checking usage"
-            } else {
-                a.phase.label()
-            };
-            let name = provider.map_or(String::new(), |p| format!("{} · ", p.label()));
-            return report(Mode::Running, format!("{name}{step} · #{}", a.id), None);
+            let step = a.phase.worker_label(provider, a.probing);
+            return report(Mode::Running, format!("{step} · #{}", a.id), None);
         }
         if self.paused {
             return report(Mode::Paused, "Resume to allow new steps.".into(), None);
@@ -880,7 +945,11 @@ impl State {
         }
         report(
             Mode::Ready,
-            format!("{name}{} · #{}", task.phase.label(), task.id),
+            format!(
+                "{} · #{}",
+                task.phase.worker_label(provider, false),
+                task.id
+            ),
             None,
         )
     }

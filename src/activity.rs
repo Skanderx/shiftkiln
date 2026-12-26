@@ -18,6 +18,7 @@ pub enum StepOutcome {
     #[default]
     Legacy,
     Passed,
+    SelfReviewed,
     Committed,
     Revision,
     RevisionLimit,
@@ -45,6 +46,10 @@ pub struct Event {
 pub struct SessionStats {
     pub attempts: usize,
     pub reviews: usize,
+    #[serde(default)]
+    pub self_reviews: usize,
+    #[serde(default)]
+    pub research: usize,
     pub elapsed_ms: u64,
     pub reports: usize,
     pub tokens: Option<Tokens>,
@@ -54,6 +59,57 @@ pub struct SessionStats {
 pub struct Providers {
     pub codex: SessionStats,
     pub claude: SessionStats,
+}
+
+/// Outcomes are worker decisions. A requested change is not a confirmed bug,
+/// and a timeout or a question supplies no verdict about the code.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Verdicts {
+    pub passed: usize,
+    pub changes_requested: usize,
+    pub no_verdict: usize,
+}
+
+impl Verdicts {
+    fn record(&mut self, outcome: StepOutcome) {
+        match outcome {
+            StepOutcome::Passed => self.passed += 1,
+            StepOutcome::Revision | StepOutcome::RevisionLimit => self.changes_requested += 1,
+            _ => self.no_verdict += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VerificationStats {
+    pub quick: Verdicts,
+    pub review: Verdicts,
+    pub full: Verdicts,
+}
+
+impl VerificationStats {
+    pub fn description(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut other = 0;
+        for (label, verdicts) in [
+            ("Quick", &self.quick),
+            ("Review", &self.review),
+            ("Full", &self.full),
+        ] {
+            let total = verdicts.passed + verdicts.changes_requested;
+            if total > 0 {
+                parts.push(format!("{label} {}/{total}", verdicts.changes_requested));
+            }
+            other += verdicts.no_verdict;
+        }
+        if parts.is_empty() {
+            return (other > 0).then(|| format!("No verdict yet · {other} incomplete"));
+        }
+        if other > 0 {
+            parts.push(format!("{other} without a verdict"));
+        }
+        Some(format!("Changes requested · {}", parts.join(" · ")))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,6 +127,20 @@ pub struct Stats {
     pub checks: usize,
     pub failed_checks: usize,
     pub check_ms: u64,
+    #[serde(default)]
+    pub implementation_ms: u64,
+    #[serde(default)]
+    pub research_ms: u64,
+    #[serde(default)]
+    pub review_ms: u64,
+    #[serde(default)]
+    pub quick_check_ms: u64,
+    #[serde(default)]
+    pub full_check_ms: u64,
+    #[serde(default)]
+    pub integration_ms: u64,
+    #[serde(default)]
+    pub verification: VerificationStats,
     pub providers: Providers,
 }
 
@@ -123,7 +193,25 @@ impl Stats {
             StepOutcome::Limited => stats.limits += 1,
             StepOutcome::Failed => stats.failures += 1,
             StepOutcome::Interrupted => stats.interruptions += 1,
-            StepOutcome::Passed => {}
+            StepOutcome::Passed | StepOutcome::SelfReviewed => {}
+        }
+        match event.phase {
+            Phase::QuickCheck => stats.verification.quick.record(event.outcome),
+            Phase::Review => stats.verification.review.record(event.outcome),
+            Phase::Check => stats.verification.full.record(event.outcome),
+            _ => {}
+        }
+        let stage = match event.phase {
+            Phase::Implement => Some(&mut stats.implementation_ms),
+            Phase::Research => Some(&mut stats.research_ms),
+            Phase::Review => Some(&mut stats.review_ms),
+            Phase::QuickCheck => Some(&mut stats.quick_check_ms),
+            Phase::Check => Some(&mut stats.full_check_ms),
+            Phase::Integration => Some(&mut stats.integration_ms),
+            _ => None,
+        };
+        if let Some(duration) = stage {
+            *duration = duration.saturating_add(ms);
         }
         if matches!(
             event.phase,
@@ -145,6 +233,8 @@ impl Stats {
         };
         sessions.attempts += 1;
         sessions.reviews += usize::from(event.phase == Phase::Review);
+        sessions.research += usize::from(event.phase == Phase::Research);
+        sessions.self_reviews += usize::from(event.outcome == StepOutcome::SelfReviewed);
         sessions.elapsed_ms = sessions.elapsed_ms.saturating_add(ms);
         if let Some(tokens) = event.tokens {
             sessions.reports += 1;

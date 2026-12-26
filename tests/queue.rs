@@ -168,7 +168,7 @@ fn complete_checks_commit_and_dependency_use_approved_parent_only() {
     f.ok(&["add", "next fixture task", "--after", "1"]);
     let t = f.once();
     assert_eq!(t["task"]["status"], "done", "{t}");
-    assert_eq!(f.calls(), "usage\nimplement\nquick\nfull\nusage\nreview\n");
+    assert_eq!(f.calls(), "usage\nimplement\nquick\nusage\nreview\nfull\n");
     assert_eq!(git(&f.repo, &["branch", "--show-current"]), "main");
     assert_eq!(
         fs::read_to_string(f.repo.join("README")).unwrap(),
@@ -261,7 +261,7 @@ fn retry_usage_rechecks_the_workers_profile_before_resuming_review() {
     f.set("plan", "plus");
     f.ok(&["retry-usage", "--provider", "codex"]);
     assert_eq!(f.once()["task"]["status"], "done");
-    assert_eq!(f.calls(), format!("{calls}usage\nusage\nreview\n"));
+    assert_eq!(f.calls(), format!("{calls}usage\nusage\nreview\nfull\n"));
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn recovers_after_reset_and_skips_completed_checks() {
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     f.set("used", "2");
     assert_eq!(f.once()["task"]["status"], "done");
-    assert_eq!(f.calls(), format!("{calls}usage\nreview\n"));
+    assert_eq!(f.calls(), format!("{calls}usage\nreview\nfull\n"));
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn a_failed_quick_check_gets_one_repair_before_the_expensive_steps() {
     assert_eq!(t["task"]["status"], "done", "{t}");
     assert_eq!(
         f.calls(),
-        "usage\nimplement\nquick\nusage\nimplement\nquick\nfull\nusage\nreview\n"
+        "usage\nimplement\nquick\nusage\nimplement\nquick\nusage\nreview\nfull\n"
     );
 }
 
@@ -382,7 +382,7 @@ fn unexpected_review_tools_hold_the_checked_tree_without_persisting_private_even
         let done = f.once();
         assert_eq!(done["task"]["status"], "done");
         assert_eq!(done["task"]["tree"], t["tree"]);
-        assert_eq!(f.calls(), format!("{calls}usage\nreview\n"));
+        assert_eq!(f.calls(), format!("{calls}usage\nreview\nfull\n"));
     }
 }
 
@@ -504,7 +504,7 @@ fn sleeping_worker_remeasures_at_reset_and_finishes_without_input() {
     terminate(child);
     assert_eq!(
         f.calls(),
-        "usage\nusage\nimplement\nquick\nfull\nusage\nreview\n"
+        "usage\nusage\nimplement\nquick\nusage\nreview\nfull\n"
     );
     assert_eq!(f.ok(&["status"])["worker"]["worker_online"], false);
 }
@@ -683,7 +683,7 @@ fn review_refusal_resumes_only_review_and_stops_after_two_refusals() {
     assert_eq!(second["task"]["status"], "held");
     assert_eq!(f.calls().matches("review").count(), 2);
     assert_eq!(f.calls().matches("implement").count(), 1);
-    assert_eq!(f.calls().matches("full").count(), 1);
+    assert_eq!(f.calls().matches("full").count(), 0);
     f.set("mode", "ok");
     f.set("used", "2");
     f.ok(&["usage"]);
@@ -793,7 +793,7 @@ fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
     let status = f.ok(&["implementer", "claude"]);
     assert_eq!(status["implementer"], "claude");
     assert_eq!(status["reviewer"], "codex");
-    assert_eq!(status["version"], 6);
+    assert_eq!(status["version"], 9);
     assert_eq!(status["limit"], 69);
     assert_eq!(status["providers"]["codex"]["limit"], 69);
     assert_eq!(status["providers"]["claude"]["limit"], 85);
@@ -858,7 +858,7 @@ fn claude_implements_and_repairs_the_change_codex_only_reviews() {
     assert_eq!(t["task"]["implementer"], "claude");
     assert_eq!(
         f.calls(),
-        "claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n".repeat(2)
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nreview\n".repeat(2) + "full\n"
     );
     assert_eq!(
         git(&f.repo, &["show", "shiftkiln/task-1:example.txt"]),
@@ -907,12 +907,12 @@ fn claude_limit_waits_for_every_window_then_codex_has_its_own_gate() {
     let calls = f.calls();
     assert_eq!(
         calls,
-        "claude-auth\nclaude-usage\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\n"
+        "claude-auth\nclaude-usage\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nusage\n"
     );
     f.set("used", "5");
     f.edit_state(|s| s["usage"]["windows"][0]["resets_at"] = (now() - 1).into());
     assert_eq!(f.once()["task"]["status"], "done");
-    assert_eq!(f.calls(), format!("{calls}usage\nreview\n"));
+    assert_eq!(f.calls(), format!("{calls}usage\nreview\nfull\n"));
 }
 
 #[test]
@@ -935,8 +935,33 @@ fn a_blocked_provider_does_not_stop_independent_work_or_redirect_it() {
     assert_eq!(waiting["worker"]["provider"], "claude");
     assert_eq!(
         f.calls(),
-        "claude-auth\nusage\nimplement\nquick\nfull\nusage\nreview\n"
+        "claude-auth\nusage\nimplement\nquick\nusage\nreview\nfull\n"
     );
+}
+
+#[test]
+fn claude_elapsed_labels_survive_refresh_without_bypassing_the_weekly_limit() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ok(&["limit", "80", "--provider", "claude"]);
+    f.set("claude_mode", "missing_week");
+    f.ready("ok");
+    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "blocked");
+    f.set("claude_mode", "elapsed");
+    f.set("claude_week", "82");
+    let report = f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(report["windows"][1]["used"], 82);
+    // Clear the old provider error explicitly. Resume must still respect the fresh reading.
+    let state = f.ok(&["resume"]);
+    assert_eq!(state["worker"]["mode"], "limited");
+    assert_eq!(
+        state["worker"]["next_at"],
+        report["windows"][1]["resets_at"]
+    );
+    assert!(!f.calls().contains("implement"));
+    f.set("claude_week", "20");
+    f.ok(&["usage", "--provider", "claude"]);
+    assert_eq!(f.once()["task"]["status"], "done");
 }
 
 #[test]
@@ -979,7 +1004,7 @@ fn claude_only_resumes_interrupted_work_after_a_confirmed_new_reading() {
     assert_eq!(f.once()["task"]["status"], "done");
     assert_eq!(
         f.calls(),
-        format!("{calls}claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n")
+        format!("{calls}claude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nreview\nfull\n")
     );
 }
 
@@ -1121,7 +1146,7 @@ fn claude_revises_a_failed_check_without_being_asked_to_run_shell_commands() {
     assert_eq!(task["task"]["status"], "done");
     assert_eq!(
         f.calls(),
-        "claude-auth\nclaude-usage\nclaude-implement\nquick\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n"
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nclaude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nreview\nfull\n"
     );
 }
 
@@ -1214,7 +1239,7 @@ fn host_check_hold_is_not_an_owner_question_and_keeps_the_report() {
     assert_eq!(done["task"]["attempts"], 1);
     assert_eq!(
         f.calls(),
-        "claude-auth\nclaude-usage\nclaude-implement\nquick\nfull\nusage\nreview\n"
+        "claude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nreview\nfull\n"
     );
     let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
     assert!(
@@ -1336,7 +1361,7 @@ fn codex_can_request_input_during_implementation_or_review_without_spending_a_re
         if phase == "review" {
             assert_eq!(
                 f.calls(),
-                "usage\nimplement\nquick\nfull\nusage\nreview\nusage\nreview\n"
+                "usage\nimplement\nquick\nusage\nreview\nusage\nreview\nfull\n"
             );
         }
     }
@@ -1375,6 +1400,12 @@ fn implementation_and_review_can_see_their_actual_deadlines_and_only_relevant_co
     }
     assert!(!sent.contains("Implementation summary"));
     assert!(review.contains("Implemented with the Claude Code CLI"));
+    // The reviewer needs to inspect the diff. A VERIFY line is for the person trying the app.
+    assert!(review.contains("read-only shell commands") && review.contains("git diff --cached"));
+    assert!(review.contains("Do not rerun these checks"));
+    assert!(review.contains("Keep shell commands out of the VERIFY line"));
+    assert!(!review.contains("No commands."));
+    assert!(!sent.contains("read-only shell commands"));
     assert_eq!(f.ok(&["show", "1"])["task"]["status"], "done");
 }
 
@@ -1432,17 +1463,17 @@ fn upgrading_v2_preserves_assignments_and_only_writes_after_an_edit() {
     let path = f.home.join("queue.json");
     let before = fs::read(&path).unwrap();
     let status = f.ok(&["status"]);
-    assert_eq!(status["version"], 6);
+    assert_eq!(status["version"], 9);
     assert_eq!(status["projects"][0]["share_check_hints"], false);
     assert_eq!(fs::read(&path).unwrap(), before);
     f.ok(&["pause"]);
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["implementer"], "claude");
     assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], false);
     assert!(saved["tasks"][0]["acceptance"].is_null());
     assert_eq!(f.calls(), "");
-    f.edit_state(|s| s["version"] = 7.into());
+    f.edit_state(|s| s["version"] = (status["version"].as_u64().unwrap() + 1).into());
     f.bad(&["resume"]);
 }
 
@@ -1667,7 +1698,7 @@ fn activity_filters_after_eviction_and_tracks_revision_limits_separately() {
     assert_eq!(events.last().unwrap()["outcome"], "revision_limit");
     let stats = f.ok(&["stats", "1"]);
     assert_eq!(stats["steps"], 256);
-    assert_eq!(stats["legacy_steps"], 247);
+    assert_eq!(stats["legacy_steps"], 249);
     assert_eq!(stats["commits"], 0);
     assert_eq!(stats["revisions"], 1);
     assert_eq!(stats["revision_limits"], 1);
@@ -1996,7 +2027,7 @@ fn upgrading_v3_preserves_consent_but_never_enables_a_launcher_or_acceptance() {
     assert_eq!(fs::read(&path).unwrap(), before);
     f.ok(&["review", "1", "pass", "1"]);
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["project"]["share_check_hints"], true);
     assert!(saved["tasks"][0]["project"]["try_command"].is_null());
 }
@@ -2350,7 +2381,7 @@ fn version_four_keeps_review_and_launch_consent_but_defaults_to_one_task() {
     f.ok(&["parallel", "on"]);
     let saved: Value =
         serde_json::from_slice(&fs::read(f.home.join("queue.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["version"], 9);
     assert_eq!(saved["tasks"][0]["steps"][0], "Inspect the result");
     assert_eq!(saved["tasks"][0]["human"]["accepted_at"], 5);
     assert_eq!(saved["parallel"], true);
@@ -2393,8 +2424,14 @@ fn parallel_limit_at_admission_preserves_the_other_branch_and_its_provider() {
     assert_eq!(f.calls().matches("review").count(), 1);
 }
 
+#[path = "queue/decisions.rs"]
+mod decision_tests;
 #[path = "queue/factory.rs"]
 mod factory_tests;
 
+#[path = "queue/agents.rs"]
+mod agent_tests;
 #[path = "queue/audit.rs"]
 mod audit_tests;
+#[path = "queue/memory.rs"]
+mod memory_tests;

@@ -3,7 +3,25 @@ use super::*;
 use crate::Project;
 use gpui::{Div, Role};
 
-fn columns(width: f32, left: Div, right: Div) -> Div {
+/// Reveal on a focus change only, after the labels above the field wrap.
+/// Keeping the adjustment in this frame also lets a subsequent Tab win.
+pub(super) fn reveal_field(scroll: &ScrollHandle, group: impl IntoElement, reveal: bool) -> Div {
+    let scroll = scroll.clone();
+    div().min_w_0().child(group).when(reveal, |s| {
+        s.on_children_prepainted(move |children, w, _| {
+            let viewport = scroll.bounds();
+            let bounds = children[0];
+            if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
+                let mut offset = scroll.offset();
+                offset.y += viewport.top() - bounds.top();
+                scroll.set_offset(offset);
+                w.on_next_frame(|w, _| w.refresh());
+            }
+        })
+    })
+}
+
+pub(super) fn columns(width: f32, left: Div, right: Div) -> Div {
     if width >= 820. {
         row()
             .items_start()
@@ -78,7 +96,6 @@ fn connected_project(
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
-                    .child(icon(PLAY, 14., TEAL))
                     .child(launch),
                 )
                 .child(
@@ -90,8 +107,18 @@ fn connected_project(
                     )
                     .text_color(rgb(TEAL))
                     .px(px(0.))
-                    .child(icon(BRANCH, 14., TEAL))
                     .child(factory),
+                )
+                .child(
+                    button(
+                        ("memory", index),
+                        format!("Project memory for {}", p.name()),
+                        Act::Memory(MemoryAct::Open(index)),
+                        cx,
+                    )
+                    .text_color(rgb(TEAL))
+                    .px(px(0.))
+                    .child("Memory"),
                 ),
         )
         .when_some(active, |s, f| {
@@ -123,7 +150,7 @@ impl Panel {
             _ => "Save settings",
         };
         let compact = width < 745.;
-        let changed = self.screen == Screen::Add && self.implementer != self.state.implementer;
+        let changed = self.screen == Screen::Add && self.changed_agents();
         let width = super::panels::form_width(self.screen, width);
         let pad = super::panels::page_pad(width);
         let mut content = col()
@@ -141,11 +168,28 @@ impl Panel {
         );
         if changed {
             let provider = self.state.implementer.label();
-            let text = format!(
-                "Draft uses {}. Confirm the new default ({provider}) before queuing.",
-                self.implementer.label()
-            );
-            let adopt = format!("Use {provider} for this draft");
+            let (text, adopt) = if self.agents != self.state.agents {
+                (
+                    format!(
+                        "New defaults · {provider} · {} · research {}. Confirm before queuing.",
+                        self.state.agents.review.label(),
+                        if self.state.agents.research {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ),
+                    "Use new settings".to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "Draft uses {}. Confirm the new default ({provider}) before queuing.",
+                        self.implementer.label()
+                    ),
+                    format!("Use {provider} for this draft"),
+                )
+            };
             content = content.child(
                 row()
                     .flex_wrap()
@@ -171,14 +215,7 @@ impl Panel {
             );
         }
         if self.screen == Screen::Add {
-            let disclosure = match self.implementer {
-                Provider::Claude => {
-                    "Claude implements. Codex reviews. Task and project context may go to Anthropic and OpenAI."
-                }
-                Provider::Codex => {
-                    "Codex implements and reviews separately. Task and project context may go to OpenAI."
-                }
-            };
+            let disclosure = self.disclosure(cx);
             content = content.child(if compact {
                 col()
                     .gap(px(7.))
@@ -245,6 +282,8 @@ impl Panel {
             |input: &Entity<InputState>| Self::draft_limit(input, cx).ok_or_else(|| input.clone());
         Ok(Preferences {
             implementer: self.implementer,
+            agents: self.agents,
+            foreman: self.foreman,
             parallel: self.parallel,
             claude_limit: limit(&self.form.claude_limit)?,
             codex_limit: limit(&self.form.codex_limit)?,
@@ -317,7 +356,6 @@ impl Panel {
     }
 
     pub(super) fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
-        let policy = "Each provider waits when any usage window reaches its limit. Running calls can go over. After a reset, the worker needs a fresh reading.";
         let saved = self.state.preferences();
         let saved_hours = saved
             .schedule
@@ -329,39 +367,49 @@ impl Panel {
             "One task at a time"
         };
         let left = col()
-            .gap(px(if width < 430. { 8. } else { 12. }))
+            .gap(px(8.))
             .child(section_title("01", "Implementer for new tasks"))
+            .child(self.implementer_choices(cx))
+            .child(line())
             .child(
                 row()
                     .flex_wrap()
-                    .gap(px(8.))
-                    .child(choice(
-                        "implement-claude",
-                        "Claude Code",
-                        self.implementer == Provider::Claude,
-                        Act::Implementer(Provider::Claude),
-                        cx,
-                    ))
-                    .child(choice(
-                        "implement-codex",
-                        "Codex",
-                        self.implementer == Provider::Codex,
-                        Act::Implementer(Provider::Codex),
-                        cx,
-                    )),
+                    .gap(px(10.))
+                    .child(section_title("02", "Review"))
+                    .child(small("Local checks still apply.")),
             )
-            .child(hint(
-                "Queued tasks keep their implementer. Codex reviews changes.",
-            ))
+            .child(self.review_choices(cx))
             .child(line())
-            .child(section_title("02", "Independent tasks"))
-            .child(row().flex_wrap().gap(px(8.))
-                .child(choice("serial-tasks", "One at a time", !self.parallel, Act::Parallel(false), cx))
-                .child(choice("parallel-tasks", "Up to two", self.parallel, Act::Parallel(true), cx)))
-            .child(hint("Two tasks can overlap on separate branches. Checks run one at a time. Each provider handles one call at a time."))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(section_title("03", "Codebase research"))
+                    .child(small("You can change this per task.")),
+            )
+            .child(self.research_choices(cx))
             .child(line())
-            .child(section_title("03", "Usage limits"))
-            .child(hint("Set each limit from 1 to 100%. Peak shows the highest reading in unexpired windows."))
+            .child(section_title("04", "Foreman"))
+            .child(self.foreman_choices(cx))
+            .when(
+                self.compare_settings || self.foreman != Foreman::Local,
+                |s| {
+                    s.child(small(
+                        "Questions need an idle provider. Local status is always available.",
+                    ))
+                },
+            );
+        let range = self.draft_hours(cx);
+        let right = col()
+            .gap(px(8.))
+            .child(section_title("05", "Independent tasks"))
+            .child(self.parallel_choices(cx))
+            .when(self.parallel || self.compare_settings, |s| {
+                s.child(small("One check and one call per provider at a time."))
+            })
+            .child(line())
+            .child(section_title("06", "Usage limits"))
+            .child(small("Each provider waits if any usage window hits its limit."))
             .child(
                 row()
                     .items_start()
@@ -370,35 +418,19 @@ impl Panel {
                     .child(self.limit_field(Provider::Claude, cx))
                     .child(self.limit_field(Provider::Codex, cx)),
             )
-            .child(hint(policy));
-        let range = self.draft_hours(cx);
-        let right = col()
-            .gap(px(12.))
-            .child(section_title("04", "Daily hours"))
-            .child(hint(
-                "Use local 24-hour time. Steps can start during these hours and finish later.",
+            .child(self.limit_guidance(
+                Self::draft_limit(&self.form.claude_limit, cx),
+                Self::draft_limit(&self.form.codex_limit, cx),
             ))
-            .child(
-                row()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(choice(
-                        "always",
-                        "All hours",
-                        !self.custom,
-                        Act::Hours(false),
-                        cx,
-                    ))
-                    .child(choice(
-                        "hours",
-                        "Set hours",
-                        self.custom,
-                        Act::Hours(true),
-                        cx,
-                    )),
-            )
+            .child(small("Calls can run over. Shiftkiln rechecks after reset."))
+            .child(line())
+            .child(section_title("07", "Daily hours"))
+            .child(self.hours_choices(cx))
             .when(self.custom, |s| {
-                s.child(
+                s.child(small(
+                    "Use local 24-hour time. A step may finish after closing.",
+                ))
+                .child(
                     row()
                         .items_start()
                         .gap(px(12.))
@@ -437,11 +469,13 @@ impl Panel {
                         .child(shift::preview(&self.hours, schedule.as_ref()))
                 }
             })
-            .child(hint("Keep your Mac awake and the app or worker running."));
+            .child(hint(
+                "Hours, limits and parallel work apply to queued tasks. Keep the Mac and worker running.",
+            ));
         let changed = self.settings_start != saved && self.error.is_none();
         let title = row()
             .flex_wrap()
-            .gap(px(10.))
+            .gap(px(6.))
             .child(heading("Settings"))
             .when(self.dirty(cx), |s| {
                 s.child(
@@ -452,20 +486,29 @@ impl Panel {
                 )
             });
         let summary = col()
-            .gap(px(6.))
-            .child(title)
-            .child(bold(format!("Saved · {saved_hours} · {slots}"), 14., INK))
-            .child(hint(format!(
-                "{} for new tasks · Claude limit {}% · Codex limit {}%",
-                saved.implementer.label(),
-                saved.claude_limit,
-                saved.codex_limit
-            )))
-            .child(hint(
-                "Hours, limits and task slots also apply to queued work once saved.",
-            ));
+            .gap(px(4.))
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(title)
+                    .child(self.compare_button(cx)),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .justify_between()
+                    .child(hint(format!(
+                        "Saved · {saved_hours} · {slots} · {} implements · {}",
+                        saved.implementer.label(),
+                        saved.agents.review.label()
+                    )))
+                    .child(small("Queued tasks keep their agent choices.")),
+            );
         col()
-            .gap(px(if width < 430. { 14. } else { 22. }))
+            .gap(px(if width < 430. { 12. } else { 16. }))
             .child(summary)
             .when(changed, |s| {
                 let why = "Settings changed elsewhere. Save keeps changes to fields you left alone. Reload discards your edits.";
@@ -501,6 +544,7 @@ impl Panel {
                         .child(icon(ADD, 15., TEAL)),
                     ),
             )
+            .child(self.repository_guide(width))
             .when(self.state.projects.is_empty(), |s| {
                 s.child(hint(
                     "Connect a local Git project to queue your first task.",
@@ -528,7 +572,7 @@ impl Panel {
             );
         // Measure the field and its one dismissible alert together, after wrapping.
         // Only reveal on a focus or validation request so manual scrolling still works.
-        let reveal = self.reveal_repo_field.take();
+        let reveal = self.reveal_input.take();
         let repo_field = |name: &'static str, input: &Entity<InputState>, controls: Div| {
             let id = input.entity_id();
             let group =
@@ -540,23 +584,7 @@ impl Panel {
                             s.child(alert.debug_selector(|| "repository-error".into()))
                         })
                     });
-            let scroll = self.scroll.clone();
-            let anchor =
-                (reveal == Some(id)).then(|| gpui::ScrollAnchor::for_handle(scroll.clone()));
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(group.id(name).anchor_scroll(anchor.clone()))
-                .when_some(anchor, |s, anchor| {
-                    s.on_children_prepainted(move |children, w, cx| {
-                        let viewport = scroll.bounds();
-                        let bounds = children[0];
-                        if bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom() {
-                            anchor.scroll_to(w, cx);
-                            w.on_next_frame(|w, _| w.refresh());
-                        }
-                    })
-                })
+            reveal_field(&self.scroll, group.id(name), reveal == Some(id)).flex_1()
         };
         let path = row()
             .items_end()
@@ -592,7 +620,7 @@ impl Panel {
                 s.child(bold("Review the suggested full check for this folder.", 14., INK))
             })
             .child(small(
-                "Quick check runs first if set. Use one command per field or a trusted script for multiple steps.",
+                "Use one command per field or a trusted script. Both checks still run with same-session review.",
             ));
         let launcher = col()
             .gap(px(6.))
@@ -711,20 +739,24 @@ impl Panel {
                 s.when_some(project, |s, p| s.child(repo_summary(p)))
             })
             .when(!self.repositories && project.is_some(), |s| {
-                s.child(small(path))
+                // Details retains the full path and launch commands.
+                s.child(small(path).truncate())
             })
     }
 
     pub(super) fn add(&self, width: f32, cx: &Context<Self>) -> Div {
         let fields = col()
             .gap(px(15.))
-            .child(field("Task title", &self.form.title, cx))
+            .when(width >= 820., |s| {
+                s.child(field("Task title", &self.form.title, cx))
+            })
             .child(area("Task context (optional)", &self.form.instructions, cx))
             .child(area(
                 "Acceptance criteria (optional)",
                 &self.form.acceptance,
                 cx,
-            ));
+            ))
+            .child(self.spec_picker(cx));
         let factory = self.selected_factory();
         let mut repository = self.selected_repository(cx);
         let mut header = row().flex_wrap().gap(px(10.)).child(heading("New task"));
@@ -732,8 +764,7 @@ impl Panel {
             repository = repository.child(self.route_picker(cx));
             if let Some(f) = factory.filter(|f| f.fingerprint == self.factory_ui.expected) {
                 let chosen = &self.factory_ui.route;
-                repository =
-                    repository.child(small(format!("Factory {} · Workflow {chosen}", f.name)));
+                header = header.child(small(format!("{} · {chosen}", f.name)));
                 let required = f
                     .routes
                     .iter()
@@ -816,6 +847,21 @@ impl Panel {
                 }))
             })
         };
+        let research = self.task_research.unwrap_or(self.agents.research);
+        let scan = row()
+            .flex_wrap()
+            .gap(px(7.))
+            .child(choice(
+                "task-research",
+                "Research first",
+                research,
+                Act::TaskResearch(!research),
+                cx,
+            ))
+            .child(small(format!(
+                "One extra {} call",
+                self.implementer.light_model()
+            )));
         let mut content = col()
             .gap(px(if width < 530. { 12. } else { 19. }))
             .child(header);
@@ -825,13 +871,17 @@ impl Panel {
                 .child(bold("Repository", 14., INK))
                 .child(repository)
                 .child(after)
+                .child(scan)
                 .child(self.guide_options(cx));
             content = content.child(columns(width, fields, aside));
         } else {
+            // The title receives keyboard focus immediately, even with a long workflow.
             content = content
+                .child(field("Task title", &self.form.title, cx))
                 .child(repository)
                 .child(after)
                 .child(fields)
+                .child(scan)
                 .child(self.guide_options(cx));
         }
         content

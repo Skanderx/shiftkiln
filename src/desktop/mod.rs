@@ -1,20 +1,24 @@
 //! The native interface issues the same operations as the CLI. Closing this
 //! window stops only a worker it owns, and only at a step boundary.
+mod agents;
 mod brick;
 mod controls;
 mod factory;
 mod forms;
 mod human;
+mod inbox;
 mod ledger;
+mod memory;
 mod panels;
 mod print;
 mod replies;
 mod review;
+mod settings;
 mod shift;
 
 use crate::{
-    Mode, Preferences, Provider, Schedule, State, Status, Store, Submission, Worker, local_time,
-    now,
+    AgentSettings, Foreman, Mode, Preferences, Provider, ReviewMode, Schedule, State, Status,
+    Store, Submission, Worker, local_time, now,
 };
 use anyhow::{Context as _, Result, ensure};
 use controls::*;
@@ -28,6 +32,7 @@ use gpui_base::{
     input::{self, InputAccessibility, InputState, TextareaState},
 };
 use human::{ReviewAct, ReviewUi};
+use memory::{MemoryAct, MemoryUi};
 use panels::{duration, grouped};
 use std::{
     collections::HashMap,
@@ -53,6 +58,7 @@ actions!(
         Refresh,
         Queue,
         Activity,
+        ProjectMemory,
         TogglePause
     ]
 );
@@ -70,6 +76,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("cmd-1", Queue, None),
         KeyBinding::new("cmd-2", Activity, None),
+        KeyBinding::new("cmd-3", ProjectMemory, None),
         KeyBinding::new("cmd-shift-p", TogglePause, None),
     ]);
 }
@@ -99,6 +106,7 @@ pub fn menus(cx: &mut App) {
         Menu::new("View").items([
             MenuItem::action("Task Queue", Queue),
             MenuItem::action("Activity", Activity),
+            MenuItem::action("Project Memory", ProjectMemory),
             MenuItem::action("Check Usage", Refresh),
             MenuItem::action("Pause or Resume", TogglePause),
         ]),
@@ -118,7 +126,9 @@ pub fn mount(store: Store, live: bool, window: &mut Window, cx: &mut App) -> Ent
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Queue,
+    Foreman,
     Factory,
+    Memory,
     Activity,
     Settings,
     Repository,
@@ -130,7 +140,7 @@ enum Screen {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Filter {
     Current,
-    Held,
+    Decisions,
     Finished,
 }
 #[derive(Clone, Copy)]
@@ -138,6 +148,7 @@ enum Act {
     Go(Screen),
     Review(ReviewAct),
     Factory(FactoryAct),
+    Memory(MemoryAct),
     Inspect(u64, usize),
     SetPaused(bool),
     RetryUsage(Provider),
@@ -156,6 +167,10 @@ enum Act {
     CheckEdits(u64),
     RetryNote,
     Reveal(u64, bool),
+    RevealProof(u64, usize, i64),
+    Regression(u64),
+    ToggleLater,
+    ToggleBreakdown,
     Copy(u64),
     Dismiss,
     Start,
@@ -165,6 +180,14 @@ enum Act {
     Repositories,
     Dependency,
     Parallel(bool),
+    ReviewMode(ReviewMode),
+    IncludeWorkflows(bool),
+    Research(bool),
+    TaskResearch(bool),
+    Foreman(Foreman),
+    AskForeman(Provider),
+    CopyBrief,
+    CompareSettings,
     ReloadSettings,
     CancelForm,
     Close,
@@ -174,6 +197,12 @@ enum Act {
 
 struct Form {
     path: Entity<InputState>,
+    question: Entity<InputState>,
+    lookup: Entity<InputState>,
+    memory_title: Entity<InputState>,
+    reference: Entity<InputState>,
+    citations: Entity<InputState>,
+    body: Entity<TextareaState>,
     check: Entity<InputState>,
     quick: Entity<InputState>,
     title: Entity<InputState>,
@@ -198,6 +227,11 @@ impl Form {
         use gpui::Focusable;
         [
             &self.title,
+            &self.question,
+            &self.lookup,
+            &self.memory_title,
+            &self.reference,
+            &self.citations,
             &self.after,
             &self.check,
             &self.quick,
@@ -213,6 +247,7 @@ impl Form {
         .chain(
             [
                 &self.instructions,
+                &self.body,
                 &self.acceptance,
                 &self.retry,
                 &self.steps,
@@ -233,6 +268,7 @@ impl Form {
                 input
             })
         };
+        let body = text("Record text", "Write or paste plain text", 5);
         let instructions = text("Task context", "What should change and why?", 3);
         let acceptance = text(
             "Acceptance criteria",
@@ -243,7 +279,7 @@ impl Form {
         let problem = text("What happened?", "What did you see instead?", 4);
         let retry = text(
             "Your answer or retry note",
-            "Add context for both agents",
+            "Add context for the next attempt",
             3,
         );
         let mut single = |name: &'static str, hint: &'static str| {
@@ -255,6 +291,12 @@ impl Form {
             })
         };
         Self {
+            lookup: single("Search project memory", "Find words in sources and specs"),
+            memory_title: single("Record title", "What is this about?"),
+            reference: single("Source reference or spec key", "Short unique name"),
+            citations: single("Source numbers", "For example, 4, 7"),
+            body,
+            question: single("Foreman question", "What needs my attention?"),
             path: single("Repository folder (required)", "/path/to/project"),
             check: single("Full check (required)", "cargo test --locked"),
             quick: single("Quick check (optional)", "cargo fmt --check"),
@@ -293,6 +335,7 @@ struct Panel {
     online: bool,
     screen: Screen,
     filter: Filter,
+    inbox: inbox::Inbox,
     history: Vec<Location>,
     pending: Option<Act>,
     return_focus: Option<FocusHandle>,
@@ -310,16 +353,23 @@ struct Panel {
     form: Form,
     review_ui: ReviewUi,
     factory_ui: FactoryUi,
+    memory_ui: MemoryUi,
     custom: bool,
     folder_picker: Option<gpui::Task<()>>,
     suggested_check: bool,
     focused_repo_field: Option<gpui::EntityId>,
-    reveal_repo_field: std::cell::Cell<Option<gpui::EntityId>>,
+    reveal_input: std::cell::Cell<Option<gpui::EntityId>>,
     invalid_repo_field: Option<gpui::EntityId>,
     share_hints: bool,
+    compare_settings: bool,
     settings_start: Preferences,
     settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
+    agents: AgentSettings,
+    task_research: Option<bool>,
+    foreman: Foreman,
+    asking: bool,
+    answer: Option<String>,
     parallel: bool,
     measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
@@ -329,6 +379,7 @@ struct Panel {
     notice: Option<String>,
     scroll: ScrollHandle,
     per_page: usize,
+    show_breakdown: bool,
     quit: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Result<()>>>,
     closing: bool,
@@ -355,6 +406,7 @@ impl Panel {
             online: false,
             screen: Screen::Queue,
             filter: Filter::Current,
+            inbox: Default::default(),
             history: Vec::new(),
             pending: None,
             return_focus: None,
@@ -372,16 +424,23 @@ impl Panel {
             form: Form::new(w, cx),
             review_ui: ReviewUi::default(),
             factory_ui: FactoryUi::default(),
+            memory_ui: MemoryUi::default(),
             custom: false,
             folder_picker: None,
             suggested_check: false,
             focused_repo_field: None,
-            reveal_repo_field: Default::default(),
+            reveal_input: Default::default(),
             invalid_repo_field: None,
             share_hints: false,
+            compare_settings: false,
             settings_start: State::default().preferences(),
             settings_validation: None,
             implementer: Provider::Codex,
+            agents: AgentSettings::default(),
+            task_research: None,
+            foreman: Foreman::Local,
+            asking: false,
+            answer: None,
             parallel: false,
             measurements: HashMap::new(),
             confirming: None,
@@ -391,6 +450,7 @@ impl Panel {
             notice: None,
             scroll: ScrollHandle::new(),
             per_page: 30,
+            show_breakdown: false,
             quit: Arc::new(AtomicBool::new(false)),
             worker: None,
             closing: false,
@@ -432,14 +492,55 @@ impl Panel {
                     p.invalid_repo_field = None;
                     p.error = None;
                     // Removing the banner also moves the field.
-                    p.reveal_repo_field.set(Some(id));
+                    p.reveal_input.set(Some(id));
                     cx.notify();
                 }
             })
             .detach();
         }
-        // The hours preview and retry label depend on the current edit.
+        cx.subscribe_in(
+            &app.form.lookup,
+            w,
+            |panel, _, event: &input::InputEvent, w, cx| {
+                if matches!(
+                    event,
+                    input::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && panel.screen == Screen::Memory
+                {
+                    panel.act(Act::Save, w, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &app.form.question,
+            w,
+            |panel, field, event: &input::InputEvent, w, cx| {
+                if matches!(
+                    event,
+                    input::InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && panel.screen == Screen::Foreman
+                    && panel.live
+                    && !panel.asking
+                    && let Some(provider) = panel.foreman.provider()
+                    && !field.read(cx).value().trim().is_empty()
+                    && panel.state.can_ask(provider, now()).is_ok()
+                {
+                    panel.act(Act::AskForeman(provider), w, cx);
+                }
+            },
+        )
+        .detach();
+        // Recompute live previews and actions on every edit.
         for field in [
+            &app.form.question,
+            &app.form.after,
             &app.form.start,
             &app.form.end,
             &app.form.claude_limit,
@@ -460,6 +561,7 @@ impl Panel {
         .detach();
         app.read();
         if live {
+            app.scan_main(cx);
             app.start();
             cx.spawn_in(w, async move |this, cx| {
                 loop {
@@ -538,6 +640,7 @@ impl Panel {
                         }
                     }
                 }
+                self.inbox.update(&s);
                 self.state = s;
             }
             Err(e) => {
@@ -577,7 +680,23 @@ impl Panel {
         let changed =
             self.modified() != self.stamp || self.online != self.store.online().unwrap_or(false);
         if changed {
-            self.read()
+            let done = self
+                .state
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Done)
+                .count();
+            self.read();
+            if self
+                .state
+                .tasks
+                .iter()
+                .filter(|t| t.status == Status::Done)
+                .count()
+                != done
+            {
+                self.scan_main(cx);
+            }
         }
         let minute = now().div_euclid(60);
         if changed || self.state.active.is_some() || minute != self.displayed_minute {
@@ -589,19 +708,26 @@ impl Panel {
     fn dirty(&self, cx: &App) -> bool {
         let value = |f: &Entity<InputState>| f.read(cx).value();
         match self.screen {
+            Screen::Memory => self.memory_dirty(cx),
             Screen::Add => {
-                !value(&self.form.title).is_empty()
+                !self.memory_ui.selected.is_empty()
+                    || !value(&self.form.title).is_empty()
                     || !value(&self.form.after).is_empty()
                     || !self.form.instructions.read(cx).value().is_empty()
                     || !self.form.acceptance.read(cx).value().is_empty()
                     || !self.form.steps.read(cx).value().is_empty()
                     || self.review_ui.guide_from.is_some()
+                    || self
+                        .task_research
+                        .is_some_and(|on| on != self.agents.research)
             }
             Screen::Launcher | Screen::Feedback => self.review_dirty(cx),
             Screen::Settings => {
                 let old = &self.settings_start;
                 old.implementer != self.implementer
                     || old.parallel != self.parallel
+                    || old.agents != self.agents
+                    || old.foreman != self.foreman
                     || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
                     || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
                     || old.schedule.is_some() != self.custom
@@ -706,7 +832,11 @@ impl Panel {
             self.per_page = 30;
         } else if matches!(
             self.screen,
-            Screen::Queue | Screen::Activity | Screen::Detail(_) | Screen::Settings
+            Screen::Queue
+                | Screen::Activity
+                | Screen::Detail(_)
+                | Screen::Settings
+                | Screen::Foreman
         ) {
             if matches!(self.screen, Screen::Queue | Screen::Activity) {
                 self.left_scroll = ScrollHandle::new();
@@ -722,6 +852,9 @@ impl Panel {
                     .cloned(),
             });
         }
+        if screen == Screen::Settings {
+            self.compare_settings = false;
+        }
         self.enter(screen, w, cx);
     }
 
@@ -732,6 +865,9 @@ impl Panel {
         self.confirming = None;
         self.retry_note = false;
         self.review_ui.discarding = false;
+        if self.screen == Screen::Memory || self.screen == Screen::Add {
+            self.clear_memory(w, cx);
+        }
         if self.screen == Screen::Add {
             self.review_ui.guide_open = false;
             self.review_ui.guide_from = None;
@@ -749,7 +885,7 @@ impl Panel {
         }
         if self.screen == Screen::Repository {
             self.folder_picker = None;
-            self.reveal_repo_field.set(None);
+            self.reveal_input.set(None);
             self.invalid_repo_field = None;
             self.suggested_check = false;
             self.share_hints = false;
@@ -771,6 +907,8 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.agents = self.state.agents;
+                self.foreman = self.state.foreman;
                 self.settings_validation = None;
                 self.parallel = self.state.parallel;
                 self.implementer = self.state.implementer;
@@ -784,10 +922,20 @@ impl Panel {
                 set(&self.form.codex_limit, self.state.codex.limit.to_string());
                 set(&self.form.claude_limit, self.state.claude.limit.to_string());
             }
+            Screen::Memory if self.state.projects.len() == 1 => {
+                if let Err(error) = self.open_memory(0, w, cx) {
+                    self.error = Some(error.to_string());
+                }
+            }
             Screen::Launcher | Screen::Feedback => self.focus_review(w, cx),
             Screen::Repository => self.form.path.update(cx, |s, cx| s.focus(w, cx)),
+            Screen::Foreman => {
+                self.foreman = self.state.foreman;
+            }
             Screen::Add => {
                 self.implementer = self.state.implementer;
+                self.agents = self.state.agents;
+                self.task_research = None;
                 if self.project.is_none() {
                     self.project = self.state.projects.first().map(|p| p.root.clone());
                 }
@@ -843,7 +991,7 @@ impl Panel {
                             p.suggested_check = !guess.is_empty();
                             p.form.check.update(cx, |s, cx| s.set_value(guess, w, cx));
                         }
-                        p.reveal_repo_field.set(Some(p.form.check.entity_id()));
+                        p.reveal_input.set(Some(p.form.check.entity_id()));
                         p.form.check.update(cx, |s, cx| s.focus(w, cx));
                     }
                     Ok(Ok(_)) => return,
@@ -852,7 +1000,7 @@ impl Panel {
                             "Could not open the folder picker. Enter the path instead.".into(),
                         );
                         p.invalid_repo_field = Some(p.form.path.entity_id());
-                        p.reveal_repo_field.set(p.invalid_repo_field);
+                        p.reveal_input.set(p.invalid_repo_field);
                         p.form.path.update(cx, |s, cx| s.focus(w, cx));
                     }
                 }
@@ -879,7 +1027,7 @@ impl Panel {
                 };
                 self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
-                self.notice = Some("Settings saved. Queued tasks keep their implementer.".into());
+                self.notice = Some("Settings saved. Queued tasks keep their agent choices.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
@@ -963,6 +1111,7 @@ impl Panel {
                     .collect::<Vec<_>>();
                 let t = self.store.submit(Submission {
                     steps: &steps,
+                    specs: &self.memory_ui.selected,
                     guide_from: self.review_ui.guide_from,
                     repo: self.project.as_deref(),
                     title: &title,
@@ -978,6 +1127,9 @@ impl Panel {
                         .then_some(self.factory_ui.route.as_str()),
                     expect_factory: Some(&self.factory_ui.expected),
                     expected: Some(self.implementer),
+                    expect_review: Some(self.draft_review(cx)),
+                    expect_research: Some(self.task_research.unwrap_or(self.agents.research)),
+                    research: self.task_research,
                     ..Default::default()
                 })?;
                 self.filter = Filter::Current;
@@ -1039,7 +1191,11 @@ impl Panel {
                         && !self.review_ui.guide_open
                         && !self.review_ui.discarding
                 }
-                Act::Review(ReviewAct::Configure(_)) | Act::Factory(FactoryAct::Open(_)) => true,
+                Act::Review(ReviewAct::Configure(_))
+                | Act::Factory(FactoryAct::Open(_))
+                | Act::Memory(MemoryAct::Open(_) | MemoryAct::Projects | MemoryAct::Capture(_)) => {
+                    true
+                }
                 Act::Go(target) => target != self.screen,
                 Act::Inspect(id, _) => self.screen != Screen::Detail(id),
                 Act::Pick(_) | Act::CancelForm | Act::ReloadSettings | Act::Close => true,
@@ -1051,14 +1207,17 @@ impl Panel {
             }
             cmd
         };
-        self.error = None;
-        self.invalid_repo_field = None;
-        self.review_ui.failed_launch = None;
-        self.notice = None;
+        // Comparing choices is a view change. Keep any validation or save error visible.
+        if !matches!(cmd, Act::CompareSettings) {
+            self.error = None;
+            self.invalid_repo_field = None;
+            self.review_ui.failed_launch = None;
+            self.notice = None;
+        }
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
             if self.screen == Screen::Repository && self.invalid_repo_field.is_some() {
-                self.reveal_repo_field.set(self.invalid_repo_field);
+                self.reveal_input.set(self.invalid_repo_field);
             } else {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -1069,6 +1228,7 @@ impl Panel {
 
     fn show_claude(&self) -> bool {
         self.state.uses_claude()
+            || self.state.foreman == Foreman::Claude
             || (matches!(self.screen, Screen::Settings | Screen::Add)
                 && self.implementer == Provider::Claude)
     }
@@ -1110,9 +1270,29 @@ impl Panel {
 
     fn handle(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         match cmd {
-            Act::Go(screen) => self.go(screen, w, cx),
+            Act::Go(screen) => {
+                // A CLI edit can land just before a click, between refreshes.
+                // Start a new draft from the current snapshot without replacing an open one.
+                if screen != self.screen
+                    && matches!(
+                        screen,
+                        Screen::Settings | Screen::Add | Screen::Foreman | Screen::Memory
+                    )
+                {
+                    self.read();
+                    if self.error.is_some() {
+                        return Ok(());
+                    }
+                }
+                self.go(screen, w, cx);
+            }
             Act::Review(action) => self.handle_review(action, w, cx)?,
             Act::Factory(a) => self.handle_factory(a, w, cx)?,
+            Act::Memory(a) => self.handle_memory(a, w, cx)?,
+            Act::Home if self.screen == Screen::Memory && self.memory_ui.nested() => {
+                self.back_memory(w, cx)?
+            }
+            Act::Save if self.screen == Screen::Memory => self.save_memory(w, cx)?,
             Act::Home if self.screen == Screen::Factory && self.factory_ui.nested() => {
                 self.handle_factory(FactoryAct::Back, w, cx)?
             }
@@ -1121,6 +1301,7 @@ impl Panel {
                 self.review_ui.guide_open = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
             }
+            Act::CompareSettings => self.compare_settings = !self.compare_settings,
             Act::ReloadSettings => {
                 self.read();
                 if self.error.is_none() {
@@ -1192,9 +1373,21 @@ impl Panel {
             }
             Act::Start => self.start(),
             Act::Parallel(enabled) => self.parallel = enabled,
+            Act::Research(enabled) => self.agents.research = enabled,
+            Act::TaskResearch(enabled) => self.task_research = Some(enabled),
+            Act::IncludeWorkflows(enabled) => self.agents.include_workflows = enabled,
+            Act::ReviewMode(mode) => self.agents.review = mode,
+            Act::Foreman(mode) => self.foreman = mode,
+            Act::AskForeman(provider) => self.ask_foreman(provider, w, cx)?,
+            Act::CopyBrief => {
+                let snapshot = self.state.brief(self.online, None, now())?;
+                cx.write_to_clipboard(ClipboardItem::new_string(snapshot.lines().join("\n")));
+                self.notice = Some("Brief copied. Task text and logs stay private.".into());
+            }
             Act::Implementer(provider) => {
                 self.implementer = provider;
                 if self.screen == Screen::Add {
+                    self.agents = self.state.agents;
                     // The confirmation button disappears. Return keyboard
                     // focus to the draft so Command-Return still submits it.
                     self.form.title.update(cx, |s, cx| s.focus(w, cx));
@@ -1207,9 +1400,7 @@ impl Panel {
                     self.refresh(Provider::Claude, cx);
                 }
             }
-            Act::Save
-                if self.screen == Screen::Add && self.implementer != self.state.implementer =>
-            {
+            Act::Save if self.screen == Screen::Add && self.changed_agents() => {
                 // The visible confirmation is also mandatory for Command-Return.
                 // A change between this check and submission is caught by Store.
             }
@@ -1239,12 +1430,14 @@ impl Panel {
                             && self.form.acceptance.read(cx).value().is_empty()
                             && self.form.after.read(cx).value().is_empty()
                             && self.form.steps.read(cx).value().is_empty()
-                            && self.review_ui.guide_from.is_none(),
+                            && self.review_ui.guide_from.is_none()
+                            && self.memory_ui.selected.is_empty(),
                         "Clear the draft or cancel it before switching repositories."
                     );
                 }
                 if self.project.as_ref() != Some(selected) {
                     self.project = Some(selected.clone());
+                    self.memory_ui = MemoryUi::default();
                     self.reset_route();
                 }
                 self.repositories = false;
@@ -1257,6 +1450,10 @@ impl Panel {
                     self.go(Screen::Queue, w, cx);
                 }
                 self.filter = filter;
+                self.inbox.later = false;
+                if filter != Filter::Current && self.live {
+                    self.scan_main(cx);
+                }
                 self.per_page = 30;
             }
             Act::Cancel(id) => {
@@ -1308,6 +1505,22 @@ impl Panel {
                 );
                 cx.reveal_path(&path);
             }
+            Act::ToggleBreakdown => self.show_breakdown = !self.show_breakdown,
+            Act::ToggleLater => {
+                self.inbox.later = !self.inbox.later;
+            }
+            Act::RevealProof(id, index, at) => {
+                let task = self.state.task(id)?;
+                let path = task
+                    .verification
+                    .recent
+                    .get(index)
+                    .filter(|r| r.at == at)
+                    .and_then(|r| self.store.proof_dir(id, r))
+                    .context("Check files unavailable. Inspect the check logs.")?;
+                cx.reveal_path(&path);
+            }
+            Act::Regression(id) => self.create_regression(id, cx),
             Act::More => self.per_page += 30,
             _ => {}
         }
