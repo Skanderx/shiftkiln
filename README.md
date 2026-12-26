@@ -20,9 +20,9 @@ Use only trusted local repositories and tasks. **Checks and Try commands run wit
 
 <!-- Build requirements from Cargo.toml, scripts/package-macos, scripts/install-macos, src/codex.rs and src/claude.rs -->
 
-You need Git 2.36 or newer, [Rust](https://rustup.rs/) 1.100 or newer, and the official [Codex CLI](https://developers.openai.com/codex/cli/) with a personal ChatGPT subscription. The Mac app also needs Xcode with its command line tools and Metal. Sign in directly with `codex login`. Shiftkiln uses the CLI's file-backed login. Codex handles all independent reviews and is the default implementer on fresh installs.
+You need Git 2.36 or newer, [Rust](https://rustup.rs/) 1.100 or newer, and the official [Codex CLI](https://developers.openai.com/codex/cli/) with a personal ChatGPT subscription. The Mac app also needs Xcode with its command line tools and Metal. Sign in directly with `codex login`. Shiftkiln uses the CLI's file-backed login. Codex is the primary independent reviewer and the default implementer on fresh installs.
 
-To use Claude for implementation, also install the official [Claude Code CLI](https://code.claude.com/docs/en/setup) and sign in with `claude auth login` using your own supported subscription. Each provider manages its own login. Shiftkiln ships neither CLI and has no credential importer or API-key fallback. Review the [integration conditions and tested versions](docs/provider.md) before use.
+To use Claude for implementation or fallback reviews, also install the official [Claude Code CLI](https://code.claude.com/docs/en/setup) and sign in with `claude auth login` using your own supported subscription. Each provider manages its own login. Shiftkiln ships neither CLI and has no credential importer or API-key fallback. Review the [integration conditions and tested versions](docs/provider.md) before use.
 
 ```sh
 git clone https://github.com/Skanderx/shiftkiln.git
@@ -84,7 +84,7 @@ shiftkiln memory search 'delivery window' --repo "$PWD"
 
 ## Give a project its own workflow
 
-With the project connected, run `shiftkiln factory init --repository owner/project` at its root. Review the files in `.shiftkiln` and run `shiftkiln factory validate`. In **Settings → Review factory**, expand each route and choose **Use this factory**. New tasks can then select a workflow. Edit and reimport the definition whenever you want to change future work.
+With the project connected, run `shiftkiln factory init --repository owner/project` at its root. Review the files in `.shiftkiln` and run `shiftkiln factory validate`. In **Settings → Review factory**, expand each route and choose **Activate for new tasks**. New tasks can then select a workflow. Edit and reimport the definition whenever you want to change future work.
 
 [Set up workflows, approval gates and historical replays](docs/open-factory.md). The local Open Factory v0.2.0 profile leaves your providers, checks and usage limits under your control.
 
@@ -94,13 +94,15 @@ Open **Queue → Finished** and select a completed task. Choose **Set up Try** o
 
 ![A finished task with separate automated checks, an iPhone Simulator launch command and two human review steps.](docs/interface/try.png)
 
-Check each step and choose **Accept**, or select **Needs a fix** to describe a problem. **Preview fix** saves a local draft. A screenshot stays on your Mac. Only **Queue fix** creates a new task based on this commit. **Save guide** makes a scenario reusable on later changes. [Review walkthrough and CLI examples](docs/human-review.md).
+Check each step and choose **Accept revision**, or select **Report a problem**. **Preview fix** saves a local draft. A screenshot stays on your Mac. Only **Queue fix** creates a new task based on this commit. **Save guide** makes a scenario reusable on later changes. [Review walkthrough and CLI examples](docs/human-review.md).
 
 ## Choose how agents work
 
 In **Settings**, each choice shows a pro and a con. **Compare all** shows the alternatives, including repository checks and failure hints, while keeping your draft intact. **Show selected** returns to the shorter view.
 
-Choose **Settings → Review** for new tasks. **Independent** keeps a separate Codex review. **Same session** asks Claude or Codex to inspect and fix its own edits in the implementation call. **By risk** uses self-review for small documentation edits and keeps independent review for other changes. Local checks still run. Imported workflows keep independent review unless you opt in separately. Gated work always retains a second reviewer.
+Choose **Settings → Review** for new tasks. **Independent** starts a separate read-only review with Codex by default. **Same session** asks Claude or Codex to inspect and fix its own edits in the implementation call. **By risk** uses self-review for small documentation edits and keeps independent review for other changes. Local checks still run. Imported workflows keep independent review unless you opt in separately. Gated work always retains a second reviewer.
+
+Under **Settings → Review → If Codex reaches its usage limit**, choose **Use Claude** and save. This allows Anthropic to receive the task, changes and project context for pending and new independent reviews when Codex has a confirmed usage wait. Claude must have capacity. Choose **Wait for Codex** to turn it off. See [review fallback](docs/agent-settings.md#review-fallback) for exceptions.
 
 Use **Research first** on a task that needs a map of the codebase. It adds a short read-only call using Haiku or GPT-6 Luna. Open **Foreman** in the queue for an instant local brief. Choose a provider in Settings to ask a question while the other provider works. Each question uses a call. [Agent settings, tradeoffs and examples](docs/agent-settings.md)
 
@@ -111,7 +113,7 @@ Use **Research first** on a task that needs a map of the codebase. It adds a sho
 - **Pause** finishes the current step and persists across restarts. No new model call starts if you pause during a usage check.
 - **Work hours** shows the next 24 hours in local time. The filled band marks when new steps may start. Short white ticks show provider resets and a tall amber mark shows the next check, opening or session deadline. Select the timeline to edit hours.
 - **Usage** is the percentage *used* in each provider window. Both limits default to 85%. At or above a limit, the worker waits for the affected windows to reset, then rechecks within your work hours. Each model call needs a fresh reading.
-- **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, a change needing independent review waits. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
+- **Each task keeps its implementer.** Changing the default affects only future submissions. If Codex is at its limit, an independent review waits unless you enable Claude review fallback. Independent Claude work can continue. A provider failure never sends a task to an alternate implementer.
 - **A running call can cross the threshold.** This setting cannot enforce a hard spending cap. Other sessions share capacity and your provider's credit settings still apply. Missing or inconsistent readings stop new calls. See [provider behavior](docs/provider.md).
 - **Checks** accept one executable with arguments per field. Use a trusted script for several commands. The optional quick check gets five minutes. The full check, implementation and independent review have separate 30-minute deadlines. Shiftkiln shows the real session deadline to the model and in the queue. When you register identical quick and full commands, only the full check runs.
 - **Held** means the task needs attention. One automatic revision is allowed after a failed check or review. Further failures, unexpected changes and interrupted work stop that task. Other independent tasks can proceed. Open the task to see the reason, local logs, worktree and retry controls.
@@ -142,7 +144,8 @@ Give the agent a goal and, optionally, a reason and **acceptance criteria**. The
 Open the task in **Queue → Needs you** to see why it stopped. Shiftkiln keeps the edits on the task branch and shows the next action above the agent's report.
 
 - **Needs input** means the agent has a question. Choose **Answer**, enter the decision and select **Send and restart**. The CLI equivalent is `shiftkiln retry 1 --note 'Target macOS 15 and newer'`. Your answer goes to implementation and review.
-- **Awaiting checks** means Claude needs Shiftkiln to run a project check. Claude has file tools only. Choose **Check existing edits** to queue the changes for the project's checks and independent Codex review. This skips another implementation call. Pause, work hours and usage limits still apply.
+- **Design questions** can show an interactive HTML comparison above the answer field. Select **Expand** to see more of it or **Hide** to focus on your reply. Choosing a view inside the preview only changes the model on screen. Send your answer in Shiftkiln. You can revisit the comparison under **Previous question**.
+- **Awaiting checks** means Claude needs Shiftkiln to run a project check. Claude has file tools only. Choose **Check existing edits** to queue the changes for the project's checks and independent review. This skips another implementation call. Pause, work hours and usage limits still apply.
 - **Technical problems** need no written answer. Resolve the reported problem and use the retry button for that step, such as **Retry full check** or **Retry review**. A blocked reviewer can reuse the checked tree. An optional note starts a fresh implementation and verification.
 
 Reports support headings, lists, tables and code. Select text or use **Copy** for the original Markdown. Code blocks have a separate **Copy** button.
@@ -169,12 +172,13 @@ To investigate a wait, run `shiftkiln audit`. The [read-only audit](docs/agent-c
 | `shiftkiln agents` | Show the review, research, project and foreman settings. |
 | `shiftkiln agents --review same-session` | Ask the implementer to review in the same call. |
 | `shiftkiln foreman` · `shiftkiln foreman 12` | Read live status with no model call. |
+| `shiftkiln agents --claude-review-fallback on` | Allow Claude to review when Codex reaches its limit. Use `off` to revoke this permission. |
 | `shiftkiln limit 80 --provider claude` | Set the threshold for one provider, from 1 to 100% used. Omit `--provider` for Codex. |
 | `shiftkiln usage --provider claude` · `shiftkiln usage --provider codex` | Check a subscription through its CLI. Plain `shiftkiln usage` checks Codex. |
 | `shiftkiln retry-usage --provider codex` · `shiftkiln retry-usage --provider claude` | After fixing the worker’s login, let it recheck just that provider. Keeps any pause, reset wait and other provider error. |
 | `shiftkiln init . --check 'npm test'` | Register or update a repository for future tasks. |
 | `shiftkiln add 'Improve errors' --after 1` | Start from task 1’s approved commit once available. |
-| `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry the held step. |
+| `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry a technical stop. Questions require an answer. |
 | `shiftkiln retry 1 --checks` | Queue existing edits on a task marked **Awaiting checks**. |
 | `shiftkiln cancel 1` | Cancel queued or held work. Files remain on disk. |
 | `shiftkiln plan` | See which branches are ready and which changes require an earlier commit. |
@@ -248,6 +252,8 @@ cargo run --locked --features ui-tests --example verify-ui -- target/screens --a
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --review-only
 # Include minimum-size windows, long lists and additional worker states
 cargo run --locked --features ui-tests --example verify-ui -- target/screens --sweep
+# Exercise the embedded WebKit view in a logged-in macOS session.
+scripts/verify-preview-macos
 ```
 
 Tests require Python 3 and Git. They use temporary repositories and offline substitutes for both CLIs. CI needs no provider accounts or model calls. The optional native check exercises mouse and keyboard input and renders fictional tasks offscreen. Add `--sweep` to check compact and split layouts, recovery actions, deadline and reset displays, and a return to the end of a long list.

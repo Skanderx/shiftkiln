@@ -35,7 +35,7 @@ impl ReviewMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Independent => "Independent Codex",
+            Self::Independent => "Independent",
             Self::SameSession => "Same session",
             Self::ByRisk => "By risk",
         }
@@ -138,25 +138,26 @@ impl Task {
     }
 
     pub fn reviewer(&self) -> Option<Provider> {
-        self.review_path().reviewer(self.implementer)
+        if self.review_path() == ReviewMode::Independent {
+            self.verification.reviewer.or(Some(REVIEWER))
+        } else {
+            self.review_path().reviewer(self.implementer)
+        }
     }
 
     pub fn review_label(&self) -> &'static str {
+        self.review_label_for(self.reviewer())
+    }
+
+    pub(crate) fn review_label_for(&self, reviewer: Option<Provider>) -> &'static str {
         match self.review_path() {
+            ReviewMode::Independent if reviewer == Some(Provider::Claude) => {
+                "Independent Claude review"
+            }
             ReviewMode::Independent => "Independent Codex review",
             ReviewMode::ByRisk => "Review decided by the diff",
             ReviewMode::SameSession => "Same-session review",
         }
-    }
-
-    pub fn role_summary(&self) -> String {
-        let role = self.implementer.label();
-        let plan = if self.agents.research {
-            format!("{} research · ", self.implementer.light_model())
-        } else {
-            String::new()
-        };
-        format!("{plan}{role} implements · {}", self.review_label())
     }
 
     /// Plain completion, suggested test steps and blocked turns are never a verdict.
@@ -178,7 +179,6 @@ impl Task {
             !evidence.is_empty()
                 && !evidence.chars().any(char::is_control)
                 && !summary.is_empty()
-                && !summary.starts_with("BLOCKED")
                 && !summary
                     .lines()
                     .any(|l| l.trim_start().starts_with("SELF_REVIEW:")),

@@ -98,6 +98,9 @@ enum Action {
         /// Wait for an approved commit. Repeat for a combined base via integrate.
         #[arg(long)]
         after: Vec<u64>,
+        /// Choose the implementer for this task only.
+        #[arg(long)]
+        implementer: Option<Provider>,
         /// Reject the task if the selected implementer differs from this provider.
         #[arg(long)]
         expect_implementer: Option<Provider>,
@@ -180,6 +183,9 @@ enum Action {
         /// Independent starts a separate read-only Codex review. Same-session asks the builder to review its own edits.
         #[arg(long, value_enum)]
         review: Option<shiftkiln::ReviewMode>,
+        /// Allow Anthropic to review current and future independent changes while Codex is at its limit.
+        #[arg(long, value_parser = ["on", "off"])]
+        claude_review_fallback: Option<String>,
         /// Start a separate five-minute read-only scan with Haiku or GPT-6 Luna.
         #[arg(long, value_parser = ["on", "off"])]
         research: Option<String>,
@@ -206,7 +212,7 @@ enum Action {
         #[arg(long, value_enum)]
         provider: Provider,
     },
-    /// Requeue held work. A new note requests a fresh implementation and checks.
+    /// Requeue held work. Questions require --note, which restarts implementation and checks.
     Retry {
         id: u64,
         #[arg(long, default_value = "")]
@@ -276,10 +282,17 @@ fn emit(as_json: bool, value: &impl Serialize, message: impl AsRef<str>) -> Resu
     Ok(())
 }
 
+fn read_stdin(max: usize, too_long: &str) -> Result<String> {
+    let mut text = String::new();
+    io::stdin().take(max as u64 + 1).read_to_string(&mut text)?;
+    ensure!(text.len() <= max, "{too_long}");
+    Ok(text)
+}
+
 fn summary(t: &Task, s: &State) -> serde_json::Value {
     json!({"id":t.id,"title":t.title,"project":t.project.root,"key":t.key,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),
         "status":if s.is_active(t.id) {"running".into()} else {serde_json::to_value(t.status).unwrap()},
-        "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),"provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+        "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":s.reviewer_for(t, now()),"provider":s.provider_for(t, now()), "waiting_on":s.waiting_on(t, now()),
         "human_review":(t.status == Status::Done).then(||t.human.status()),
         "spec_ids": t.specs.iter().map(|spec| spec.id).collect::<Vec<_>>(),
         "saved_guide":t.human.saved,"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
@@ -339,7 +352,7 @@ fn plan(store: &Store, as_json: bool, explain: bool) -> Result<()> {
             t.title
         ));
         let mut item = json!({"id":t.id,"branch":t.branch(),"project":t.project.root,
-            "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":t.reviewer(),
+            "implementer":t.implementer,"agents":t.agents,"review_mode":t.review_mode(),"review_path":t.review_path(),"reviewer":s.reviewer_for(t, now()),
             "title":t.title,"stage":t.phase.stage(),"phase":t.phase,"state":state,"after":t.after,"dependencies":t.dependencies().collect::<Vec<_>>(),"factory":t.factory.as_ref().map(|f|f.summary()),"benchmark":t.benchmark.as_ref().map(|b|b.identity()),
             "base":base,"waiting_for":prerequisite,"waiting_on":s.waiting_on(t, at)});
         if let Some(graph) = &graph {
@@ -431,12 +444,26 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
     emit(
         as_json,
         &json!({"version":s.version,"worker":v,"factories":s.factories.iter().map(|(root,f)|json!({"root":root,"factory":f.summary()})).collect::<Vec<_>>(),"paused":s.paused,"limit":s.codex.limit,"schedule":s.schedule,
-        "implementer":s.implementer,"reviewer":s.agents.review.reviewer(s.implementer),"agents":s.agents,"foreman":s.foreman,
+        "implementer":s.implementer,"reviewer":s.agents.review.reviewer(s.implementer),"agents":s.agents,"foreman":s.foreman,"claude_review_fallback":s.claude_review_fallback,
         "providers":{"codex":s.codex,"claude":s.claude},
         "usage":s.codex.usage,"queued":queued,"held":held,"needs_input":needs_input,"done":done,"to_review":to_review,"active":s.active,"running":s.running().collect::<Vec<_>>(),"parallel":s.parallel,"projects":s.projects}),
         msg,
     )
 }
+fn usage_rows(windows: &[shiftkiln::Meter], separator: &str) -> String {
+    windows
+        .iter()
+        .map(|m| {
+            let reset = m
+                .resets_at
+                .map(local_time)
+                .unwrap_or_else(|| "unknown".into());
+            format!("{} · {}% used · resets {reset}", m.name, m.used)
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn usage_text(s: &State, provider: Provider) -> String {
     let quota = s.quota(provider);
     let name = provider.label();
@@ -447,18 +474,12 @@ fn usage_text(s: &State, provider: Provider) -> String {
             name.to_ascii_lowercase()
         );
     };
-    let rows = u
-        .windows
-        .iter()
-        .map(|m| {
-            let reset = m
-                .resets_at
-                .map(local_time)
-                .unwrap_or_else(|| "unknown".into());
-            format!("{} · {}% used · resets {reset}", m.name, m.used)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    measured_usage_text(provider, limit, u)
+}
+
+fn measured_usage_text(provider: Provider, limit: u8, u: &shiftkiln::Usage) -> String {
+    let name = provider.label();
+    let rows = usage_rows(&u.windows, "\n");
     format!(
         "{name} · {limit}% limit · measured {}\n{rows}",
         local_time(u.checked_at)
@@ -486,9 +507,7 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
             remove_screenshot,
         }) => {
             if note == "-" {
-                note.clear();
-                io::stdin().take(4097).read_to_string(&mut note)?;
-                ensure!(note.len() <= 4096, "Note too long");
+                note = read_stdin(4096, "Note too long")?;
             }
             let screenshot = match screenshot {
                 Some(path) => Screenshot::Select(path),
@@ -512,14 +531,21 @@ fn review(store: &Store, id: u64, edit: Option<ReviewAction>, json: bool) -> Res
                 lines.push(format!("Acceptance criteria\n{text}"));
             }
             lines.push(format!(
-                "{} implements · Codex reviews · Screenshots stay local",
-                p.implementer.label()
+                "{} implements · {} reviews · Screenshots stay local",
+                p.implementer.label(),
+                if state.claude_review_fallback {
+                    "Codex or Claude"
+                } else {
+                    "Codex"
+                }
             ));
             lines.push(format!(
                 "To confirm, run shiftkiln review {id} queue-fix {}",
                 p.revision
             ));
-            return emit(json, &p, lines.join("\n"));
+            let mut preview = serde_json::to_value(&p)?;
+            preview["claude_review_fallback"] = json!(state.claude_review_fallback);
+            return emit(json, &preview, lines.join("\n"));
         }
         Some(ReviewAction::QueueFix { revision }) => Some(ReviewEdit::QueueFix(revision)),
         Some(ReviewAction::Pass { step }) => Some(ReviewEdit::Step(step, true)),
@@ -632,6 +658,7 @@ fn execute(cli: Cli) -> Result<()> {
             guide_from,
             key,
             after,
+            implementer,
             expect_implementer,
             expect_review,
             expect_research,
@@ -641,12 +668,7 @@ fn execute(cli: Cli) -> Result<()> {
             repo,
         } => {
             let details = match prompt.as_deref() {
-                Some("-") => {
-                    let mut text = String::new();
-                    io::stdin().take(32769).read_to_string(&mut text)?;
-                    ensure!(text.len() <= 32768, "Task description too long");
-                    text
-                }
+                Some("-") => read_stdin(32768, "Task description too long")?,
                 Some(text) => text.into(),
                 None => title.clone(),
             };
@@ -661,6 +683,7 @@ fn execute(cli: Cli) -> Result<()> {
                 key: key.as_deref(),
                 after: after.first().copied(),
                 also_after: after.get(1..).unwrap_or_default(),
+                implementer,
                 expected: expect_implementer,
                 expect_review,
                 expect_research: expect_research.map(|v| v == "on"),
@@ -669,16 +692,21 @@ fn execute(cli: Cli) -> Result<()> {
                 expect_factory: expect_factory.as_deref(),
             })?;
             let s = store.read()?;
+            // The task is saved. A failed status probe must not look like a
+            // failed add, or a caller will queue it twice.
+            let status = match store.online() {
+                Ok(online) => s.overview(online, now()).reason,
+                Err(e) => format!("Worker status unavailable. {e:#}"),
+            };
             emit(
                 j,
                 &summary(&t, &s),
                 format!(
-                    "#{} · {} · {} · {}\n{}",
+                    "#{} · {} · {} · {}\n{status}",
                     t.id,
                     t.status_label(s.is_active(t.id)),
                     t.title,
-                    t.role_summary(),
-                    s.overview(store.online()?, now()).reason
+                    s.role_summary(&t, now()),
                 ),
             )
         }
@@ -819,7 +847,7 @@ fn execute(cli: Cli) -> Result<()> {
                     t.attempts,
                     if t.attempts == 1 { "call" } else { "calls" }
                 ),
-                t.role_summary(),
+                s.role_summary(t, now()),
                 t.prompt.clone(),
                 format!(
                     "Branch {}\nWorktree {}\nCheck logs {}",
@@ -912,38 +940,37 @@ fn execute(cli: Cli) -> Result<()> {
             }
             // Agents only need the log directory. Avoid sending local check output to a model.
             let mut task = serde_json::to_value(t)?;
-            if let Some(fields) = task.as_object_mut() {
-                fields.remove("local_failure");
-                fields.remove("research_notes");
-                fields.remove("human");
-                fields.insert("stage".into(), json!(t.phase.stage()));
+            let fields = task.as_object_mut().context("Unexpected task record")?;
+            fields.remove("local_failure");
+            fields.remove("research_notes");
+            fields.remove("human");
+            fields.insert("stage".into(), json!(t.phase.stage()));
+            fields.insert(
+                "factory".into(),
+                json!(t.factory.as_ref().map(|f| f.summary())),
+            );
+            fields.insert(
+                "dependencies".into(),
+                json!(t.dependencies().collect::<Vec<_>>()),
+            );
+            if let Some((dependency, reason)) = s.dependency_wait(t) {
                 fields.insert(
-                    "factory".into(),
-                    json!(t.factory.as_ref().map(|f| f.summary())),
+                    "dependency_wait".into(),
+                    json!({"id":dependency,"reason":reason}),
                 );
-                fields.insert(
-                    "dependencies".into(),
-                    json!(t.dependencies().collect::<Vec<_>>()),
-                );
-                if let Some((dependency, reason)) = s.dependency_wait(t) {
-                    fields.insert(
-                        "dependency_wait".into(),
-                        json!({"id":dependency,"reason":reason}),
-                    );
-                }
-                if t.status == Status::Done {
-                    fields.insert("human".into(), review_view(t));
-                    lines.push(format!(
-                        "Human review · {} · shiftkiln review {id}",
-                        t.human.status().label()
-                    ));
-                }
+            }
+            if t.status == Status::Done {
+                fields.insert("human".into(), review_view(t));
+                lines.push(format!(
+                    "Human review · {} · shiftkiln review {id}",
+                    t.human.status().label()
+                ));
             }
             emit(
                 j,
                 &json!({
                     "task":task,"needs_input":t.needs_input(),"can_check_edits":t.can_check_edits(),
-                    "reviewer":t.reviewer(),"review_path":t.review_path(),"review_mode":t.review_mode(), "provider":t.provider(), "waiting_on":s.waiting_on(t, now()),
+                    "reviewer":s.reviewer_for(t, now()),"review_path":t.review_path(),"review_mode":t.review_mode(), "provider":s.provider_for(t, now()), "waiting_on":s.waiting_on(t, now()),
                     "active":s.active_for(id),
                     "events":events,
                     "branch":t.branch(),
@@ -987,9 +1014,7 @@ fn execute(cli: Cli) -> Result<()> {
         Action::Foreman { id, ask, provider } => {
             if let (Some(mut question), Some(p)) = (ask, provider) {
                 if question == "-" {
-                    question.clear();
-                    io::stdin().take(1025).read_to_string(&mut question)?;
-                    ensure!(question.len() <= 1024, "Question too long.");
+                    question = read_stdin(1024, "Question too long.")?;
                 }
                 let answer = store.ask_foreman(p, id, &question)?;
                 emit(j, &answer, &answer.answer)
@@ -1000,6 +1025,7 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Action::Agents {
             review,
+            claude_review_fallback,
             research,
             include_workflows,
             foreman,
@@ -1008,6 +1034,9 @@ fn execute(cli: Cli) -> Result<()> {
             let mut edited = before.clone();
             if let Some(v) = foreman {
                 edited.foreman = v;
+            }
+            if let Some(v) = claude_review_fallback {
+                edited.claude_review_fallback = v == "on";
             }
             if let Some(mode) = review {
                 edited.agents.review = mode;
@@ -1024,13 +1053,19 @@ fn execute(cli: Cli) -> Result<()> {
             let state = store.read()?;
             let mut agents = serde_json::to_value(state.agents)?;
             agents["foreman"] = json!(state.foreman);
+            agents["claude_review_fallback"] = json!(state.claude_review_fallback);
             emit(
                 j,
                 &agents,
                 format!(
-                    "{} · Foreman {}",
+                    "{} · Foreman {} · Claude review fallback {}",
                     state.agents.summary(),
-                    state.foreman.label()
+                    state.foreman.label(),
+                    if state.claude_review_fallback {
+                        "on"
+                    } else {
+                        "off"
+                    }
                 ),
             )
         }
@@ -1043,11 +1078,11 @@ fn execute(cli: Cli) -> Result<()> {
             status(&store, j)
         }
         Action::Usage { provider } => {
-            let u = store.refresh(provider)?;
+            let (u, limit) = store.refresh_with_limit(provider)?;
             emit(
                 j,
                 &json!({"provider":provider,"checked_at":u.checked_at,"windows":u.windows}),
-                usage_text(&store.read()?, provider),
+                measured_usage_text(provider, limit, &u),
             )
         }
         Action::RetryUsage { provider } => {

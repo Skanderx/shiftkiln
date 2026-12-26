@@ -1,7 +1,7 @@
 use super::emit;
 use anyhow::Result;
 use serde_json::{Value, json};
-use shiftkiln::{MainHistory, Provider, State, StepPlan, Store, local_time};
+use shiftkiln::{MainHistory, Provider, State, StepPlan, Store, UsageWait, local_time};
 
 pub(super) fn explanation(info: &StepPlan) -> String {
     let mut line = format!(
@@ -16,10 +16,31 @@ pub(super) fn explanation(info: &StepPlan) -> String {
         line.push_str(&format!(" · inspect #{id}"));
     }
     if let Some(at) = info.next_at {
-        line.push_str(&format!(" · {}", local_time(at)));
+        let label = if info.reason == "provider_wait" {
+            "next check "
+        } else {
+            ""
+        };
+        line.push_str(&format!(" · {label}{}", local_time(at)));
     }
     if !info.downstream.is_empty() {
         line.push_str(&format!(" · {} downstream", info.downstream.len()));
+    }
+    match &info.usage_wait {
+        Some(UsageWait::Recheck) => line.push_str(" · awaiting fresh usage"),
+        Some(UsageWait::Saved {
+            checked_at,
+            limit,
+            windows,
+            refresh,
+        }) => {
+            let checked = checked_at
+                .map(local_time)
+                .unwrap_or_else(|| "unknown".into());
+            let rows = super::usage_rows(windows, "\n      ");
+            line.push_str(&format!("\n      Saved usage · measured {checked} · {limit}% limit\n      {rows}\n      Refresh with {refresh}"));
+        }
+        None => {}
     }
     line
 }
@@ -181,7 +202,7 @@ pub(super) fn proof(store: &Store, json: bool, id: u64) -> Result<()> {
         json,
         &json!({"id":id,"tree":t.tree,"base":t.base,"commit":t.commit,"attempt":t.attempts,
         "stage":t.phase.stage(),"phase":t.phase,"checks":checks,"last_check":s.last_local_check(t),"logs":store.logs(id),"missing":gaps,"alert":t.repeated_failure(),
-        "review_mode": t.review_mode(), "review_path": t.review_path(), "reviewer": t.reviewer(),
+        "review_mode": t.review_mode(), "review_path": t.review_path(), "reviewer": s.reviewer_for(t, shiftkiln::now()),
         "risk":v.risk,"self_reviewed":v.self_reviewed,"independently_approved":v.reviewed,
         "review":t.review,"review_focus":t.review_focus(),"guide":guide,"implementation_ms":v.implementation_ms,
         "quick_ms":v.quick_ms,"full_ms":v.full_ms,"human_review":t.finished_commit().ok().map(|_| t.human.status())}),

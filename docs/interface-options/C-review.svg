@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="790" viewBox="0 0 1280 790">
+<title>C Review at 1280 points</title>
+<style>text{font-family:"Avenir Next",Arial,sans-serif}</style>
+<rect x="0" y="0" width="1280" height="790" rx="0" fill="#faf5e7"/>
+<rect x="0" y="0" width="1280" height="66" rx="0" fill="#24383e"/>
+<text x="40" y="41" font-size="22" fill="#fffefa" font-weight="600" text-anchor="start">Shiftkiln</text>
+<rect x="226" y="17" width="83" height="49" rx="4" fill="#faf5e7"/>
+<text x="235" y="43" font-size="17" fill="#24383e" font-weight="400" text-anchor="start">Queue</text>
+<text x="347" y="43" font-size="17" fill="#fffefa" font-weight="400" text-anchor="start">Activity</text>
+<text x="459" y="43" font-size="17" fill="#fffefa" font-weight="400" text-anchor="start">Settings</text>
+<text x="1240" y="43" font-size="17" fill="#fffefa" font-weight="600" text-anchor="end">Pause work</text>
+<text x="40" y="141" font-size="31" fill="#24383e" font-weight="600" text-anchor="start">Needs you</text>
+<text x="1138" y="141" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">New task</text>
+<rect x="0" y="578" width="1280" height="212" rx="0" fill="#f1ead7"/>
+<text x="40" y="642" font-size="23" fill="#24383e" font-weight="600" text-anchor="start">Other tasks</text>
+<text x="408" y="640" font-size="19" fill="#24383e" font-weight="400" text-anchor="start">Restore saved folds</text>
+<text x="408" y="668" font-size="16" fill="#874414" font-weight="400" text-anchor="start">Waiting for Codex quota</text>
+<text x="408" y="692" font-size="16" fill="#495e63" font-weight="400" text-anchor="start">Next check at 16:00</text>
+<text x="1232" y="658" font-size="24" fill="#115c50" font-weight="400" text-anchor="start">›</text>
+<text x="40" y="227" font-size="22" fill="#24383e" font-weight="600" text-anchor="start">Keep the ruler on the crease</text>
+<text x="40" y="292" font-size="16" fill="#495e63" font-weight="400" text-anchor="start">Revision</text>
+<text x="118" y="292" font-size="16" fill="#24383e" font-weight="400" text-anchor="start">a61f2b8</text>
+<text x="245" y="292" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Try revision</text>
+<rect x="408" y="219" width="24" height="24" rx="4" fill="#115c50"/>
+<text x="412" y="236" font-size="17" fill="#fffefa" font-weight="600" text-anchor="start">✓</text>
+<text x="442" y="236" font-size="19" fill="#24383e" font-weight="400" text-anchor="start">Drag the ruler to the crease</text>
+<rect x="408" y="277" width="24" height="24" rx="4" fill="#115c50"/>
+<text x="412" y="294" font-size="17" fill="#fffefa" font-weight="600" text-anchor="start">✓</text>
+<text x="442" y="294" font-size="19" fill="#24383e" font-weight="400" text-anchor="start">Rotate the page</text>
+<text x="408" y="394" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Request fix</text>
+<text x="555" y="394" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Defer review</text>
+<rect x="1060" y="376" width="180" height="32" rx="4" fill="#083e37"/>
+<rect x="1060" y="373" width="180" height="32" rx="4" fill="#115c50"/>
+<text x="1150" y="394" font-size="14" fill="#fffefa" font-weight="600" text-anchor="middle">Accept revision</text>
+</svg>

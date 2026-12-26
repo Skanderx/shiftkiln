@@ -3,6 +3,7 @@ mod activity;
 mod agents;
 pub use agents::{AgentSettings, ChangeRisk, ReviewMode};
 mod decisions;
+mod design;
 mod evidence;
 pub use decisions::*;
 pub use evidence::{CheckAlert, CheckRecord, Verification};

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="790" viewBox="0 0 1280 790">
+<title>A Feedback at 1280 points</title>
+<style>text{font-family:"Avenir Next",Arial,sans-serif}</style>
+<rect x="0" y="0" width="1280" height="790" rx="0" fill="#faf5e7"/>
+<rect x="0" y="0" width="1280" height="66" rx="0" fill="#24383e"/>
+<text x="40" y="41" font-size="22" fill="#fffefa" font-weight="600" text-anchor="start">Shiftkiln</text>
+<rect x="226" y="17" width="83" height="49" rx="4" fill="#faf5e7"/>
+<text x="235" y="43" font-size="17" fill="#24383e" font-weight="400" text-anchor="start">Queue</text>
+<text x="347" y="43" font-size="17" fill="#fffefa" font-weight="400" text-anchor="start">Activity</text>
+<text x="459" y="43" font-size="17" fill="#fffefa" font-weight="400" text-anchor="start">Settings</text>
+<text x="1240" y="43" font-size="17" fill="#fffefa" font-weight="600" text-anchor="end">Pause work</text>
+<rect x="0" y="66" width="470" height="724" rx="0" fill="#f1ead7"/>
+<text x="40" y="141" font-size="29" fill="#24383e" font-weight="600" text-anchor="start">Tasks</text>
+<text x="346" y="141" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">New task</text>
+<text x="40" y="194" font-size="16" fill="#495e63" font-weight="600" text-anchor="start">Needs you</text>
+<rect x="32" y="210" width="406" height="77" rx="5" fill="#d8e8de"/>
+<text x="40" y="240" font-size="19" fill="#24383e" font-weight="400" text-anchor="start">Keep the ruler on the crease</text>
+<text x="40" y="266" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Selected</text>
+<text x="420" y="256" font-size="21" fill="#115c50" font-weight="400" text-anchor="start">✓</text>
+<text x="40" y="342" font-size="19" fill="#24383e" font-weight="400" text-anchor="start">Restore saved folds</text>
+<text x="40" y="370" font-size="16" fill="#874414" font-weight="400" text-anchor="start">Waiting for Codex quota</text>
+<text x="40" y="394" font-size="16" fill="#495e63" font-weight="400" text-anchor="start">Next check at 16:00</text>
+<text x="422" y="360" font-size="24" fill="#115c50" font-weight="400" text-anchor="start">›</text>
+<text x="516" y="141" font-size="30" fill="#24383e" font-weight="600" text-anchor="start">Feedback</text>
+<text x="516" y="195" font-size="16" fill="#24383e" font-weight="600" text-anchor="start">Which step failed?</text>
+<rect x="516" y="204" width="724" height="46" rx="4" fill="#fffefa"/>
+<rect x="516" y="249" width="724" height="1" rx="0" fill="#495e63"/>
+<text x="528" y="228" font-size="17" fill="#24383e" font-weight="400" text-anchor="start">Rotate the page</text>
+<text x="1210" y="227" font-size="18" fill="#24383e" font-weight="400" text-anchor="start">⌄</text>
+<text x="516" y="291" font-size="16" fill="#24383e" font-weight="600" text-anchor="start">What happened?</text>
+<rect x="516" y="300" width="724" height="88" rx="4" fill="#fffefa"/>
+<rect x="516" y="387" width="724" height="1" rx="0" fill="#495e63"/>
+<text x="528" y="324" font-size="17" fill="#24383e" font-weight="400" text-anchor="start">The ruler slips after a second turn.</text>
+<text x="516" y="427" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Add local screenshot…</text>
+<text x="749" y="427" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Paste image</text>
+<text x="516" y="493" font-size="15" fill="#115c50" font-weight="600" text-anchor="start">Cancel feedback</text>
+<rect x="1096" y="474" width="144" height="32" rx="4" fill="#083e37"/>
+<rect x="1096" y="471" width="144" height="32" rx="4" fill="#115c50"/>
+<text x="1168" y="492" font-size="14" fill="#fffefa" font-weight="600" text-anchor="middle">Preview fix</text>
+</svg>

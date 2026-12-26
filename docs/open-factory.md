@@ -12,7 +12,7 @@ shiftkiln factory init --repository demo/orchard
 shiftkiln factory validate
 ```
 
-Read the generated `.shiftkiln/factory.yaml` and `workers/*/worker.md`. In **Settings**, find your repository and choose **Review factory**. Expand a workflow to see which text goes to the implementer and reviewer. Choose **Use this factory** to activate the displayed version. Opening the page, validating files or previewing cases uses no model sessions.
+Read the generated `.shiftkiln/factory.yaml` and `workers/*/worker.md`. In **Settings**, find your repository and choose **Review factory**. Expand a workflow to see which text goes to the implementer and reviewer. After checking the displayed version, choose **Activate for new tasks**. Opening the page, validating files or previewing cases uses no model sessions.
 
 ![An active project factory showing its default and design workflows, required approval and a layout replay.](interface/factory.png)
 
@@ -75,9 +75,9 @@ shiftkiln add 'Reflow the filter panel' --route design \
   --step 'Shrink the window and follow the controls with Tab.'
 ```
 
-Assume this creates task 7. A task with `--after 7` waits for the checked commit **and** your acceptance. After the automated review, open task 7 in **Finished**, [try the result](human-review.md) and check each step. Choose **Accept** to release its dependents. Unrelated branches can proceed during the review.
+Assume this creates task 7. A task with `--after 7` waits for the checked commit **and** your acceptance. After the automated review, open task 7 in **Finished**, [try the result](human-review.md) and check each step. Choose **Accept revision** to release its dependents. Unrelated branches can proceed during the review.
 
-Only an explicitly confirmed correction can build directly on the unaccepted result. New dependents follow that correction and wait for its acceptance. If the correction is cancelled, reopen the original review with **Restart** and decide how to proceed. A review restarted after a dependent worktree was prepared cannot move that worktree to another commit. No step merges or publishes a result.
+Only an explicitly confirmed correction can build directly on the unaccepted result. New dependents follow that correction and wait for its acceptance. If the correction is cancelled, reopen the original review with **Restart review** and decide how to proceed. A review restarted after a dependent worktree was prepared cannot move that worktree to another commit. No step merges or publishes a result.
 
 ### Specialist guidance
 
@@ -92,9 +92,9 @@ harness:
 Test keyboard navigation and focus restoration at the smallest supported width.
 ```
 
-Omit `harness` to use the owner's implementation choice. An explicit harness must match it. Codex is the independent reviewer on every path. A mismatch blocks submission. A workflow cannot switch providers, bypass usage checks or choose model flags.
+Omit `harness` to use the owner's implementation choice. An explicit harness must match it. Codex is the primary independent reviewer on every path. Only the owner can allow [Claude review fallback](agent-settings.md#review-fallback). A mismatch blocks submission. A workflow cannot switch providers, bypass usage checks or choose model flags.
 
-By default an imported workflow keeps a separate review. Only the owner can choose **Apply to project workflows** in [agent settings](agent-settings.md). This permits the project's review text to be sent to the implementer as criteria. It can change the effective review path on ungated tasks, including those with a Codex review worker. The stored definition and fingerprint are unchanged. Human gates, combined work, corrections and replays retain a separate Codex review.
+By default an imported workflow keeps a separate review. Only the owner can choose **Apply to project workflows** in [agent settings](agent-settings.md). This permits the project's review text to be sent to the implementer as criteria. It can change the effective review path on ungated tasks, including those with a Codex review worker. The stored definition and fingerprint are unchanged. Human gates, combined work, corrections and replays retain a separate review. Benchmark replays always keep Codex.
 
 Use `skills/<id>/SKILL.md` for both roles or `workers/<worker>/skills/<id>/SKILL.md` for one worker. A local skill overrides the shared skill of the same name. Give it frontmatter with `name` matching the directory and a nonempty `description`, followed by the instructions. A stage prompt can also be `{file: stages/layout.md}`. The guidance limit is 16 KiB per role, including shared text, the worker, stage and skills.
 
@@ -159,7 +159,7 @@ shiftkiln factory import
 shiftkiln --json bench plan layout --variant focused --case filters
 ```
 
-Review the base, route, implementer, approval requirement, definition fingerprint and check fingerprint. In **Settings → View factory**, preview a configuration and optionally choose **Only this case**. **Queue this case** creates work that can use your subscriptions immediately if the queue is running.
+Review the base, route, implementer, approval requirement, definition fingerprint and check fingerprint. In **Settings → View factory**, preview a configuration and optionally choose **Only this case**. **Queue replay** creates work that can use your subscriptions immediately if the queue is running.
 
 ```sh
 shiftkiln bench queue layout --variant focused --case filters --run focused-01
@@ -177,6 +177,8 @@ shiftkiln --json bench report --score
 To evaluate a change to the worker guidance, keep the case and checks fixed. After both runs exist, use `shiftkiln bench compare general-01 focused-01` or add `--json`. Pairing uses suite and case IDs, so task numbers and completion order can differ. The comparison rejects different selections, commits, case instructions, check registrations and implementation providers. It permits different workflows and role instructions. Each pair includes both records. The candidate minus baseline change in calls, repairs, check count and elapsed time is `null` until both have verified commits.
 
 ### Reading results
+
+In both report and compare, `owner_clarification` is true when the task has a nonblank owner note stored from a retry. Plain output marks that task ID with `(owner clarification)`. Neither command prints the note. A question alone leaves the flag false. A stored reply can change the agent’s input, but the flag cannot tell you whether the agent used it or whether other help occurred. It does not affect pairing, scores or deltas.
 
 Compare the same case, base and check setup across runs. Include unfinished work. The report retains per-case checks, failed checks, repairs, time spent in steps, provider attempts and token-report coverage after the 256-event Activity window rolls over. Time excludes queue waits and usage probes. A missing token report stays unknown. Counts cannot establish exact subscription savings.
 

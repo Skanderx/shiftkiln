@@ -154,6 +154,56 @@ exit 1
     assert_eq!(held["task"]["revised"], true);
     assert!(held["task"]["note"].as_str().unwrap().contains("exit 75"));
     let calls = f.calls();
+    assert_eq!(f.ok(&["retry", "1"])["phase"], "check");
+    let rerun = f.once();
+    assert_eq!(rerun["task"]["status"], "held");
+    assert_eq!(rerun["task"]["phase"], "implement");
+    assert_eq!(rerun["task"]["tree"], held["task"]["tree"]);
+    assert_eq!(rerun["task"]["verification"]["reviewed"], false);
+    assert!(
+        rerun["task"]["feedback"]
+            .as_str()
+            .unwrap()
+            .contains("exit 1")
+    );
+    assert_eq!(rerun["task"]["attempts"], 2);
+    assert_eq!(f.calls(), format!("{calls}full\n"));
+}
+
+#[test]
+fn a_worker_crash_during_a_check_does_not_buy_a_second_repair() {
+    let f = Fixture::new();
+    host(
+        &f,
+        r#"
+if ! test -f "$here/failed-once"; then touch "$here/failed-once"; exit 1; fi
+if ! test -f "$here/hung"; then
+    touch "$here/hung"
+    n=0
+    while test -f "$here/wait" && test $n -lt 200; do sleep .05; n=$((n + 1)); done
+fi
+exit 1
+"#,
+    );
+    f.set("wait", "1");
+    f.ready("ok");
+    let mut worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    f.until(|| f.bin.join("hung").exists());
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    f.clear_wait();
+    let held = f.once();
+    assert_eq!(held["task"]["status"], "held");
+    assert_eq!(held["task"]["phase"], "check");
+    assert_eq!(held["task"]["revised"], true);
+    let checks = f.ok(&["proof", "1"])["checks"].clone();
+    let last = checks.as_array().unwrap().last().unwrap();
+    assert_eq!(last["result"], "incomplete");
+    let calls = f.calls();
     f.ok(&["retry", "1"]);
     let rerun = f.once();
     assert_eq!(rerun["task"]["status"], "held");
@@ -226,7 +276,7 @@ fn drift_or_missing_receipts_cannot_commit_an_approved_tree() {
 #[test]
 fn v6_already_at_review_does_not_repeat_a_legacy_suite() {
     let f = Fixture::new();
-    f.ready("review_blocked");
+    f.ready("malformed");
     assert_eq!(f.once()["task"]["phase"], "review");
     // Reconstruct the pre-upgrade state after a v6 host checked the same tree.
     f.edit_state(|s| {
@@ -359,6 +409,131 @@ fn explain_respects_gates_and_serial_resources_without_probing_any_account() {
 }
 
 #[test]
+fn explained_wait_uses_saved_windows_until_an_explicit_refresh() {
+    let f = Fixture::new();
+    f.ready("ok");
+    let checked = now() - 86400;
+    let reset = now() + 86400;
+    let windows = json!([
+        {"name":"5h","used":85,"resets_at":reset-3600},
+        {"name":"7d","used":97,"resets_at":reset}
+    ]);
+    f.edit_state(|s| {
+        s["usage"] = json!({"checked_at":checked,"windows":windows});
+        s["usage"]["windows"].as_array_mut().unwrap().extend([
+            json!({"name":"expired","used":100,"resets_at":checked}),
+            json!({"name":"low","used":1,"resets_at":null}),
+        ]);
+    });
+    f.set("week", "3");
+    f.set("used", "90");
+    assert!(f.ok(&["plan"])["tasks"][0].get("explanation").is_none());
+    let plan = f.ok(&["plan", "--explain"]);
+    let info = &plan["tasks"][0]["explanation"];
+    assert_eq!(info["provider"], "codex");
+    assert_eq!(info["reason"], "provider_wait");
+    assert_eq!(info["next_at"], reset);
+    assert_eq!(
+        info["usage_wait"],
+        json!({
+            "source":"saved","checked_at":checked,"limit":85,"windows":windows,
+            "refresh":"shiftkiln usage --provider codex"
+        })
+    );
+    assert!(plan["next_step"].is_null());
+    assert!(f.calls().is_empty());
+
+    f.ok(&["usage", "--provider", "codex"]);
+    let plan = f.ok(&["plan", "--explain"]);
+    let remaining = &plan["tasks"][0]["explanation"]["usage_wait"]["windows"];
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["name"], "5h");
+    assert!(plan["next_step"].is_null());
+
+    f.ok(&["pause"]);
+    f.set("used", "4");
+    f.ok(&["usage", "--provider", "codex"]);
+    let paused = f.ok(&["plan", "--explain"]);
+    assert_eq!(paused["tasks"][0]["explanation"]["reason"], "paused");
+    assert!(paused["next_step"].is_null());
+    f.ok(&["resume"]);
+    assert_eq!(f.ok(&["plan", "--explain"])["next_step"], 1);
+    assert_eq!(f.calls(), "usage\nusage\n");
+}
+
+#[test]
+fn explained_claude_wait_distinguishes_unknown_reset_recheck_and_blocker() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    f.ready("ok");
+    let retry = now() + 3600;
+    f.edit_state(|s| {
+        s["claude"]["usage"] = json!({"windows":[{"name":"7d","used":99,"resets_at":null}]});
+    });
+    let plan = f.ok(&["plan", "--explain"]);
+    let info = &plan["tasks"][0]["explanation"];
+    assert_eq!(info["reason"], "provider_unavailable");
+    assert!(info["next_at"].is_null());
+    assert_eq!(
+        info["usage_wait"],
+        json!({
+            "source":"saved","checked_at":null,"limit":85,
+            "windows":[{"name":"7d","used":99,"resets_at":null}],
+            "refresh":"shiftkiln usage --provider claude"
+        })
+    );
+    f.edit_state(|s| s["claude"]["recheck"] = json!({"at":retry,"count":1}));
+    let plan = f.ok(&["plan", "--explain"]);
+    let info = &plan["tasks"][0]["explanation"];
+    assert_eq!(info["next_at"], retry);
+    assert_eq!(info["usage_wait"], json!({"source":"recheck"}));
+    f.edit_state(|s| s["claude"]["blocker"] = json!("private fixture detail"));
+    let plan = f.ok(&["plan", "--explain"]);
+    assert!(plan["tasks"][0]["explanation"].get("usage_wait").is_none());
+    assert!(!plan.to_string().contains("private fixture detail"));
+    assert!(f.calls().is_empty());
+}
+
+#[test]
+fn only_ready_open_work_defers_an_independent_checkout() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["add", "limited implementation"]);
+    f.ok(&["add", "independent checkout"]);
+    f.ok(&["add", "dependent checkout", "--after", "1"]);
+    f.ok(&["parallel", "on"]);
+    f.edit_state(|s| {
+        s["tasks"][0]["phase"] = json!("check");
+        s["active"] = json!({"id":1,"phase":"check","since":now(),"probing":false});
+        s["tasks"][1]["phase"] = json!("implement");
+        s["tasks"][2]["implementer"] = json!("claude");
+        s["usage"] =
+            json!({"checked_at":now(),"windows":[{"name":"5h","used":100,"resets_at":now()+7200}]});
+    });
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["next_step"], 3);
+    assert_eq!(plan["tasks"][1]["explanation"]["reason"], "provider_wait");
+    assert_eq!(plan["tasks"][2]["explanation"]["reason"], "next");
+    assert_eq!(plan["tasks"][3]["explanation"]["reason"], "dependency");
+
+    f.edit_state(|s| s["usage"] = Value::Null);
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["next_step"], 2);
+    assert_eq!(plan["tasks"][1]["explanation"]["reason"], "next");
+    assert_eq!(
+        plan["tasks"][2]["explanation"]["reason"],
+        "finish_open_work"
+    );
+
+    f.ok(&["pause"]);
+    let paused = f.ok(&["plan", "--explain"]);
+    assert!(paused["next_step"].is_null());
+    assert_eq!(paused["tasks"][0]["explanation"]["reason"], "running");
+    assert_eq!(paused["tasks"][1]["explanation"]["reason"], "paused");
+    assert!(f.calls().is_empty());
+}
+
+#[test]
 fn identical_silent_exit_codes_are_not_evidence_of_the_same_failure() {
     let f = Fixture::new();
     host(&f, "exit 1");
@@ -395,7 +570,6 @@ fn matching_diagnostics_require_a_real_failure_and_include_the_check_identity() 
 fn review_suggestions_can_never_accept_or_change_the_guide() {
     let f = Fixture::new();
     f.ok(&["add", "fixture task", "--step", "Try one press"]);
-    f.set("mode", "ok");
     f.ok(&["resume"]);
     f.once();
     f.edit_state(|s| {

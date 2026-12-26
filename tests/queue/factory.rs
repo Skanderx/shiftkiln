@@ -1,5 +1,16 @@
 use super::*;
 
+/// The owner's own combined commit, with both tasks as parents in order.
+fn join_tasks(f: &Fixture, message: &str) -> String {
+    let (tree, one, two) = (
+        "shiftkiln/task-1^{tree}",
+        "shiftkiln/task-1",
+        "shiftkiln/task-2",
+    );
+    let args = ["commit-tree", tree, "-p", one, "-p", two, "-m", message];
+    git(&f.repo, &args)
+}
+
 #[test]
 fn factory_starter_validates_offline_without_changing_the_queue() {
     let f = Fixture::new();
@@ -16,10 +27,43 @@ fn factory_starter_validates_offline_without_changing_the_queue() {
 }
 
 #[test]
+fn route_checks_the_task_implementer_even_when_the_default_matches() {
+    let f = Fixture::new();
+    f.ok(&["factory", "init", "--repository", "demo/source"]);
+    fs::write(
+        f.repo.join(".shiftkiln/workers/builder/worker.md"),
+        "---\nworkerRole: implement\nharness: {type: claude-code}\n---\nMake small changes.",
+    )
+    .unwrap();
+    f.ok(&["factory", "import"]);
+    let add = [
+        "add",
+        "fixture task",
+        "--route",
+        "default",
+        "--implementer",
+        "claude",
+    ];
+    assert_eq!(f.ok(&add)["implementer"], "claude");
+    assert_eq!(f.ok(&["status"])["implementer"], "codex");
+    f.ok(&["implementer", "claude"]);
+    let queue = f.home.join("queue.json");
+    let before = fs::read(&queue).unwrap();
+    f.bad(&[
+        "add",
+        "other task",
+        "--route",
+        "default",
+        "--implementer",
+        "codex",
+    ]);
+    assert_eq!(fs::read(&queue).unwrap(), before);
+}
+
+#[test]
 fn factory_import_pins_worker_text_and_keeps_local_policy_in_charge() {
     let f = Fixture::new();
     f.set("capture", "1");
-    f.set("mode", "ok");
     let init = f.ok(&["factory", "init", "--repository", "demo/source"]);
     let fingerprint = init["fingerprint"].as_str().unwrap();
     f.bad(&["factory", "import", "--expect", "something-else"]);
@@ -93,10 +137,57 @@ fn workflow(f: &Fixture) {
 }
 
 #[test]
+fn keyed_retry_checks_the_original_route_and_plan_after_import() {
+    let f = Fixture::new();
+    workflow(&f);
+    let request = |route, fingerprint| {
+        f.cmd(&[
+            "add",
+            "fixture task",
+            "--key",
+            "controls",
+            "--step",
+            "Inspect control",
+            "--route",
+            route,
+            "--expect-factory",
+            fingerprint,
+        ])
+        .output()
+        .unwrap()
+    };
+    let original = f.ok(&["factory", "show"]);
+    let fingerprint = original["fingerprint"].as_str().unwrap();
+    // Simulate losing the first response before a new import.
+    assert!(request("ui", fingerprint).status.success());
+    fs::write(
+        f.repo.join(".shiftkiln/stages/interaction.md"),
+        "Changed instructions",
+    )
+    .unwrap();
+    let current = f.ok(&["factory", "import"]);
+    let changed = current["fingerprint"].as_str().unwrap();
+    assert_ne!(changed, fingerprint);
+    let queue = f.home.join("queue.json");
+    let before = fs::read(&queue).unwrap();
+    assert_eq!(parse(request("ui", fingerprint))["id"], 1);
+    for (route, expected, reason) in [
+        ("default", fingerprint, "different task"),
+        ("ui", changed, "Factory changed"),
+    ] {
+        let out = request(route, expected);
+        assert!(!out.status.success());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(error["error"].as_str().unwrap().contains(reason), "{error}");
+        assert_eq!(fs::read(&queue).unwrap(), before);
+    }
+    assert_eq!(f.ok(&["add", "independent fixture task"])["id"], 2);
+}
+
+#[test]
 fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch() {
     let f = Fixture::new();
     workflow(&f);
-    f.set("mode", "ok");
     f.set("capture", "1");
     f.ok(&[
         "add",
@@ -116,7 +207,9 @@ fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch()
         implement.contains("Check hit targets.") && implement.contains("chosen keyboard shortcut")
     );
     assert!(review.contains("smallest window") && !review.contains("chosen keyboard shortcut"));
-    let plan = f.ok(&["plan"]);
+    let plan = f.ok(&["plan", "--explain"]);
+    assert_eq!(plan["tasks"][0]["explanation"]["reason"], "approval");
+    assert_eq!(plan["tasks"][1]["explanation"]["reason"], "next");
     assert_eq!(plan["tasks"][0]["state"], "approval");
     assert_eq!(plan["tasks"][0]["waiting_for"], 1);
     assert_eq!(plan["ready"], serde_json::json!([3]));
@@ -136,7 +229,6 @@ fn factory_route_pins_scoped_skill_and_waits_for_acceptance_only_on_its_branch()
 fn a_confirmed_correction_can_fix_a_gate_and_releases_children_on_the_corrected_commit() {
     let f = Fixture::new();
     workflow(&f);
-    f.set("mode", "ok");
     f.ok(&[
         "add",
         "fixture task",
@@ -179,7 +271,6 @@ fn a_confirmed_correction_can_fix_a_gate_and_releases_children_on_the_corrected_
 #[test]
 fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.ok(&["add", "left fixture task"]);
     f.ok(&["add", "right fixture task"]);
     f.bad(&["add", "invalid", "--after", "2", "--after", "2"]);
@@ -223,19 +314,7 @@ fn independent_parents_need_a_verified_combined_commit_before_any_new_call() {
         .to_owned();
     f.bad(&["integrate", "3", &left]);
     f.bad(&["integrate", "3", "HEAD"]);
-    let joined = git(
-        &f.repo,
-        &[
-            "commit-tree",
-            "shiftkiln/task-1^{tree}",
-            "-p",
-            "shiftkiln/task-1",
-            "-p",
-            "shiftkiln/task-2",
-            "-m",
-            "Tested together",
-        ],
-    );
+    let joined = join_tasks(&f, "Tested together");
     f.ok(&["integrate", "3", &joined]);
     assert_eq!(f.ok(&["plan"])["next_step"], 3);
     assert_eq!(f.calls(), calls);
@@ -267,6 +346,89 @@ fn benchmark_fixture(f: &Fixture) -> String {
     git(&f.repo, &["add", "new-version"]);
     git(&f.repo, &["commit", "-qm", "New version"]);
     sha
+}
+
+#[test]
+fn benchmark_validates_decoded_instructions_before_replay() {
+    let f = Fixture::new();
+    benchmark_fixture(&f);
+    f.ok(&["add", "prior fixture task"]);
+    let active = f.ok(&["factory", "show"]);
+    let queue = f.home.join("queue.json");
+    let before = fs::read(&queue).unwrap();
+    let path = f
+        .repo
+        .join(".shiftkiln/benchmarks/controls/tasks/layout.yaml");
+    let source = fs::read_to_string(&path).unwrap();
+    let prompt = "Restore the behavior";
+    let criteria = "The state survives relaunch.";
+    for field in [prompt, criteria] {
+        fs::write(
+            &path,
+            source.replace(field, r#""private fixture\u0007text""#),
+        )
+        .unwrap();
+        for action in ["validate", "import"] {
+            let out = f.cmd(&["factory", action]).output().unwrap();
+            assert!(!out.status.success());
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tasks/layout.yaml")
+            );
+            for stream in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(stream).contains("private fixture"));
+            }
+            assert_eq!(fs::read(&queue).unwrap(), before);
+            assert_eq!(f.ok(&["factory", "show"]), active);
+        }
+    }
+
+    let valid = source
+        .replace(prompt, r#""Restore\n\tthe behavior""#)
+        .replace(criteria, r#""Relaunch\r\n\tCheck state.""#);
+    fs::write(path, valid).unwrap();
+    f.ok(&["factory", "import"]);
+    let plan = [
+        "bench",
+        "plan",
+        "controls",
+        "--variant",
+        "original",
+        "--case",
+        "layout",
+    ];
+    assert_eq!(f.ok(&plan)["tasks"][0]["case"], "layout");
+    let queued = f.ok(&[
+        "bench",
+        "queue",
+        "controls",
+        "--variant",
+        "original",
+        "--case",
+        "layout",
+        "--run",
+        "multiline",
+    ]);
+    assert_eq!(queued["ids"], serde_json::json!([2]));
+    let task = f.ok(&["show", "2"]);
+    assert_eq!(task["task"]["prompt"], "Restore\n\tthe behavior");
+    assert_eq!(task["task"]["acceptance"], "Relaunch\r\n\tCheck state.");
+
+    // An older import can reach planning without parsing the YAML again.
+    f.edit_state(|state| {
+        let factory = state["factories"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        factory["suites"]["controls"]["cases"][1]["prompt"] = serde_json::json!("old\u{7}case");
+    });
+    f.bad(&plan);
+    assert!(f.calls().is_empty());
 }
 
 #[test]
@@ -305,7 +467,6 @@ fn benchmark_replay_is_deliberate_pinned_idempotent_and_scored_from_evidence() {
     assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 1);
     assert_eq!(f.ok(&["status"])["paused"], true);
     assert!(f.calls().is_empty());
-    f.set("mode", "ok");
     f.set("tokens", "yes");
     f.ok(&["resume"]);
     let result = f.once();
@@ -338,7 +499,6 @@ fn benchmark_replay_is_deliberate_pinned_idempotent_and_scored_from_evidence() {
 fn local_check_gets_the_stable_case_even_after_the_queue_number_changes() {
     let f = Fixture::new();
     benchmark_fixture(&f);
-    f.set("mode", "ok");
     f.ok(&["add", "reserved fixture task"]);
     f.ok(&["cancel", "1"]);
     f.ok(&[
@@ -418,7 +578,6 @@ fn legacy_queue_cannot_upgrade_under_a_live_worker_and_keeps_v5_preferences() {
     f.ok(&["parallel", "on"]);
     f.ok(&["implementer", "claude"]);
     f.ok(&["add", "fixture task", "--step", "Try switching tabs"]);
-    f.set("mode", "ok");
     f.ok(&["resume"]);
     f.once();
     f.ok(&["review", "1", "pass", "1"]);
@@ -516,26 +675,13 @@ fn benchmark_refuses_unavailable_commits_and_provider_mismatches_before_insertin
 #[test]
 fn failed_integration_check_is_held_before_usage_or_model_calls_and_cannot_be_skipped() {
     let f = Fixture::new();
-    f.set("mode", "ok");
     f.ok(&["add", "first fixture task"]);
     f.ok(&["add", "second fixture task"]);
     f.ok(&["add", "child fixture task", "--after", "1", "--after", "2"]);
     f.ok(&["resume"]);
     f.once();
     f.ok(&["run", "--once"]);
-    let joined = git(
-        &f.repo,
-        &[
-            "commit-tree",
-            "shiftkiln/task-1^{tree}",
-            "-p",
-            "shiftkiln/task-1",
-            "-p",
-            "shiftkiln/task-2",
-            "-m",
-            "Combine",
-        ],
-    );
+    let joined = join_tasks(&f, "Combine");
     f.ok(&["integrate", "3", &joined]);
     let before = f.calls();
     f.set("fixture-check", "#!/bin/sh\nexit 1\n");
@@ -588,6 +734,74 @@ fn a_replay_needs_a_new_preview_when_the_registered_check_changes() {
         previous["checks"].as_str().unwrap(),
     ]);
     assert!(store.read().unwrap().tasks.is_empty());
+}
+
+#[test]
+fn benchmark_reports_stored_owner_clarification_without_printing_the_reply() {
+    let f = Fixture::new();
+    benchmark_fixture(&f);
+    for run in ["before", "after"] {
+        f.ok(&[
+            "bench",
+            "queue",
+            "controls",
+            "--variant",
+            "original",
+            "--case",
+            "motion",
+            "--run",
+            run,
+        ]);
+    }
+    f.ok(&["resume"]);
+    f.set("mode", "ok");
+    f.ok(&["run", "--once"]);
+    f.set("mode", "blocked");
+    f.ok(&["run", "--once"]);
+    let compare = ["bench", "compare", "before", "after"];
+    let held = f.ok(&compare);
+    let pair = &held["pairs"][0];
+    assert_eq!(pair["candidate"]["status"], "held");
+    assert_eq!(pair["candidate"]["owner_clarification"], false);
+    assert!(pair["candidate"]["score"]["verified"].is_null());
+    assert!(pair["delta"].is_null());
+
+    let marker = "PRIVATE-ANSWER";
+    f.ok(&["retry", "2", "--note", marker]);
+    f.set("mode", "ok");
+    f.set("capture", "yes");
+    f.ok(&["run", "--once"]);
+    let prompt = fs::read_to_string(f.bin.join("codex-workspace-write.txt")).unwrap();
+    assert!(prompt.contains(marker));
+
+    let path = f.home.join("queue.json");
+    let queue = fs::read(&path).unwrap();
+    let calls = f.calls();
+    let report = ["bench", "report", "--score"];
+    let rows = f.ok(&report);
+    let result = f.ok(&compare);
+    let pair = &result["pairs"][0];
+    assert_eq!(rows["trials"][0], pair["baseline"]);
+    assert_eq!(rows["trials"][1], pair["candidate"]);
+    assert_eq!(pair["baseline"]["owner_clarification"], false);
+    assert_eq!(pair["candidate"]["owner_clarification"], true);
+    assert_eq!(pair["baseline"]["score"]["first_pass"], true);
+    assert_eq!(pair["candidate"]["score"]["first_pass"], false);
+    assert_eq!(pair["candidate"]["score"]["verified"], true);
+    assert!(pair["candidate"]["score"]["accepted"].is_null());
+    assert_eq!(pair["delta"]["model_calls"], 1);
+    assert!(!rows.to_string().contains(marker));
+    assert!(!result.to_string().contains(marker));
+    for args in [&report[..], &compare[..]] {
+        let out = f.plain_cmd().args(args).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("#2 (owner clarification)"));
+        assert_eq!(text.matches("owner clarification").count(), 1);
+        assert!(!text.contains(marker));
+    }
+    assert_eq!(queue, fs::read(path).unwrap());
+    assert_eq!(calls, f.calls());
 }
 
 #[test]
@@ -659,7 +873,6 @@ fn claude_replay_uses_its_pinned_specialist_after_settings_change_and_waits_for_
     f.ok(&["implementer", "claude"]);
     benchmark_fixture(&f);
     f.set("capture", "yes");
-    f.set("mode", "ok");
     f.set("used", "85");
     f.ok(&[
         "bench",
@@ -751,7 +964,6 @@ fn gated_approval_stays_visible_in_main_and_drafts_are_local_importable_cases() 
     let f = Fixture::new();
     workflow(&f);
     let base = git(&f.repo, &["rev-parse", "HEAD"]);
-    f.set("mode", "ok");
     f.ok(&[
         "add",
         "fixture task",

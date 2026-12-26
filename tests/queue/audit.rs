@@ -2,6 +2,10 @@ use super::*;
 use serde_json::json;
 
 fn audit(f: &Fixture) -> Vec<Value> {
+    audit_outputs(f).0
+}
+
+fn audit_outputs(f: &Fixture) -> (Vec<Value>, String) {
     let path = f.home.join("queue.json");
     let before = fs::read(&path).unwrap();
     let calls = f.calls();
@@ -18,6 +22,9 @@ fn audit(f: &Fixture) -> Vec<Value> {
     for output in [&text, &report.to_string()] {
         for private in [
             "PRIVATE",
+            "prompt-canary",
+            "log-canary",
+            "question-canary",
             f.repo.to_str().unwrap(),
             f.home.to_str().unwrap(),
             "retry",
@@ -37,7 +44,7 @@ fn audit(f: &Fixture) -> Vec<Value> {
             assert!(text.contains(&format!("#{id}")));
         }
     }
-    rows.clone()
+    (rows.clone(), text)
 }
 
 #[test]
@@ -59,6 +66,83 @@ fn audit_explains_holds_and_dependencies_without_disclosing_contents() {
     assert!(rows.iter().all(|r| r["class"] == "wait"));
     f.edit_state(|s| s["tasks"][0]["status"] = "done".into());
     assert_eq!(audit(&f)[0]["reason"], "done_without_commit");
+}
+
+#[test]
+fn audit_distinguishes_pending_join_from_missing_parent_commit() {
+    let f = Fixture::new();
+    f.ok(&["factory", "init", "--repository", "demo/source"]);
+    f.ok(&["factory", "import"]);
+    f.ok(&["add", "left", "--prompt", "prompt-canary"]);
+    f.ok(&["add", "right"]);
+    f.ok(&["add", "join", "--after", "1", "--after", "2"]);
+    f.ok(&["pause"]);
+    let log = f.home.join("checks/1/1-check.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "log-canary").unwrap();
+    let left = "a".repeat(40);
+    let right = "b".repeat(40);
+    f.edit_state(|s| {
+        for (i, sha) in [&left, &right].into_iter().enumerate() {
+            let parent = &mut s["tasks"][i];
+            parent["attempts"] = 1.into();
+            parent["phase"] = "commit".into();
+            parent["status"] = "done".into();
+            parent["commit"] = json!(sha);
+        }
+        s["tasks"][0]["factory"]["route"]["gate"] = "Try the change".into();
+        s["tasks"][0]["previous_question"] = "question-canary".into();
+    });
+    let check_wait = |reason: &str, related: Value, line: &str| {
+        let (rows, text) = audit_outputs(&f);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["class"], "wait");
+        assert_eq!(rows[0]["task"], 3);
+        assert_eq!(rows[0]["reason"], reason);
+        assert_eq!(rows[0]["related"], related);
+        assert_eq!(
+            text.trim(),
+            format!("{line} · No further inspection needed")
+        );
+    };
+    check_wait(
+        "approval",
+        json!(1),
+        "wait · approval · #3 Prepare · related #1 Commit",
+    );
+    f.edit_state(|s| s["tasks"][0]["human"]["accepted_at"] = 1.into());
+    check_wait(
+        "integration",
+        json!(3),
+        "wait · integration · #3 Prepare · related #3 Prepare",
+    );
+    f.edit_state(|s| {
+        s["tasks"][2]["source_commit"] = "c".repeat(40).into();
+        s["tasks"][2]["integrated_commits"] = json!([left, right]);
+    });
+    check_wait("paused", Value::Null, "wait · paused · #3 Prepare");
+
+    f.edit_state(|s| s["tasks"][0]["commit"] = Value::Null);
+    let (rows, text) = audit_outputs(&f);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["class"], "anomaly");
+    assert_eq!(rows[0]["reason"], "done_without_commit");
+    assert_eq!(rows[0]["task"], 1);
+    let hint = "Ask the owner to verify the finished task’s commit";
+    assert_eq!(rows[0]["next"], hint);
+    assert_eq!(rows[1]["class"], "wait");
+    assert_eq!(rows[1]["task"], 3);
+    assert_eq!(rows[1]["reason"], "dependency");
+    assert_eq!(rows[1]["related"], 1);
+    assert_eq!(
+        text.trim(),
+        format!(
+            "anomaly · done_without_commit · #1 Commit · {hint}\n\
+        wait · dependency · #3 Prepare · related #1 Commit · No further inspection needed"
+        )
+    );
+    assert_eq!(audit_outputs(&f), (rows, text));
+    assert_eq!(fs::read_to_string(log).unwrap(), "log-canary");
 }
 
 fn claims(f: &Fixture, first: &str, second: &str) {
@@ -103,6 +187,9 @@ fn audit_separates_recovery_drain_and_exclusive_resources() {
     let rows = audit(&f);
     assert!(rows[..2].iter().all(|r| r["reason"] == "draining"));
     assert_eq!(rows[2]["reason"], "paused");
+    claims(&f, "prepare", "implement");
+    let rows = audit(&f);
+    assert!(rows[..2].iter().all(|r| r["reason"] == "draining"));
     for (a, b, reason) in [
         ("check", "quick_check", "check_conflict"),
         ("prepare", "commit", "git_conflict"),

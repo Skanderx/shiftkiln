@@ -322,10 +322,7 @@ impl Store {
                     );
                     let note = note.trim();
                     ensure!(
-                        (1..=4096).contains(&note.len())
-                            && note
-                                .chars()
-                                .all(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')),
+                        crate::store::plain_text(note, 4096),
                         "Describe what happened in 1–4096 bytes"
                     );
                     human.passed.remove(&step);

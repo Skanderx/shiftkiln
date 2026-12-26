@@ -1,5 +1,4 @@
-//! The workshop is a full-colour, local vector scene. Render it just once at
-//! twice its largest layout size. The small status plates remain tintable.
+//! Local kiln mark and usage indicators.
 use super::*;
 use gpui::{Div, RenderImage, SvgRenderer, img, svg};
 use std::sync::LazyLock;
@@ -10,6 +9,7 @@ fn raster(bytes: &[u8], scale: f32) -> Option<Arc<RenderImage>> {
         .ok()
 }
 
+#[cfg(test)]
 static WORKSHOP: LazyLock<Option<Arc<RenderImage>>> =
     LazyLock::new(|| raster(include_bytes!("../../assets/kiln-blocks.svg"), 1.));
 static MARK: LazyLock<Option<Arc<RenderImage>>> =
@@ -21,36 +21,6 @@ pub(super) fn mark(size: f32) -> Div {
         .flex_none()
         .when_some(MARK.as_ref(), |s, image| {
             s.child(img(image.clone()).size_full())
-        })
-}
-
-pub(super) fn workshop(width: f32, mode: Mode) -> Div {
-    let height = width * 0.56;
-    let lit = matches!(mode, Mode::Running | Mode::Pausing);
-    let resting = matches!(mode, Mode::Scheduled | Mode::Limited | Mode::Offline);
-    div()
-        .relative()
-        .flex_none()
-        .w(px(width))
-        .h(px(height))
-        .when_some(WORKSHOP.as_ref(), |s, scene| {
-            s.child(img(scene.clone()).w_full().h_full())
-        })
-        .when(lit || resting, |s| {
-            let (data, ink) = if lit {
-                (include_str!("../../assets/kiln-light.svg"), ACCENT)
-            } else {
-                (include_str!("../../assets/kiln-moon.svg"), MIST)
-            };
-            s.child(
-                div().absolute().inset_0().child(
-                    svg()
-                        .data(data.as_bytes())
-                        .w(px(width))
-                        .h(px(height))
-                        .text_color(rgb(ink)),
-                ),
-            )
         })
 }
 

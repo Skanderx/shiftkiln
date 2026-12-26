@@ -96,20 +96,27 @@ fn token_counts(usage: &Value) -> Option<Tokens> {
 }
 
 pub(crate) fn implement(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, "sonnet", FILE_TOOLS)
+    run(dir, turn, "sonnet", FILE_TOOLS, false)
+}
+
+pub(crate) fn review(dir: &Path, turn: Turn) -> Result<Response> {
+    run(dir, turn, "sonnet", "Read,Glob,Grep", true)
 }
 
 pub(crate) fn research(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, "haiku", "Read,Glob,Grep")
+    run(dir, turn, "haiku", "Read,Glob,Grep", false)
 }
 
 pub(crate) fn foreman(dir: &Path, turn: Turn) -> Result<Response> {
-    run(dir, turn, "haiku", "")
+    run(dir, turn, "haiku", "", false)
 }
 
-fn run(dir: &Path, turn: Turn, model: &str, tools: &str) -> Result<Response> {
+fn run(dir: &Path, turn: Turn, model: &str, tools: &str, review: bool) -> Result<Response> {
     let mut cmd = print_command(tools)?;
     cmd.current_dir(dir).args(["--model", model]);
+    if review {
+        cmd.args(["--json-schema", crate::provider::REVIEW_SCHEMA]);
+    }
     if !tools.is_empty() {
         cmd.args(["--allowedTools", tools]);
     }
@@ -139,17 +146,26 @@ fn run(dir: &Path, turn: Turn, model: &str, tools: &str) -> Result<Response> {
         denials.is_empty(),
         "Claude Code denied a tool request. Inspect the worktree and keep edits within the allowed file tools."
     );
+    // With --json-schema Claude can finish by calling its structured output
+    // tool. Only a review uses that tool. Reply::review validates the verdict.
+    let completed = data["stop_reason"] == "end_turn"
+        || (review && data["stop_reason"] == "tool_use" && data["structured_output"].is_object());
     ensure!(
         ok && data["subtype"] == "success"
             && data["is_error"] == false
             && data["api_error_status"].is_null()
-            && data["stop_reason"] == "end_turn"
+            && completed
             && data["num_turns"].as_u64().is_some_and(|n| n > 0)
-            && (1..=32_768).contains(&summary.len()),
+            && (review || (1..=32_768).contains(&summary.len())),
         "Claude Code did not finish the session. Inspect the worktree before retrying."
     );
     Ok(Response {
-        reply: Reply::implementation(summary.to_owned()),
+        reply: if review {
+            // Never fall back to free text, even if it looks like an approval.
+            Reply::review(&data["structured_output"].to_string(), Provider::Claude)?
+        } else {
+            Reply::implementation(summary.to_owned())
+        },
         tokens,
     })
 }

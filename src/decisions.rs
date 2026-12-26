@@ -138,8 +138,12 @@ impl Task {
 
     /// Prepare reserves Git, but opening a third draft for a busy provider
     /// would not make forward progress.
-    pub(crate) fn conflict(&self, other: &Task) -> Option<&'static str> {
-        if self.provider().is_some() && self.provider() == other.required_provider() {
+    pub(crate) fn conflict(
+        &self,
+        other: &Task,
+        required: Option<Provider>,
+    ) -> Option<&'static str> {
+        if self.provider().is_some() && self.provider() == required {
             Some("provider_busy")
         } else if self.resource() == other.resource() {
             match self.resource() {
@@ -154,7 +158,21 @@ impl Task {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum UsageWait {
+    Recheck,
+    Saved {
+        checked_at: Option<i64>,
+        limit: u8,
+        windows: Vec<crate::Meter>,
+        refresh: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
 pub struct StepPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_wait: Option<UsageWait>,
     pub reason: &'static str,
     pub related: Option<u64>,
     pub first_blocker: Option<u64>,
@@ -224,11 +242,12 @@ impl State {
 
     pub fn explain(&self, t: &Task, at: i64, graph: &WaitGraph) -> StepPlan {
         let mut info = StepPlan {
+            usage_wait: None,
             reason: "queued",
             related: None,
             first_blocker: None,
             resource: t.resource(),
-            provider: t.required_provider(),
+            provider: self.required_provider(t, at),
             next_at: None,
             downstream: graph.downstream(t.id),
         };
@@ -264,7 +283,25 @@ impl State {
             info.next_at = Some(open);
             "scheduled"
         } else if let Some(provider) = self.waiting_on(t, at) {
-            match self.quota(provider).gate(at) {
+            let quota = self.quota(provider);
+            let (gate, reading) = quota.gate_with_usage(at);
+            if let Some(usage) = reading {
+                let windows: Vec<_> = usage.limiting_windows(quota.limit, at).cloned().collect();
+                if !windows.is_empty() && usage.windows.iter().all(|m| m.used <= 100) {
+                    info.usage_wait = Some(UsageWait::Saved {
+                        checked_at: (usage.checked_at > 0).then_some(usage.checked_at),
+                        limit: quota.limit,
+                        windows,
+                        refresh: format!(
+                            "shiftkiln usage --provider {}",
+                            provider.label().to_ascii_lowercase()
+                        ),
+                    });
+                }
+            } else if matches!(gate, Gate::Wait(..)) {
+                info.usage_wait = Some(UsageWait::Recheck);
+            }
+            match gate {
                 Gate::Wait(until, _) => {
                     info.next_at = Some(until);
                     "provider_wait"
@@ -276,18 +313,14 @@ impl State {
         } else if let Some(active) = self.active.as_ref() {
             if !self.parallel || self.second.is_some() {
                 "slots_full"
-            } else if let Some(reason) = self.task(active.id).ok().and_then(|busy| busy.conflict(t))
+            } else if let Some(reason) = self
+                .task(active.id)
+                .ok()
+                .and_then(|busy| busy.conflict(t, info.provider))
             {
                 info.related = Some(active.id);
                 reason
-            } else if t.phase == Phase::Prepare
-                && self.tasks.iter().any(|other| {
-                    other.id != active.id
-                        && other.phase != Phase::Prepare
-                        && self.eligible(other)
-                        && self.waiting_on(other, at).is_none()
-                })
-            {
+            } else if t.phase == Phase::Prepare && self.ready_prepared(at).next().is_some() {
                 "finish_open_work"
             } else {
                 "queue_order"

@@ -99,6 +99,36 @@ if args[args.index('--model') + 1] == 'haiku':
     send({'type':'result','subtype':'success','num_turns':1,'is_error':False,
           'modelUsage':{},'stop_reason':'end_turn','permission_denials':[],
           'result':"Look in README for the green row" + "a" * 3000 + "end-of-long-report"})
+if tools == "Read,Glob,Grep":
+    note("claude-review")
+    assert args[args.index('--model')+1] == 'sonnet'
+    assert args[args.index('--allowedTools')+1] == tools
+    prompt = sys.stdin.read()
+    assert 'fixture task' in prompt and 'fixture task' not in ' '.join(args)
+    assert "diff --git a/example.txt b/example.txt" in prompt and "+green" in prompt
+    assert "private-check-marker" not in prompt
+    assert "verdict" in prompt and "approve" in prompt
+    schema = json.loads(args[args.index('--json-schema')+1])
+    assert set(schema['required']) == {'verdict', 'summary'}
+    reply = '{"verdict":"approve","summary":"Checked the green row."}'
+    if mode == "review_findings":
+        reply = '{"verdict":"revise","summary":"Missing second row."}'
+    if mode == "review_question":
+        reply = json.dumps({"verdict":"blocked","summary":"QUESTION: A or B?\nPrefer B.\n```html\n<h1>Choices</h1>\n```"})
+    if mode == "review_drift":
+        Path("example.txt").write_text("unexpected")
+    from_tool = mode.startswith("review_tool") or mode in ("review_question", "review_findings")
+    stop = "tool_use" if from_tool else "end_turn"
+    if mode == "review_truncated":
+        stop = "max_tokens"
+    verdict = None if mode in ("bad_review", "review_tool_missing") else json.loads(reply)
+    if mode == "review_tool_invalid":
+        verdict = {"verdict":"approve", "summary":""}
+    send({'type':'result','subtype':'success','num_turns':2,'is_error':False,
+          'modelUsage':{},'stop_reason':stop,
+          'permission_denials':['Read'] if mode == 'review_tool_denied' else [],
+          'result':'Looks good!', 'structured_output':verdict},
+         1 if mode == 'review_tool_exit' else 0)
 note('claude-implement')
 allowed = {"Read", "Glob", "Grep", "Edit", "Write"}
 assert set(tools.split(',')) == allowed
@@ -148,6 +178,7 @@ replies = {
     'blocked': 'BLOCKED\nNeed the target platform.',
     'host_check': "BLOCKED\nI couldn't verify the change because I can't run commands.\n\n"
                   "**Changes**\n- Adjusted " + 'the \x60widget\x60. ' * 220 + "\n  - **Check** the last item.",
+    'design': 'BLOCKED\nQUESTION: A or B?\nPrefer B.\n```html\n<h1>Choices</h1>\n```',
     'decision': 'BLOCKED\nQUESTION: **Which theme** should ship?\n\n- Light\n- Dark',
     'tool_error': 'BLOCKED\nTECHNICAL: The input folder is read-only.',
     'host_request': 'BLOCKED\nCHECKS: Check that the preview has the correct angle.',
@@ -158,7 +189,8 @@ if "SELF_REVIEW:" in prompt and mode != 'missing_review' and not answer.startswi
     answer = 'SELF_REVIEW: Re-read the example and checked the green row.\n' + answer
 send({'type':'result', 'subtype':'success','num_turns':2,'is_error':False,
       'modelUsage':usage,
-      'stop_reason':'max_tokens' if mode == 'incomplete' else 'end_turn',
+      'stop_reason':{'incomplete':'max_tokens','tool_use':'tool_use'}.get(mode, 'end_turn'),
+      'structured_output':{'verdict':'approve','summary':'Wrong role.'} if mode == 'tool_use' else None,
       'permission_denials':(['private-denial'] if mode == 'denied' else
                             None if mode == 'missing_report' else []),
       'result':answer})

@@ -105,7 +105,7 @@ impl Panel {
             }
         } else {
             for (index, record) in v.recent.iter().enumerate().rev().take(3) {
-                let result = record.summary();
+                let result = record.summary().replace(" · ", "  ");
                 panel = panel.child(
                     row()
                         .flex_wrap()
@@ -136,15 +136,16 @@ impl Panel {
                 ));
             }
             if v.reviewed && v.full_ms.is_none() {
-                panel = panel.child(small(
-                    "Codex approved this diff. Full verification is still pending.",
-                ));
+                panel = panel.child(small(format!(
+                    "{} approved this diff. Full verification is still pending.",
+                    t.reviewer().unwrap_or(crate::REVIEWER).label()
+                )));
             }
             if let (Some(implementation), Some(quick)) = (v.implementation_ms, v.quick_ms)
                 && quick > implementation
             {
                 let times = format!(
-                    "Quick check {:.1}s · implementation {:.1}s. Consider moving slower work into the full check.",
+                    "The quick check took {:.1}s and implementation took {:.1}s. Consider moving slower work to the full check.",
                     quick as f64 / 1000.,
                     implementation as f64 / 1000.
                 );

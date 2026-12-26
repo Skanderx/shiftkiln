@@ -1,10 +1,30 @@
 # Queue tasks from an agent
 
-Use the installed `shiftkiln` executable. It reads and writes the same queue as the desktop app. There is no daemon, port, MCP setup or agent session needed to submit or inspect a task.
+## First run offline
 
-The owner registers each trusted repository, its checks and optional Try command, chooses the implementer and usage limits, and starts the worker. Planning tools include `audit`, `status`, `plan`, `list`, `show`, `stats` and `add`. For project requirements, allow the read commands below as needed. A simple allowlist in the calling tool can enforce this. An existing queue can be inspected with read-only filesystem access. Submitting work needs write access to the queue and read access to the source checkout. A full shell under the same user account has the user's permissions.
+With Rust 1.100+, Git 2.36+ and locked dependencies cached, run the [queue example](../tests/queue.rs) from the checkout.
 
-Leave `try` and all review decisions to the human owner. Launch commands can execute project code. A private correction draft may contain information the owner has not agreed to send. Do not call `review ID preview` or confirm a draft from a planning agent.
+```sh
+cargo test --offline --locked --test queue offline_first_submission -- --exact
+```
+
+Expect one passing test. Cargo builds the CLI. The fixture sets temporary `HOME` and `SHIFTKILN_HOME`, registers a temporary Git repository and leaves the worker stopped. No Shiftkiln installation or provider login is needed.
+
+The test reads `--json plan` without changing the empty queue. It checks `--json status` for the fixture defaults, then submits these arguments through the built binary.
+
+```text
+--json add 'Restore keyboard focus after search' --key search/focus
+  --expect-factory '' --expect-implementer codex
+  --expect-review independent --expect-research off
+```
+
+An identical retry returns ID 1. With a fresh key, a stale factory fingerprint or an unexpected implementer must fail with a JSON error and leave the queue unchanged. The final plan shows only ID 1 ready on the committed HEAD, even with an uncommitted edit.
+
+## Working with an owner’s queue
+
+The installed CLI shares the desktop queue. With permission, [plan first](#plan-independent-work-first), check [local requirements](#recover-the-project-requirements) and [inspect the workflow](#choose-an-existing-workflow). Allowlist only needed reads. A shell has the user's permissions.
+
+`add` writes to the queue and a running worker may dispatch immediately. Obtain explicit owner authorization before submitting. The owner registers repositories and checks, chooses providers, controls worker settings and limits, and authorizes subscription use including replays. Leave workflow activation, combined commit selection, Try and human acceptance to the owner. Try can run project code. Never preview or confirm a private review draft as a planning agent.
 
 ## Recover the project requirements
 
@@ -23,6 +43,24 @@ To include a selected spec in a task, pass `--spec ID` to `add` for each current
 ## Act as the foreground assistant
 
 Use `shiftkiln --json foreman` for a short local update while the worker runs. Add a task ID to focus on its wait, check receipts and reviewer. The brief leaves out titles, task text, paths and local output. It never starts a model. See [agent settings](agent-settings.md) for optional questions. Leave `--ask`, preference changes and extra research calls to the owner unless they request them.
+
+## Ask for a design decision
+
+Use `BLOCKED` on the first line and `QUESTION:` on the next. A reviewer puts the question and supporting material in the summary of a `blocked` verdict. Give a plain-text recommendation and the tradeoff. Include one fenced `html` block under 12,000 characters. For a large redesign, compare about three genuinely different arrangements and wait for the owner. Ordinary questions need only text.
+
+````text
+BLOCKED
+QUESTION: Should the task list stay visible?
+I recommend A for switching tasks quickly. B gives the editor more space.
+
+```html
+<style>section{display:flex;gap:1em}aside{background:#eee;padding:1em}</style>
+<section><aside>A. Task list</aside><article>Revision and checks</article></section>
+<details><summary>B. Full editor</summary><article>Revision and checks</article></details>
+```
+````
+
+For an existing document, use `PREVIEW: docs/interface-options/index.html` or a standalone Markdown link to a relative HTML file in the task worktree. Use ordinary path components made of letters, digits, underscores, dots and hyphens. Hidden components, symlinks and parent traversal are rejected. The viewer accepts a document up to 256 KiB and embeds up to 2 MiB of regular sibling images. Use CSS, local fragment links, radio buttons and details. Scripts, file inputs and outbound navigation are disabled. A preview cannot send an answer or change a task. Inline HTML stays in the local question, outside subsequent prompts.
 
 ## Review an unexplained stop with Codex
 
@@ -53,26 +91,36 @@ Start with `shiftkiln --json plan`. Look for two useful changes that can each pa
 - A shared base does not guarantee a clean integration. Record where the branches need to come together. Shiftkiln never merges siblings. Test the combined result before relying on both changes downstream.
 - If one task modifies a parser and another uses its new output, keep the dependency. An unrelated fix to keyboard navigation can proceed independently.
 
-For example, submit two independent fixes and inspect the plan.
+Use `shiftkiln --json plan --explain` to trace the first unresolved prerequisite and see the occupied Git, check and provider slots. `downstream` counts each dependent once across all unfinished branches. An answer may leave other prerequisites, usage gates or scheduling constraints. `next_step` applies the actual dispatcher policy. A free slot does not imply a worker is online. `probe_before_call` means a new reading is required.
 
-```sh
-shiftkiln --json add 'Restore keyboard focus after search' --key search/focus
-shiftkiln --json add 'Reject empty export filenames' --key export/empty
-shiftkiln --json plan
+Planning reads the saved queue without contacting providers. For example, a task’s `explanation` might include these fields after a weekly reading reached the limit.
+
+```json
+{
+  "reason": "provider_wait",
+  "provider": "codex",
+  "next_at": 1800086400,
+  "usage_wait": {
+    "source": "saved",
+    "checked_at": 1800000000,
+    "limit": 85,
+    "windows": [{"name": "7d", "used": 97, "resets_at": 1800086400}],
+    "refresh": "shiftkiln usage --provider codex"
+  }
+}
 ```
 
-Use `shiftkiln --json plan --explain` to trace the first unresolved prerequisite and see the occupied Git, check and provider slots. `downstream` counts each dependent once across all unfinished branches. An answer may leave other prerequisites, usage gates or scheduling constraints. `next_step` applies the actual dispatcher policy. A free slot does not imply a worker is online. `probe_before_call` means a new reading is required.
+Codex reported 97% at `checked_at` (Unix seconds). It may have reset early. `next_at` is the next check hint. Only an authorized explicit refresh contacts that provider now. For Claude the command is `shiftkiln usage --provider claude`. A refresh leaves a manual pause and any windows still at or above the limit in effect.
+
+`windows` lists all limiting windows whose resets have yet to pass or are unknown. A missing observation time appears as `null`. An unknown reset gives `provider_unavailable` with a null `next_at`. During a pending recheck, `usage_wait` contains only `{"source":"recheck"}` and `next_at` gives the recheck time. Other causes such as a pause or a provider blocker omit `usage_wait`.
 
 The owner can enable **Settings → Independent tasks → Up to two** or run `shiftkiln parallel on`. One worker may then overlap implementation with checks or with a different provider’s session. It runs at most one call per provider, one check and one Git operation at a time. A planning agent should leave limits, pause, schedule and parallelism under owner control.
 
 ## Choose an existing workflow
 
-Look up the project in `shiftkiln --json status` under `factories`, or run `shiftkiln --json factory show --repo "$PWD"`. If the owner has enabled a workflow, use an appropriate route and pin the inspected fingerprint. For a project without a factory, omit `--route` and use `--expect-factory ''` to reject unexpected activation.
+Look up the project in `shiftkiln --json status` under `factories`, or run `shiftkiln --json factory show --repo "$PWD"`. For a project without a factory, omit `--route` and use `--expect-factory ''` to reject unexpected activation.
 
-```sh
-shiftkiln --json add 'Keep the controls reachable' --key compact-controls \
-  --repo "$PWD" --route design --expect-factory "$fingerprint"
-```
+For an active [factory](open-factory.md), pass both `--route NAME` and `--expect-factory FINGERPRINT` from the inspected workflow.
 
 Read `dependencies` for the complete ordered list. `after` contains its first ID for older callers. Use `--after 7 --after 8` if both commits are necessary. A plan can say `waiting` for a parent, `approval` for an owner's decision, or `integration` for an owner-supplied commit containing all prerequisites. `waiting_for` can identify a later correction to the original parent. The `integration` phase is a full local check of the combined base. It cannot be skipped with a retry note.
 
@@ -80,32 +128,26 @@ Use `bench plan`, `bench report` and `bench compare BASELINE CANDIDATE` to inspe
 
 ## Submit once
 
-Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex always receives independent reviews. A same-session task uses its implementer for both roles.
+Read `status` first. The `implementer` field gives the current default. When the owner expects a particular provider, use `--expect-implementer claude` or `--expect-implementer codex` with `add`. This guard checks the recipient under the queue lock. It never changes the default. A mismatch fails without creating a task. A repeated key checks the original task’s pinned implementer. Codex is the primary independent reviewer. Read `claude_review_fallback` in `status` or `agents` for the owner’s live permission to use Claude during confirmed Codex usage waits. Only change this preference at the owner’s request. A same-session task uses its implementer for both roles.
+
+With explicit owner authorization, use `add --implementer codex|claude` for one task. The choice must satisfy the route and any `--expect-implementer` assertion. It stays with the task on retry and must match the original implementer on key reuse. Other drafts keep their defaults. For example, in a project without a workflow, the owner can authorize Codex for one fix while keeping Claude as the default.
+
+```sh
+shiftkiln --json add 'Fix empty search results' --repo "$PWD" --key search/empty-v1 \
+  --expect-factory '' --implementer codex --accept 'An empty search shows the full list.'
+```
 
 Read `agents` for future defaults. On `add`, pin the effective policy with `--expect-review independent|same-session|by-risk` and the scan choice with `--expect-research on|off`. They apply to the original plan on key reuse. An explicit `--research on|off` overrides only this submission. Never set a preference to get past a mismatch. Gated and combined work, corrections, replays and workflows without owner consent keep independent review.
 
+The fallback setting applies to queued and new independent reviews. `show` and `plan --explain` report the selected provider for the next review. `proof` and the task’s `verification.reviewer` identify the independent reviewer after approval. Use `independently_approved` to distinguish an actual approval from an assignment. [Review fallback](agent-settings.md#review-fallback) lists the exceptions.
+
 Starting with queue v8, task summaries expose `agents`, effective `review_mode`, and `review_path` after routing. `reviewer` is nullable while the worker awaits a risk decision. Read `proof ID` for `self_reviewed`, `independently_approved`, and the optional local `risk` reason. Self-review is bundled into the implementation call. It never asserts a fresh independent verdict.
 
-```sh
-shiftkiln --json status
-shiftkiln --json add 'Preserve filters after reopening search' \
-  --accept 'Reopening restores filters. Clear removes them. Both paths have regression tests.' \
-  --step 'Reopen search → the previous filters are visible.' \
-  --step 'Choose Clear → no filters remain.' \
-  --repo "$PWD" --key search/reopen-v1 --prompt - <<'TASK'
-Users lose their place when moving between search and the library.
-TASK
-```
+In the [offline example](#first-run-offline), preserve the empty string argument. Omitting `--expect-factory` disables the guard. Pass longer instructions with `--prompt -` on stdin, success criteria with `--accept` and human observations with repeated `--step`.
 
-Run from the registered project or replace `"$PWD"` with its path. Pass untrusted text through stdin or an argument array. Use a stable key for each unit of work. The same project, key, title, instructions, acceptance criteria, steps, guide source, route, ordered spec IDs and ordered prerequisites return the original ID, even after completion. Reusing a key with different content is an error. A new key creates a new task.
+Run from the registered project or pass `--repo` with its path. Pass untrusted text through stdin or an argument array. Use a stable key for each unit of work. The same project, key, title, instructions, acceptance criteria, steps, guide source, route, ordered spec IDs and ordered prerequisites return the original ID, even after completion. Reusing a key with different content is an error. A new key creates a new task.
 
-If the previous command returned ID 7, use it to queue a follow-up.
-
-```sh
-shiftkiln --json add 'Expose the saved filter count to screen readers' \
-  --after 7 --key search/accessibility-v1
-shiftkiln --json show 7
-```
+For a follow-up requiring task 7, inspect `shiftkiln --json show 7` and use a new key with `--after 7` and the same submission safeguards.
 
 Independent tasks pin the repository's committed HEAD when queued. A dependent task inherits its parent’s project and starts from its approved commit. A held prerequisite leaves dependent work queued. Unrelated work can continue. A cancelled task cannot be a dependency. A task with pending dependents can only be cancelled after those dependents are cancelled.
 
@@ -122,7 +164,7 @@ Task summaries, `show ID`, `proof ID` and the tasks in `plan` expose a display `
 | Command | Result |
 | --- | --- |
 | `audit` | Redacted `findings` array. Each item has `class`, `reason`, nullable `task` and `phase`, nullable `related` and `related_phase`, and a fixed `next` inspection hint. |
-| `plan --explain` | Adds `capacity` and per-task `explanation` with `reason`, `resource`, `provider`, `related`, `first_blocker`, `next_at` and `downstream`. |
+| `plan --explain` | Adds `capacity` and per-task `explanation` with `reason`, `resource`, `provider`, `related`, `first_blocker`, `next_at`, `downstream` and optional `usage_wait`. |
 | `inbox [--all]` | Cross-project `items` ordered by downstream count and age. `later` counts optional reviews already in local main or set aside. Use `--all` to include them. |
 | `proof ID` | Tree, commit, recorded checks, local folders, approval, Try guide and missing evidence. Does not open attachments. |
 | `bench draft ID` | Owner action. Writes a new private case directory. It leaves the workflow and queue unchanged. |
@@ -141,7 +183,7 @@ Since v5, `status.parallel` is off by default. `status.running` contains all act
 
 Starting in version 3, `active.deadline_at` is a Unix timestamp for a model session. A probe or local step has no model deadline. A blocker can be a technical report. Use `needs_input` on `list` and `show ID` to decide whether to ask for an answer. Inspect `show ID` for `task.blocker.provider` and `task.blocker.reason`. The count in `status.needs_input` is a subset of `held`. These are task questions, separate from a provider’s usage blocker.
 
-When `needs_input` is true, ask the owner for the missing decision. With their answer, `shiftkiln retry ID --note '…'` sends the question and answer to a fresh implementation, then checks and review. A note replaces the previous clarification. Without a note, the same phase runs again. Never loop on an unanswered question.
+When `needs_input` is true, ask the owner for the missing decision. With their answer, `shiftkiln retry ID --note '…'` sends the question and answer to a fresh implementation, then checks and review. A note replaces the previous clarification. A missing or whitespace-only answer leaves the question held. For technical stops, a blank retry repeats the held phase.
 
 When `can_check_edits` is true, Claude stopped to request host verification. The owner can choose **Check existing edits** or run `shiftkiln retry ID --checks`. This snapshots the edits and queues the first registered check. Empty edits, a changed base and an unchanged failed revision are rejected. This option is mutually exclusive with `--note`. The normal checks, quota policy, independent review and commit verification still apply. Planning agents should leave this action to the owner because checks can run project code.
 

@@ -83,13 +83,12 @@ fn claim(state: &State, active: &Active, online: bool, at: i64) -> Finding {
 // Only simultaneous exclusive resources are evidence. Settings may have
 // changed after admission, and Prepare reserves Git, not a model session.
 fn conflict(a: &Task, b: &Task) -> Option<&'static str> {
-    use Phase::*;
-    match (a.phase, b.phase) {
-        (Check | QuickCheck | Integration, Check | QuickCheck | Integration) => {
-            Some("check_conflict")
+    match (a.resource(), b.resource()) {
+        ("check", "check") => Some("check_conflict"),
+        ("git", "git") => Some("git_conflict"),
+        ("provider", "provider") if a.provider().is_some() && a.provider() == b.provider() => {
+            Some("provider_conflict")
         }
-        (Prepare | Commit, Prepare | Commit) => Some("git_conflict"),
-        _ if a.provider().is_some() && a.provider() == b.provider() => Some("provider_conflict"),
         _ => None,
     }
 }
@@ -118,7 +117,11 @@ fn inspect(state: &State, online: bool, at: i64) -> Vec<Finding> {
         .is_some_and(|s| s.next_open(at).is_some());
     for task in &state.tasks {
         let finding = match task.status {
-            Status::Done if task.finished_commit().is_err() => anomaly("done_without_commit"),
+            Status::Done if task.finished_commit().is_err() => Finding::new(
+                "anomaly",
+                "done_without_commit",
+                "Ask the owner to verify the finished task’s commit",
+            ),
             Status::Done | Status::Cancelled => continue,
             _ if state.is_active(task.id) => continue,
             Status::Held if task.needs_input() => wait("needs_input"),

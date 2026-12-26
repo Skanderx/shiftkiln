@@ -10,11 +10,13 @@ mod inbox;
 mod ledger;
 mod memory;
 mod panels;
+mod preview;
 mod print;
 mod replies;
 mod review;
 mod settings;
 mod shift;
+mod views;
 
 use crate::{
     AgentSettings, Foreman, Mode, Preferences, Provider, ReviewMode, Schedule, State, Status,
@@ -59,6 +61,8 @@ actions!(
         Queue,
         Activity,
         ProjectMemory,
+        CopyViewLink,
+        OpenViewLink,
         TogglePause
     ]
 );
@@ -74,6 +78,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-enter", Submit, None),
         KeyBinding::new("escape", Back, None),
         KeyBinding::new("cmd-r", Refresh, None),
+        KeyBinding::new("cmd-shift-c", CopyViewLink, None),
+        KeyBinding::new("cmd-shift-l", OpenViewLink, None),
         KeyBinding::new("cmd-1", Queue, None),
         KeyBinding::new("cmd-2", Activity, None),
         KeyBinding::new("cmd-3", ProjectMemory, None),
@@ -107,6 +113,9 @@ pub fn menus(cx: &mut App) {
             MenuItem::action("Task Queue", Queue),
             MenuItem::action("Activity", Activity),
             MenuItem::action("Project Memory", ProjectMemory),
+            MenuItem::action("Copy View Link", CopyViewLink),
+            MenuItem::action("Open View Link from Clipboard", OpenViewLink),
+            MenuItem::separator(),
             MenuItem::action("Check Usage", Refresh),
             MenuItem::action("Pause or Resume", TogglePause),
         ]),
@@ -159,10 +168,10 @@ enum Act {
     Project(usize),
     Hours(bool),
     ShareHints(bool),
+    LinkedQueue(Filter),
     Pick(Filter),
     Cancel(u64),
     Confirm(u64),
-    Keep,
     Retry(u64),
     CheckEdits(u64),
     RetryNote,
@@ -175,12 +184,16 @@ enum Act {
     Dismiss,
     Start,
     More,
+    MoreHistory(u64),
     Home,
     Usage(Provider),
     Repositories,
     Dependency,
     Parallel(bool),
     ReviewMode(ReviewMode),
+    ReviewFallback(bool),
+    ToggleDesign,
+    ResizeDesign,
     IncludeWorkflows(bool),
     Research(bool),
     TaskResearch(bool),
@@ -227,8 +240,6 @@ impl Form {
         use gpui::Focusable;
         [
             &self.title,
-            &self.question,
-            &self.lookup,
             &self.memory_title,
             &self.reference,
             &self.citations,
@@ -276,7 +287,11 @@ impl Form {
             2,
         );
         let steps = text("Review steps", "One action and expected result per line", 3);
-        let problem = text("What happened?", "What did you see instead?", 4);
+        let problem = text(
+            "What happened?",
+            "The ruler slipped when I rotated the page.",
+            4,
+        );
         let retry = text(
             "Your answer or retry note",
             "Add context for the next attempt",
@@ -297,8 +312,8 @@ impl Form {
             citations: single("Source numbers", "For example, 4, 7"),
             body,
             question: single("Foreman question", "What needs my attention?"),
-            path: single("Repository folder (required)", "/path/to/project"),
-            check: single("Full check (required)", "cargo test --locked"),
+            path: single("Repository folder", "/path/to/project"),
+            check: single("Full check", "cargo test --locked"),
             quick: single("Quick check (optional)", "cargo fmt --check"),
             launcher: single("Try command", "open index.html"),
             steps,
@@ -340,6 +355,9 @@ struct Panel {
     pending: Option<Act>,
     return_focus: Option<FocusHandle>,
     keep_focus: FocusHandle,
+    feedback_focus: FocusHandle,
+    discard_focus: FocusHandle,
+    try_focus: FocusHandle,
     list_focus: Vec<FocusHandle>,
     left_scroll: ScrollHandle,
     reveal: Option<gpui::ScrollAnchor>,
@@ -366,6 +384,7 @@ struct Panel {
     settings_validation: Option<(Entity<InputState>, gpui::ScrollAnchor)>,
     implementer: Provider,
     agents: AgentSettings,
+    claude_review_fallback: bool,
     task_research: Option<bool>,
     foreman: Foreman,
     asking: bool,
@@ -374,10 +393,12 @@ struct Panel {
     measurements: HashMap<Provider, Measurement>,
     confirming: Option<u64>,
     retry_note: bool,
+    comparison: Option<preview::Comparison>,
     preparing_checks: Option<u64>,
     error: Option<String>,
     notice: Option<String>,
     scroll: ScrollHandle,
+    history_rows: HashMap<u64, usize>,
     per_page: usize,
     show_breakdown: bool,
     quit: Arc<AtomicBool>,
@@ -411,6 +432,9 @@ impl Panel {
             pending: None,
             return_focus: None,
             keep_focus: cx.focus_handle(),
+            feedback_focus: cx.focus_handle(),
+            discard_focus: cx.focus_handle(),
+            try_focus: cx.focus_handle(),
             list_focus: Vec::new(),
             left_scroll: ScrollHandle::new(),
             reveal: None,
@@ -437,6 +461,7 @@ impl Panel {
             settings_validation: None,
             implementer: Provider::Codex,
             agents: AgentSettings::default(),
+            claude_review_fallback: false,
             task_research: None,
             foreman: Foreman::Local,
             asking: false,
@@ -445,10 +470,12 @@ impl Panel {
             measurements: HashMap::new(),
             confirming: None,
             retry_note: false,
+            comparison: None,
             preparing_checks: None,
             error: None,
             notice: None,
             scroll: ScrollHandle::new(),
+            history_rows: Default::default(),
             per_page: 30,
             show_breakdown: false,
             quit: Arc::new(AtomicBool::new(false)),
@@ -561,6 +588,7 @@ impl Panel {
         .detach();
         app.read();
         if live {
+            app.restore_view(w, cx);
             app.scan_main(cx);
             app.start();
             cx.spawn_in(w, async move |this, cx| {
@@ -640,6 +668,18 @@ impl Panel {
                         }
                     }
                 }
+                // The discard button must never retarget a newer private note.
+                if self.review_ui.discarding
+                    && let Screen::Detail(id) = self.screen
+                    && self.state.task(id).ok().map(|t| t.human.revision)
+                        != s.task(id).ok().map(|t| t.human.revision)
+                {
+                    self.review_ui.discarding = false;
+                    self.return_focus = Some(self.focus.clone());
+                    self.notice = Some(
+                        "Feedback changed. Review the latest version before discarding.".into(),
+                    );
+                }
                 self.inbox.update(&s);
                 self.state = s;
             }
@@ -680,21 +720,13 @@ impl Panel {
         let changed =
             self.modified() != self.stamp || self.online != self.store.online().unwrap_or(false);
         if changed {
-            let done = self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| t.status == Status::Done)
-                .count();
+            let done = |p: &Self| {
+                let tasks = p.state.tasks.iter();
+                tasks.filter(|t| t.status == Status::Done).count()
+            };
+            let before = done(self);
             self.read();
-            if self
-                .state
-                .tasks
-                .iter()
-                .filter(|t| t.status == Status::Done)
-                .count()
-                != done
-            {
+            if done(self) != before {
                 self.scan_main(cx);
             }
         }
@@ -727,6 +759,7 @@ impl Panel {
                 old.implementer != self.implementer
                     || old.parallel != self.parallel
                     || old.agents != self.agents
+                    || old.claude_review_fallback != self.claude_review_fallback
                     || old.foreman != self.foreman
                     || value(&self.form.claude_limit).as_str() != old.claude_limit.to_string()
                     || value(&self.form.codex_limit).as_str() != old.codex_limit.to_string()
@@ -751,16 +784,18 @@ impl Panel {
 
     fn ask_discard(&mut self, cmd: Act, w: &mut Window, cx: &mut Context<Self>) {
         self.pending = Some(cmd);
-        // Clicking a sibling row takes focus before the guard opens. The only
-        // unsaved edit in Detail is the retry note. Return there even if the
-        // row vanishes or the queue cannot be read while the guard is open.
+        // Pointer navigation can take focus before the draft guard opens.
+        use gpui::Focusable;
         self.return_focus = Some(if matches!(self.screen, Screen::Detail(_)) {
-            use gpui::Focusable;
             self.form.retry.focus_handle(cx)
         } else {
             self.form
                 .focused(w, cx)
-                .unwrap_or_else(|| self.focus.clone())
+                .unwrap_or_else(|| match self.screen {
+                    Screen::Feedback => self.form.problem.focus_handle(cx),
+                    Screen::Launcher => self.form.launcher.focus_handle(cx),
+                    _ => self.focus.clone(),
+                })
         });
         w.focus(&self.keep_focus, cx);
         cx.notify();
@@ -802,6 +837,13 @@ impl Panel {
                 }
                 previous.focus = Some(self.list_focus[row].clone());
             }
+            if matches!(previous.screen, Screen::Detail(_)) {
+                match self.screen {
+                    Screen::Feedback => previous.focus = Some(self.feedback_focus.clone()),
+                    Screen::Launcher => previous.focus = Some(self.try_focus.clone()),
+                    _ => {}
+                }
+            }
             self.enter(previous.screen, w, cx);
             self.scroll = previous.scroll;
             if let Some(focus) = previous.focus {
@@ -835,6 +877,7 @@ impl Panel {
             Screen::Queue
                 | Screen::Activity
                 | Screen::Detail(_)
+                | Screen::Factory
                 | Screen::Settings
                 | Screen::Foreman
         ) {
@@ -907,6 +950,7 @@ impl Panel {
         match screen {
             Screen::Settings => {
                 self.settings_start = self.state.preferences();
+                self.claude_review_fallback = self.state.claude_review_fallback;
                 self.agents = self.state.agents;
                 self.foreman = self.state.foreman;
                 self.settings_validation = None;
@@ -944,7 +988,12 @@ impl Panel {
             }
             Screen::Detail(id) => {
                 self.form.retry.update(cx, |s, cx| s.set_value("", w, cx));
-                if self.state.task(id).is_ok_and(|t| t.needs_input()) {
+                if self.state.task(id).is_ok_and(|t| {
+                    t.needs_input()
+                        && preview::question(t)
+                            .and_then(crate::design::split)
+                            .is_none()
+                }) {
                     self.form.retry.update(cx, |s, cx| s.focus(w, cx));
                 }
             }
@@ -1027,7 +1076,7 @@ impl Panel {
                 };
                 self.store.configure(&self.settings_start, edited)?;
                 self.pop(w, cx);
-                self.notice = Some("Settings saved. Queued tasks keep their agent choices.".into());
+                self.notice = Some("Settings saved.".into());
             }
             Screen::Repository => {
                 let path = value(&self.form.path);
@@ -1083,14 +1132,14 @@ impl Panel {
                 self.notice = Some(if !quick.is_empty() && project.quick.is_none() {
                     "Checks match. Only the full check is configured.".into()
                 } else {
-                    "Repository connected. Add a task.".into()
+                    "Repository connected. Create a task.".into()
                 });
             }
             Screen::Add => {
                 let title = value(&self.form.title);
                 if title.is_empty() {
                     self.form.title.update(cx, |s, cx| s.focus(w, cx));
-                    anyhow::bail!("Enter a task title before adding it to the queue.");
+                    anyhow::bail!("Enter a task title.");
                 }
                 let prompt = self.form.instructions.read(cx).value().to_string();
                 let parent = value(&self.form.after);
@@ -1198,7 +1247,11 @@ impl Panel {
                 }
                 Act::Go(target) => target != self.screen,
                 Act::Inspect(id, _) => self.screen != Screen::Detail(id),
-                Act::Pick(_) | Act::CancelForm | Act::ReloadSettings | Act::Close => true,
+                Act::Pick(_)
+                | Act::LinkedQueue(_)
+                | Act::CancelForm
+                | Act::ReloadSettings
+                | Act::Close => true,
                 _ => false,
             };
             if leaves && self.dirty(cx) {
@@ -1214,6 +1267,7 @@ impl Panel {
             self.review_ui.failed_launch = None;
             self.notice = None;
         }
+        let previous = self.view_url();
         if let Err(e) = self.handle(cmd, w, cx) {
             self.error = Some(format!("{e:#}"));
             if self.screen == Screen::Repository && self.invalid_repo_field.is_some() {
@@ -1221,6 +1275,9 @@ impl Panel {
             } else {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
+        }
+        if self.live && previous != self.view_url() && self.save_view().is_err() {
+            self.notice = Some("Couldn’t save the selected view.".into());
         }
         self.read();
         cx.notify();
@@ -1296,7 +1353,9 @@ impl Panel {
             Act::Home if self.screen == Screen::Factory && self.factory_ui.nested() => {
                 self.handle_factory(FactoryAct::Back, w, cx)?
             }
-            Act::Home if self.review_ui.discarding => self.review_ui.discarding = false,
+            Act::Home if self.review_ui.discarding => {
+                self.handle_review(ReviewAct::CancelDiscard, w, cx)?
+            }
             Act::Home if self.review_ui.guide_open => {
                 self.review_ui.guide_open = false;
                 self.form.title.update(cx, |s, cx| s.focus(w, cx));
@@ -1310,7 +1369,7 @@ impl Panel {
             }
             Act::Inspect(id, index) => {
                 let screen = Screen::Detail(id);
-                let opening = !matches!(self.screen, Screen::Detail(_));
+                let opening = !matches!(self.screen, Screen::Detail(_) | Screen::Feedback);
                 let scrolled = self.scroll.offset().y < px(0.);
                 self.selected_row = Some(index);
                 self.per_page = self.per_page.max(index + 1);
@@ -1324,7 +1383,6 @@ impl Panel {
                     }
                 } else if self.screen != screen {
                     // Selecting a sibling in the list is a new inspection.
-                    // Only following a prerequisite pushes a detail page.
                     self.history.truncate(1);
                     self.enter(screen, w, cx);
                 }
@@ -1377,6 +1435,16 @@ impl Panel {
             Act::TaskResearch(enabled) => self.task_research = Some(enabled),
             Act::IncludeWorkflows(enabled) => self.agents.include_workflows = enabled,
             Act::ReviewMode(mode) => self.agents.review = mode,
+            Act::ReviewFallback(on) => self.claude_review_fallback = on,
+            Act::ToggleDesign | Act::ResizeDesign => {
+                if let Some(preview) = &mut self.comparison {
+                    if matches!(cmd, Act::ToggleDesign) {
+                        preview.open = !preview.open;
+                    } else {
+                        preview.large = !preview.large;
+                    }
+                }
+            }
             Act::Foreman(mode) => self.foreman = mode,
             Act::AskForeman(provider) => self.ask_foreman(provider, w, cx)?,
             Act::CopyBrief => {
@@ -1445,13 +1513,19 @@ impl Panel {
             }
             Act::Hours(custom) => self.custom = custom,
             Act::ShareHints(value) => self.share_hints = value,
-            Act::Pick(filter) => {
+            Act::Pick(filter) | Act::LinkedQueue(filter) => {
+                if matches!(cmd, Act::LinkedQueue(_)) {
+                    self.confirming = None;
+                    self.usage = None;
+                    self.scroll = ScrollHandle::new();
+                    w.focus(&self.focus, cx);
+                }
                 if self.screen != Screen::Queue {
                     self.go(Screen::Queue, w, cx);
                 }
                 self.filter = filter;
                 self.inbox.later = false;
-                if filter != Filter::Current && self.live {
+                if matches!(cmd, Act::Pick(_)) && filter != Filter::Current && self.live {
                     self.scan_main(cx);
                 }
                 self.per_page = 30;
@@ -1459,10 +1533,6 @@ impl Panel {
             Act::Cancel(id) => {
                 self.confirming = Some(id);
                 w.focus(&self.keep_focus, cx);
-            }
-            Act::Keep => {
-                self.confirming = None;
-                w.focus(&self.focus, cx);
             }
             Act::Confirm(id) if self.confirming == Some(id) => {
                 self.store.cancel(id)?;
@@ -1522,6 +1592,7 @@ impl Panel {
             }
             Act::Regression(id) => self.create_regression(id, cx),
             Act::More => self.per_page += 30,
+            Act::MoreHistory(id) => *self.history_rows.entry(id).or_insert(6) += 6,
             _ => {}
         }
         Ok(())

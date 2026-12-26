@@ -39,7 +39,7 @@ impl OptionInfo {
                 .child(small(text).flex_1())
         };
         let title = if heading && selected {
-            format!("{} · Selected", self.name)
+            format!("{} (selected)", self.name)
         } else {
             self.name.to_string()
         };
@@ -58,7 +58,11 @@ impl OptionInfo {
 impl Panel {
     pub(super) fn compare_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let open = self.compare_settings;
-        let name = if open { "Show selected" } else { "Compare all" };
+        let name = if open {
+            "Hide comparison"
+        } else {
+            "Compare all"
+        };
         button("compare-settings", name, Act::CompareSettings, cx)
             .aria_expanded(open)
             .aria_description(
@@ -79,19 +83,24 @@ impl Panel {
         options: &[(T, OptionInfo)],
         cx: &Context<Self>,
     ) -> Div {
-        let buttons = options.iter().map(|(value, info)| {
-            choice(info.id, info.name, selected == *value, action(*value), cx)
-                .aria_description(info.description())
+        let buttons = options.iter().map(|(value, info)| WithHelp {
+            id: info.id,
+            help: info.description().into(),
+            button: choice(info.id, info.name, selected == *value, action(*value), cx)
+                .flex_1()
+                .min_w_0()
+                .px(px(2.)),
         });
         col()
             .gap(px(8.))
-            .child(row().flex_wrap().gap(px(7.)).children(buttons))
-            .children(
-                options
-                    .iter()
-                    .filter(|(value, _)| self.compare_settings || selected == *value)
-                    .map(|(value, info)| info.note(self.compare_settings, selected == *value)),
-            )
+            .child(row().gap(px(7.)).items_stretch().children(buttons))
+            .when(self.compare_settings, |s| {
+                s.children(
+                    options
+                        .iter()
+                        .map(|(value, info)| info.note(true, selected == *value)),
+                )
+            })
     }
 
     pub(super) fn implementer_choices(&self, cx: &Context<Self>) -> Div {
@@ -133,8 +142,8 @@ impl Panel {
                     option(
                         "review-independent",
                         "Independent",
-                        "A fresh Codex session can catch overlooked mistakes.",
-                        "A second call takes time and uses Codex quota.",
+                        "A fresh session can catch overlooked mistakes.",
+                        "A second call takes time and uses reviewer quota.",
                     ),
                 ),
                 (
@@ -151,24 +160,49 @@ impl Panel {
                     option(
                         "review-risk",
                         "By risk",
-                        "Small documentation edits can skip a separate review call.",
-                        "Even a one-line code change needs a Codex review.",
+                        "Up to 4 eligible documentation files and 80 changed lines can skip a separate review call.",
+                        "Even a one-line code change needs a separate review.",
                     ),
                 ),
             ],
             cx,
         );
         let has_workflows = !self.state.factories.is_empty() || self.agents.include_workflows;
-        review
-            .when(self.compare_settings || mode == ReviewMode::ByRisk, |s| {
-                s.child(small(
-                    "By risk covers up to 4 eligible documentation files and 80 changed lines.",
-                ))
-            })
-            .when(
-                has_workflows && (mode != ReviewMode::Independent || self.compare_settings),
-                |s| s.child(self.workflow_choices(cx)),
-            )
+        review.when(
+            has_workflows && (mode != ReviewMode::Independent || self.compare_settings),
+            |s| s.child(self.workflow_choices(cx)),
+        )
+    }
+
+    pub(super) fn review_fallback_choices(&self, cx: &Context<Self>) -> Div {
+        col()
+            .gap(px(7.))
+            .child(bold("If Codex reaches its usage limit", 15., INK))
+            .child(self.choices(
+                self.claude_review_fallback,
+                Act::ReviewFallback,
+                &[
+                    (
+                        false,
+                        option(
+                            "fallback-wait",
+                            "Wait for Codex",
+                            "Keeps separate reviews with Codex.",
+                            "Reviews wait until usage resets.",
+                        ),
+                    ),
+                    (
+                        true,
+                        option(
+                            "fallback-claude",
+                            "Use Claude",
+                            "Claude can take queued and new independent reviews.",
+                            "Shares code and task details with Anthropic and uses Claude quota.",
+                        ),
+                    ),
+                ],
+                cx,
+            ))
     }
 
     fn workflow_choices(&self, cx: &Context<Self>) -> Div {
@@ -188,42 +222,37 @@ impl Panel {
         let keep = option(
             "workflow-off",
             "Keep independent review",
-            "A separate Codex session checks every project workflow.",
+            "A separate session checks every project workflow.",
             "Even small edits need an extra review call.",
         );
-        let info = if on { &apply } else { &keep };
+        let control = WithHelp {
+            id: "include-workflows",
+            help: apply.description().into(),
+            button: choice(
+                "include-workflows",
+                apply.name,
+                on,
+                Act::IncludeWorkflows(!on),
+                cx,
+            ),
+        };
+        let exceptions = "Approval gates, corrections, replays and combined branches still require a separate review.";
         col()
             .gap(px(7.))
-            .when(active, |s| {
-                s.child(
-                    row().child(
-                        choice(
-                            "include-workflows",
-                            apply.name,
-                            on,
-                            Act::IncludeWorkflows(!on),
-                            cx,
-                        )
-                        .aria_description(info.description()),
-                    ),
-                )
+            .when(active, |s| s.child(row().child(control)))
+            .when(on && !self.compare_settings, |s| {
+                s.child(small(apply.con.clone()))
             })
             .when(!active, |s| {
                 s.child(small(
                     "Project workflows can follow Same session or By risk.",
                 ))
             })
-            .when(self.compare_settings || !on, |s| {
-                s.child(keep.note(self.compare_settings, !on && active))
+            .when(self.compare_settings, |s| {
+                s.child(keep.note(true, !on && active))
+                    .child(apply.note(true, on))
             })
-            .when(self.compare_settings || on, |s| {
-                s.child(apply.note(self.compare_settings, on))
-            })
-            .when(self.compare_settings || on, |s| {
-                s.child(small(
-                    "Approval gates, corrections, replays and combined branches still require a separate review.",
-                ))
-            })
+            .when(self.compare_settings || on, |s| s.child(small(exceptions)))
     }
 
     pub(super) fn research_choices(&self, cx: &Context<Self>) -> Div {
@@ -310,7 +339,7 @@ impl Panel {
                     option(
                         "parallel-tasks",
                         "Up to two",
-                        "One task can run checks while another edits files.",
+                        "One task can run checks while another edits files. Only one check and one call per provider run at a time.",
                         "Two tasks can use more memory and quota at once.",
                     ),
                 ),
@@ -326,21 +355,19 @@ impl Panel {
             "Keep more quota for your own sessions.",
             "The worker may need to wait for a reset sooner.",
         );
-        if self.compare_settings {
-            let higher = option(
-                "higher-limits",
-                "Higher limits",
-                "Let the worker start more calls before a reset.",
-                "Less quota remains for your own work.",
-            );
-            return col()
-                .gap(px(8.))
-                .child(lower.note(true, false))
-                .child(higher.note(true, false));
-        }
+        let higher = option(
+            "higher-limits",
+            "Higher limits",
+            "Let the worker start more calls before a reset.",
+            "Less quota remains for your own work.",
+        );
+        let comparison = col()
+            .gap(px(8.))
+            .child(lower.note(true, false))
+            .child(higher.note(true, false));
         // These are targets based on the draft, never live usage estimates.
         let (Some(claude), Some(codex)) = (claude, codex) else {
-            return col().child(lower.note(true, false));
+            return comparison;
         };
         let (pro, con) = match (100 - claude, 100 - codex) {
             (0, 0) => (
@@ -360,7 +387,7 @@ impl Panel {
                 "Tasks may wait even when some quota remains.",
             ),
         };
-        col().child(option("limits", "Usage limits", pro, con).note(false, false))
+        comparison.child(option("limits", "Usage limits", pro, con).note(false, false))
     }
 
     /// Explain commands once for the list, even with many connected projects.
@@ -371,14 +398,11 @@ impl Panel {
             "Try changes on separate branches without disturbing your checkout.",
             "Checks and Try can run agent-edited code with your permissions.",
         );
-        if !self.compare_settings {
-            return col().child(connection.note(false, false));
-        }
         let checks = [
             connection,
             option(
                 "full-check",
-                "Full check (required)",
+                "Full check",
                 "The worker verifies the edits before committing.",
                 "A slow command delays every successful task.",
             ),
@@ -404,7 +428,7 @@ impl Panel {
             ),
             option(
                 "project-factory",
-                "Project workflows",
+                "Project factory",
                 "Reuse the project’s instructions and approval steps.",
                 "You need to review and activate workflow updates.",
             ),
@@ -436,7 +460,7 @@ impl Panel {
                     option(
                         "hours",
                         "Set hours",
-                        "Choose when new steps can start.",
+                        "Choose when new steps can start. Running steps may finish later.",
                         "Ready tasks wait until the window opens.",
                     ),
                 ),

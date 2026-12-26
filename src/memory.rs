@@ -321,11 +321,7 @@ fn validate(title: &str, text: &str, max: usize) -> Result<()> {
         "Use a single-line title of 1–240 bytes"
     );
     ensure!(
-        !text.trim().is_empty()
-            && text.len() <= max
-            && !text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+        crate::store::plain_text(text, max),
         "Use 1–{max} bytes of plain text"
     );
     Ok(())
@@ -416,21 +412,31 @@ impl Memory {
         )?;
         let latest = tx
             .query_row(
-                "SELECT id FROM catalog WHERE project=?1 AND spec_key=?2 AND replaced_by IS NULL",
+                "SELECT id, title, state='current' FROM catalog
+                 WHERE project=?1 AND spec_key=?2 AND replaced_by IS NULL",
                 (self.project(), key),
-                |r| r.get::<_, i64>(0),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
             )
             .optional()?;
         ensure!(
-            latest == replaces,
+            latest.as_ref().map(|row| row.0) == replaces,
             "The spec has changed. Read spec history and use --replaces with its latest ID."
         );
         let retired = title.is_none();
         let title = match title {
             Some(title) => title.to_owned(),
+            // A retired predecessor can be restored, but cannot be retired again.
             None => {
-                let old = self.current(key)?;
-                old.hit.title
+                latest
+                    .filter(|(_, _, current)| *current)
+                    .context("No current spec with that key. Check spec history.")?
+                    .1
             }
         };
         validate(&title, text, SPEC_BYTES)?;

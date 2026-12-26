@@ -1,8 +1,19 @@
 //! Read the local event log. No provider calls or timing inference here.
 use super::*;
 use crate::{Event, Phase, StepOutcome, Task};
-use gpui::{Div, relative};
+use gpui::{Div, svg};
 use gpui_base::TestSupportExt as _;
+
+/// The approval in a summary line, then the title of the report.
+fn review_titles(t: &Task) -> (&'static str, &'static str) {
+    if t.verification.self_reviewed {
+        ("Self-reviewed", "Self-review")
+    } else if t.reviewer() == Some(crate::Provider::Claude) {
+        ("Claude approved", "Claude review")
+    } else {
+        ("Codex approved", "Codex review")
+    }
+}
 
 // Rows count from newest. Match the retained log suffix, including the
 // selected event, so same-second attempts and repeated messages stay distinct.
@@ -60,10 +71,10 @@ fn activity_timing(e: &Event) -> (String, String) {
     let mut context = local_time(e.at);
     if let Some(provider) = e.provider {
         let usage = match e.tokens {
-            Some(t) => format!("{} in · {} out", grouped(t.input), grouped(t.output)),
+            Some(t) => format!("{} in  {} out", grouped(t.input), grouped(t.output)),
             None => "Tokens not reported".to_owned(),
         };
-        context.push_str(&format!(" · {} · {usage}", provider.label()));
+        context.push_str(&format!("  {}  {usage}", provider.label()));
     }
     (elapsed, context)
 }
@@ -74,11 +85,7 @@ fn count(n: usize, singular: &str) -> String {
 
 fn session_tokens(s: &crate::SessionStats) -> String {
     match &s.tokens {
-        Some(t) => format!(
-            "Tokens · {} in · {} out",
-            grouped(t.input),
-            grouped(t.output)
-        ),
+        Some(t) => format!("Tokens  {} in  {} out", grouped(t.input), grouped(t.output)),
         None => "Tokens not reported".to_owned(),
     }
 }
@@ -89,25 +96,15 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
     let stage = t.phase.stage();
     let mut rail = row().gap(px(5.));
     for item in crate::Stage::ALL {
-        let current = item == stage && !matches!(t.status, Status::Done | Status::Cancelled);
-        let ink = if current {
-            if t.status == Status::Held {
-                AMBER
-            } else if active {
-                RUST
-            } else {
-                TEAL
-            }
-        } else if t.status == Status::Done {
-            TEAL
-        } else {
+        let current = item == stage;
+        let ink = if !current {
             MUTED
-        };
-        let fill = if current || t.status == Status::Done {
-            ink
+        } else if active {
+            RUST
         } else {
-            LINE
+            TEAL
         };
+        let fill = if current { ink } else { LINE };
         rail = rail.child(
             col()
                 .flex_1()
@@ -117,68 +114,116 @@ fn phase_rail(t: &Task, active: bool, compact: bool) -> Div {
         );
     }
     let step = t.phase.step_label();
-    let status = match t.status {
-        Status::Done => "Committed".into(),
-        Status::Cancelled => format!("Cancelled during {step}"),
-        Status::Held => format!("Held · {step}"),
-        Status::Queued if step != stage.label() => format!("{} · {step}", stage.label()),
-        Status::Queued => step.into(),
+    let status = if compact && step != stage.label() {
+        format!("{}  {step}", stage.label())
+    } else {
+        step.to_owned()
     };
     col().gap(px(8.)).child(bold(status, 14., INK)).child(rail)
+}
+
+// Input is newest first. Missing measurements break the line, and every
+// measured step has a mark even when neither neighbour was timed.
+fn timing_chart(samples: &[Option<u64>]) -> Option<String> {
+    let peak = (*samples.iter().flatten().max()?).max(1) as f64;
+    let mut chart =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 224 48">"#);
+    let mut previous = None;
+    for (i, sample) in samples.iter().enumerate() {
+        let Some(ms) = sample else {
+            previous = None;
+            continue;
+        };
+        let x = 220 - i * 216 / samples.len().saturating_sub(1).max(1);
+        let y = 44 - (*ms as f64 / peak * 40.).round() as usize;
+        if let Some((left, top)) = previous {
+            chart.push_str(&format!(
+                r#"<path d="M{left} {top}L{x} {y}" stroke="currentColor" stroke-width="2"/>"#
+            ));
+        }
+        chart.push_str(&format!(
+            r#"<rect x="{}" y="{}" width="6" height="6" fill="currentColor"/>"#,
+            x - 3,
+            y - 3
+        ));
+        previous = Some((x, y));
+    }
+    chart.push_str("</svg>");
+    Some(chart)
 }
 
 impl Panel {
     fn activity_summary(&self, width: f32, cx: &Context<Self>) -> Div {
         let stats = self.state.stats(None);
         let compact = width < 530.;
-        let elapsed = duration(stats.elapsed_ms / 1000);
-        let total = format!("{} · {elapsed} total", count(stats.steps, "step"));
-        let sentence = format!(
-            "{}  ·  {}  ·  {}",
-            count(stats.commits, "commit"),
-            count(stats.revisions, "repair request"),
-            count(stats.needs_input, "question"),
-        );
-        let mut report = col()
-            .gap(px(7.))
-            .child(
-                row()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap(px(5.))
-                    .child(heading("Activity"))
-                    .child(eyebrow(total, TEAL)),
-            )
-            .child(hint(sentence));
-        if let Some(verdicts) = stats.verification.description() {
-            report = report.child(small(verdicts));
-        }
-        if compact {
-            let open = self.show_breakdown;
-            let title = if open {
-                "Hide timing and usage"
+        let open = self.show_breakdown;
+        let title = if open {
+            "Hide timing and usage"
+        } else {
+            "Show timing and usage"
+        };
+        let toggle = button(
+            if compact {
+                "activity-breakdown"
             } else {
-                "Show timing and usage"
-            };
-            report = report.child(
-                row().child(
-                    button("activity-breakdown", title, Act::ToggleBreakdown, cx)
-                        .aria_expanded(open)
-                        .px(px(4.))
-                        .text_color(rgb(TEAL))
-                        .child(icon(if open { UP } else { DOWN }, 14., TEAL))
-                        .child(title),
-                ),
-            );
-            if !open {
-                return report;
-            }
+                "activity-metrics"
+            },
+            title,
+            Act::ToggleBreakdown,
+            cx,
+        )
+        .aria_expanded(open)
+        .px(px(4.))
+        .text_color(rgb(TEAL))
+        .child(icon(if open { UP } else { DOWN }, 14., TEAL))
+        .child(title);
+        let mut report = col().gap(px(7.)).child(if compact {
+            col()
+                .gap(px(4.))
+                .child(heading("Activity"))
+                .child(row().child(toggle))
+        } else {
+            row()
+                .justify_between()
+                .child(heading("Activity"))
+                .child(toggle)
+        });
+        if stats.failed_checks > 0 {
+            report = report.child(bold(count(stats.failed_checks, "failed check"), 14., RED));
+        }
+        if !open {
+            return report;
+        }
+        if let Some(verdicts) = stats.verification.description() {
+            report = report.child(small(verdicts.replace(" · ", "  ")));
+        }
+        let samples = self
+            .state
+            .events
+            .iter()
+            .rev()
+            .take(16)
+            .map(|e| {
+                e.elapsed_ms
+                    .or_else(|| (e.seconds > 0).then(|| e.seconds.saturating_mul(1000)))
+            })
+            .collect::<Vec<_>>();
+        if let Some(chart) = timing_chart(&samples) {
+            report = report
+                .child(small("Recent step times, newest on the right"))
+                .child(
+                    svg()
+                        .data(chart.as_bytes())
+                        .w(px(224.))
+                        .h(px(48.))
+                        .text_color(rgb(TEAL)),
+                );
         }
         let research = stats.providers.codex.research + stats.providers.claude.research;
         let same = stats.providers.codex.self_reviews + stats.providers.claude.self_reviews;
         if research + same > 0 {
             report = report.child(small(format!(
-                "{} · {}",
+                "{}  {}",
                 count(same, "same-session review"),
                 count(research, "research call")
             )));
@@ -204,7 +249,7 @@ impl Panel {
             .map(|(name, ms)| format!("{name} {}", time(ms)))
             .collect::<Vec<_>>();
             if !parts.is_empty() {
-                report = report.child(small(parts.join(" · ")));
+                report = report.child(small(parts.join("  ")));
             }
         }
         if stats.legacy_steps > 0 {
@@ -213,7 +258,6 @@ impl Panel {
                 count(stats.legacy_steps, "older step")
             )));
         }
-        let mut stack = row().h(px(10.)).w_full().bg(rgb(LINE));
         let mut labels = if width < 750. {
             col()
         } else {
@@ -248,21 +292,13 @@ impl Panel {
                 stats.check_ms,
                 stats.checks,
                 None,
-                format!("{} run · {} failed", stats.checks, stats.failed_checks),
-                0x615775,
+                count(stats.checks, "check"),
+                INK,
             ),
         ];
         for (name, time, attempts, reports, detail, ink) in measures {
             if attempts == 0 {
                 continue;
-            }
-            if stats.elapsed_ms > 0 && time > 0 {
-                stack = stack.child(
-                    div()
-                        .h_full()
-                        .w(relative(time as f32 / stats.elapsed_ms as f32))
-                        .bg(rgb(ink)),
-                );
             }
             let elapsed = match time {
                 1..=999 => format!("{time} ms"),
@@ -277,7 +313,11 @@ impl Panel {
                 .child(bold(name, 14., ink))
                 .child(bold(elapsed, 14., INK))
                 .when_some(reports, |s, n| {
-                    s.child(small(format!("{n}/{attempts} token reports")))
+                    s.child(small(if n < attempts {
+                        format!("Partial usage  {n}/{attempts} token reports")
+                    } else {
+                        count(n, "token report")
+                    }))
                 });
             labels = if compact && reports.is_none() {
                 labels.child(time_row.child(small(detail)))
@@ -296,15 +336,12 @@ impl Panel {
             .saturating_sub(stats.providers.claude.elapsed_ms)
             .saturating_sub(stats.providers.codex.elapsed_ms)
             .saturating_sub(stats.check_ms);
-        report
-            .child(stack.mt(px(if compact { 3. } else { 7. })))
-            .child(labels)
-            .when(other > 0, |s| {
-                s.child(small(format!(
-                    "Other recorded work · {}",
-                    duration(other / 1000)
-                )))
-            })
+        report.child(labels).when(other > 0, |s| {
+            s.child(small(format!(
+                "Other recorded work  {}",
+                duration(other / 1000)
+            )))
+        })
     }
 
     pub(super) fn activity_panel(&self, width: f32, split: bool, cx: &Context<Self>) -> Div {
@@ -317,16 +354,10 @@ impl Panel {
             } else {
                 ("open-queue", "Open queue", Screen::Queue)
             };
-            let ledger = gpui::svg()
-                .data(include_bytes!("../../assets/kiln-logbook.svg").as_slice())
-                .text_color(rgb(TEAL))
-                .w(px(187.))
-                .h(px(96.));
             let empty = col()
                 .items_center()
                 .pt(px(if width < 530. { 12. } else { 75. }))
                 .gap(px(10.))
-                .child(ledger)
                 .child(section("No steps recorded yet"))
                 .child(
                     hint("Timing, checks and reviews will appear here after the first step.")
@@ -342,13 +373,7 @@ impl Panel {
         let mut body = col()
             .gap(px(if width < 530. { 10. } else { 16. }))
             .when(!split, |s| s.child(self.activity_summary(width, cx)))
-            .child(if split {
-                section("Activity")
-            } else if width < 530. {
-                line()
-            } else {
-                section("Recent steps")
-            });
+            .when(split, |s| s.child(section("Activity")));
         let mut list = col();
         let narrow = width < 640.;
         let mut prior = None;
@@ -373,59 +398,57 @@ impl Panel {
                     row()
                         .py(px(7.))
                         .gap(px(9.))
-                        .child(eyebrow(format!("#{}", e.id), RUST))
-                        .child(bold(title.to_owned(), 15., INK).truncate()),
+                        .child(mono(format!("#{}", e.id), RUST))
+                        .child(bold(title.to_owned(), 15., INK).when(!split, |s| s.truncate())),
                 );
             }
             let id = e.id;
-            let same_task = self.screen == Screen::Detail(id);
+            let same_task = self.inspected_task() == Some(id);
             let selected = same_task && self.selected_row == Some(i);
             list = list.child(line()).child(
-                button(("event", i), name, Act::Inspect(id, i), cx)
-                    // Inspect reuses the detail pane when only the attempt changes.
-                    .when(same_task, |s| {
-                        s.on_click(cx.listener(move |panel, _, w, cx| {
-                            panel.scroll.set_offset(Default::default());
-                            panel.act(Act::Inspect(id, i), w, cx);
-                        }))
-                    })
-                    .track_focus(&self.list_focus[i])
-                    .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
-                    .w_full()
-                    .px(px(6.))
-                    .py(px(10.))
-                    .gap(px(11.))
-                    .justify_start()
-                    .selected(selected)
-                    .aria_expanded(selected)
-                    .when(selected, |s| s.bg(rgb(TINT)))
-                    .child(icon(glyph, 17., ink))
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap(px(2.))
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap_x(px(8.))
-                                    .child(bold(e.phase.step_label(), 14., INK))
-                                    .child(label(status, 13., ink)),
-                            )
-                            .child(small(replies::preview(&e.message)).truncate())
-                            .child(small(format!("#{} · {context}", e.id))),
-                    )
-                    .child(
-                        mono(elapsed, TEAL)
-                            .flex_none()
-                            .min_w(px(if narrow { 34. } else { 72. }))
-                            .text_right(),
-                    ),
+                inspect_row(
+                    button(("event", i), name, Act::Inspect(id, i), cx),
+                    selected,
+                )
+                // Inspect reuses the detail pane when only the attempt changes.
+                .when(self.screen == Screen::Detail(id), |s| {
+                    s.on_click(cx.listener(move |panel, _, w, cx| {
+                        panel.scroll.set_offset(Default::default());
+                        panel.act(Act::Inspect(id, i), w, cx);
+                    }))
+                })
+                .track_focus(&self.list_focus[i])
+                .when(selected, |s| s.anchor_scroll(self.reveal.clone()))
+                .px(px(6.))
+                .py(px(10.))
+                .gap(px(if narrow { 6. } else { 11. }))
+                .child(icon(glyph, 17., ink))
+                .child(
+                    col()
+                        .flex_1()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_x(px(8.))
+                                .child(bold(e.phase.step_label(), 14., INK))
+                                .child(label(status.replace(" · ", "  "), 13., ink)),
+                        )
+                        .child(small(replies::preview(&e.message)).truncate())
+                        .when(e.provider.is_some() && e.tokens.is_none(), |s| {
+                            s.child(small("Tokens not reported"))
+                        }),
+                )
+                .child(
+                    mono(elapsed, TEAL)
+                        .flex_none()
+                        .min_w(px(if narrow { 34. } else { 72. }))
+                        .text_right(),
+                ),
             );
         }
         body = body.child(list.child(line()));
-        body.when(events.len() > self.per_page, |s| {
-            s.child(row().child(secondary("more", "Show more", Act::More, cx)))
-        })
+        body.when(events.len() > self.per_page, |s| s.child(show_more(cx)))
     }
 
     fn task_actions(&self, t: &Task, cx: &Context<Self>) -> Div {
@@ -446,7 +469,7 @@ impl Panel {
                         .flex_wrap()
                         .gap(px(8.))
                         .child(
-                            secondary("keep", "Keep task", Act::Keep, cx)
+                            secondary("keep", "Keep task", Act::Home, cx)
                                 .track_focus(&self.keep_focus),
                         )
                         .child(
@@ -458,19 +481,18 @@ impl Panel {
                 );
         }
         let empty = self.form.retry.read(cx).value().trim().is_empty();
-        let copy = if empty && t.needs_input() {
-            "Retry without answer"
-        } else if empty {
+        let needs_answer = t.needs_input();
+        let copy = if empty {
             match t.phase {
                 Phase::Check => "Retry full check",
                 Phase::QuickCheck => "Retry quick check",
                 Phase::Research => "Retry research",
                 Phase::Implement => "Retry implementation",
-                Phase::Review => "Retry review",
+                Phase::Review => "Retry agent review",
                 Phase::Integration => "Retry integration",
                 _ => "Retry this step",
             }
-        } else if t.needs_input() {
+        } else if needs_answer {
             "Send and restart"
         } else {
             "Restart with note"
@@ -488,14 +510,13 @@ impl Panel {
                 ))
             })
             .when(
-                t.status == Status::Held && (!t.can_check_edits() || self.retry_note),
+                t.status == Status::Held
+                    && (!needs_answer || !empty)
+                    && (!t.can_check_edits() || self.retry_note),
                 |s| s.child(primary("retry", copy, Act::Retry(id), cx)),
             )
             .when(
-                t.status == Status::Held
-                    && t.phase != Phase::Integration
-                    && !t.needs_input()
-                    && empty,
+                t.status == Status::Held && t.phase != Phase::Integration && !needs_answer && empty,
                 |s| {
                     let title = if self.retry_note {
                         "Hide note"
@@ -524,8 +545,14 @@ impl Panel {
         if let Some(b) = &t.blocker {
             let provider = b.provider.label();
             let (heading, glyph, instruction) = if t.needs_input() {
-                let (question, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
-                report = Some((provider, context.trim()));
+                let message = self
+                    .comparison
+                    .as_ref()
+                    .map_or_else(|| b.message(), |p| p.notes());
+                let (question, context) = message.split_once('\n').unwrap_or((message, ""));
+                if self.comparison.is_none() {
+                    report = Some((provider, context.trim()));
+                }
                 (
                     format!("{provider} asks"),
                     ANSWER,
@@ -540,7 +567,7 @@ impl Panel {
                         if self.retry_note {
                             "Retry returns to Claude. Clear and hide the note to check existing edits instead."
                         } else {
-                            "Check the current edits without restarting Claude. Codex reviews them if checks pass."
+                            "Check the current edits without restarting implementation. A separate review follows."
                         },
                         15.,
                         INK,
@@ -550,7 +577,7 @@ impl Panel {
                 let (issue, context) = b.message().split_once('\n').unwrap_or((b.message(), ""));
                 report = Some((provider, context.trim()));
                 (
-                    format!("{provider} · Technical problem"),
+                    format!("{provider}  Technical problem"),
                     ALERT,
                     col()
                         .gap(px(5.))
@@ -583,7 +610,7 @@ impl Panel {
             {
                 let reason = limit.map_or_else(
                     || "Revision limit reached".to_owned(),
-                    |e| format!("{} · Revision limit reached", e.phase.step_label()),
+                    |e| format!("{}  Revision limit reached", e.phase.step_label()),
                 );
                 // Match the Previous findings prompt in harness.rs without
                 // shortening the report displayed below the actions.
@@ -619,10 +646,31 @@ impl Panel {
                 "Retry checks the same combined commit. To change it, cancel and requeue the task.",
             ));
         } else if t.needs_input() || self.retry_note {
+            if t.needs_input()
+                && let Some(preview) = &self.comparison
+            {
+                if let Some((_, notes)) = preview.notes().split_once('\n')
+                    && !notes.trim().is_empty()
+                {
+                    held = held.child(replies::markdown("design-notes", notes.trim()));
+                }
+                held = held.child(preview.panel(cx));
+            }
+            let fallback = self.state.claude_review_fallback
+                && t.benchmark.is_none()
+                && t.review_mode() != crate::ReviewMode::SameSession;
             let (field, instructions) = if t.needs_input() {
                 (
                     "Your answer",
-                    if t.implementer == crate::Provider::Claude {
+                    if fallback {
+                        "Your answer may go to OpenAI and Anthropic. Implementation and checks restart."
+                    } else if t.review_mode() == crate::ReviewMode::SameSession {
+                        if t.implementer == crate::Provider::Claude {
+                            "Claude receives your answer. Implementation and checks restart."
+                        } else {
+                            "Codex receives your answer. Implementation and checks restart."
+                        }
+                    } else if t.implementer == crate::Provider::Claude {
                         "Claude and Codex receive your answer. Implementation and checks restart."
                     } else {
                         "Codex receives your answer for implementation and review. Checks restart."
@@ -631,7 +679,7 @@ impl Panel {
             } else {
                 (
                     "Retry note (optional)",
-                    if t.implementer == crate::Provider::Claude {
+                    if fallback || t.implementer == crate::Provider::Claude {
                         "A note replaces prior guidance for Claude and Codex and restarts implementation and checks. Leave blank to retry this step."
                     } else {
                         "A note replaces prior guidance for Codex and restarts implementation and checks. Leave blank to retry this step."
@@ -664,7 +712,7 @@ impl Panel {
             })
     }
 
-    pub(super) fn detail(&self, id: u64, width: f32, cx: &Context<Self>) -> Div {
+    pub(super) fn detail(&self, id: u64, width: f32, show_title: bool, cx: &Context<Self>) -> Div {
         let back = match self.history.last().map(|h| h.screen) {
             Some(Screen::Activity) => "Back to Activity",
             Some(Screen::Factory) => "Back to factory",
@@ -690,34 +738,37 @@ impl Panel {
             .filter(|_| self.origin() == Screen::Activity)
             .and_then(|row| events.len().checked_sub(row + 1))
             .filter(|&i| events[i].id == id);
-        if let Some(i) = selected {
+        let attempt = selected.map(|i| {
             let e = &events[i];
             let (status, _, ink) = outcome(e, &events[..i]);
             let (elapsed, context) = activity_timing(e);
-            let title = format!("Selected step · #{id} · {}", e.phase.step_label());
+            let title = format!("Selected step  #{id}  {}", e.phase.step_label());
             let result = format!("{status} · {elapsed}");
-            body = body.child(
-                col()
-                    .gap(px(4.))
-                    .p(px(10.))
-                    .bg(rgb(TINT))
-                    .child(bold(title.clone(), 14., INK))
-                    .child(bold(result.clone(), 14., ink))
-                    .child(small(context.clone()))
-                    .child(if e.provider.is_some() {
-                        replies::markdown(("activity-message", i), &e.message)
-                    } else {
-                        hint(e.message.clone())
-                    })
-                    .id("activity-selected-step")
-                    .role(gpui::Role::Status)
-                    .aria_label(format!("{title}. {result}. {context}"))
-                    .test_support(),
-            );
-        }
+            col()
+                .gap(px(4.))
+                .p(px(10.))
+                .bg(rgb(TINT))
+                .child(bold(title.clone(), 14., INK))
+                .child(bold(result.replace(" · ", "  "), 14., ink))
+                .child(small(context.clone()))
+                .child(if e.provider.is_some() {
+                    replies::markdown(("activity-message", i), &e.message)
+                } else {
+                    hint(e.message.clone())
+                })
+                .id("activity-selected-step")
+                .role(gpui::Role::Status)
+                .aria_label(format!("{title}. {result}. {context}"))
+                .test_support()
+        });
         let active = self.state.is_active(id);
-        let state = if active && !self.online {
+        let waiting = self.wait_reason(t, now());
+        let state = if waiting.is_some() {
+            "Waiting"
+        } else if active && !self.online {
             "Stopped"
+        } else if t.status == Status::Held && !t.needs_input() && !t.can_check_edits() {
+            "Needs you"
         } else {
             t.status_label(active)
         };
@@ -725,53 +776,63 @@ impl Panel {
         body = body.child(
             col()
                 .gap(px(6.))
-                .child(eyebrow(
+                .child(bold(
                     if recovering {
-                        format!("#{id}  ·  {state}  ·  {}", t.phase.step_label())
+                        format!("#{id}  {state}  {}", t.phase.step_label())
                     } else {
-                        format!("#{id}  ·  {state}  ·  {}", t.project.name())
+                        format!("#{id}  {state}  {}", t.project.name())
                     },
+                    13.,
                     if t.status == Status::Held {
                         AMBER
                     } else {
                         TEAL
                     },
                 ))
-                .child(if width < 480. {
-                    display_title(t.title.clone(), 22., INK)
-                } else {
-                    heading(t.title.clone())
+                .when(show_title, |s| {
+                    s.child(if width < 480. {
+                        display_title(t.title.clone(), 22., INK)
+                    } else {
+                        heading(t.title.clone())
+                    })
                 })
                 .child(small(if recovering && !t.base.is_empty() {
-                    format!("{}  ·  {}", t.project.name(), t.branch())
+                    format!("{}  {}", t.project.name(), t.branch())
                 } else if recovering {
                     t.project.name()
                 } else if t.status == Status::Done {
-                    format!(
-                        "{} implemented  ·  Checks passed  ·  {}",
-                        t.implementer.label(),
-                        if t.verification.self_reviewed {
-                            "Self-reviewed"
-                        } else {
-                            "Codex approved"
-                        }
-                    )
+                    if t.verification.self_reviewed {
+                        format!("{} implemented and self-reviewed", t.implementer.label())
+                    } else if t.verification.reviewed {
+                        format!(
+                            "{} implemented  {}",
+                            t.implementer.label(),
+                            review_titles(t).0
+                        )
+                    } else {
+                        "No agent review recorded".into()
+                    }
                 } else {
-                    t.role_summary()
+                    self.state.role_summary(t, now()).replace(" · ", "  ")
                 })),
         );
+        if let Some(reason) = waiting
+            && (show_title || self.origin() != Screen::Queue)
+        {
+            body = body.child(bold(reason, 14., AMBER));
+        }
         if let Some(risk) = t.verification.risk {
             body = body.child(small(format!(
-                "{} · {}",
+                "{}  {}",
                 risk.explanation(),
-                t.review_label()
+                t.review_label_for(self.state.reviewer_for(t, now()))
             )));
         }
         if self.inbox.merged(t) {
             body = body.child(small(if t.human.deferred {
-                "In local main · Personal review deferred."
+                "In local main  Personal review deferred."
             } else if t.human.status() == crate::HumanStatus::Pending {
-                "In local main · Your review is still open."
+                "In local main  Your review is still open."
             } else {
                 "Commit found in local main."
             }));
@@ -781,6 +842,7 @@ impl Panel {
         if recovering {
             body = body.gap(px(9.)).child(self.held(t, cx));
         }
+        body = body.when_some(attempt, |s, attempt| s.child(attempt));
         if t.factory.is_some()
             || !t.also_after.is_empty()
             || self
@@ -800,12 +862,14 @@ impl Panel {
             && let Some(deadline) = self.state.active_for(t.id).and_then(|a| a.deadline_at)
         {
             body = body.child(bold(
-                format!("Session deadline · {}", local_time(deadline)),
+                format!("Session deadline  {}", local_time(deadline)),
                 14.,
                 RUST,
             ));
         }
-        body = body.child(phase_rail(t, active, width < 535.));
+        if t.status == Status::Queued {
+            body = body.child(phase_rail(t, active && self.online, width < 535.));
+        }
         if let Some(panel) = self.evidence_panel(t, cx) {
             body = body.child(panel);
         }
@@ -916,22 +980,20 @@ impl Panel {
                     .child(label(spec.text.clone(), 14., INK)),
             );
         }
+        if let Some(question) = &t.previous_question {
+            if let Some(preview) = &self.comparison
+                && !t.needs_input()
+            {
+                body = body
+                    .child(replies::report("Previous question", preview.notes(), 1600))
+                    .child(preview.panel(cx));
+            } else {
+                body = body.child(replies::report("Previous question", question, 1600));
+            }
+        }
         for (title, text, limit) in [
-            (
-                "Previous question",
-                t.previous_question.as_deref().unwrap_or_default(),
-                1600,
-            ),
             ("Implementation", t.implementation.as_str(), 2400),
-            (
-                if t.verification.self_reviewed {
-                    "Self-review"
-                } else {
-                    "Codex review"
-                },
-                t.review.as_str(),
-                2400,
-            ),
+            (review_titles(t).1, t.review.as_str(), 2400),
         ] {
             if !text.is_empty() {
                 body = body.child(replies::report(title, text, limit));
@@ -942,22 +1004,25 @@ impl Panel {
             .child(line())
             .child(section("Run history"))
             .when_some(t.project.quick.as_ref(), |s, q| {
-                s.child(small(format!("Quick check · {q}")))
+                s.child(small(format!("Quick check  {q}")))
             })
-            .child(small(format!("Full check · {}", t.project.check)))
+            .child(small(format!("Full check  {}", t.project.check)))
             .when(t.project.share_check_hints, |s| {
                 s.child(small(
                     "The implementer can receive failure hints from this check.",
                 ))
             });
-        for (i, e) in events.iter().enumerate().rev().filter(|(_, e)| e.id == id) {
+        let mut history = events
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, e)| e.id == id && selected != Some(*i));
+        let limit = self.history_rows.get(&id).copied().unwrap_or(6);
+        for (i, e) in history.by_ref().take(limit) {
             let (result, glyph, ink) = outcome(e, &events[..i]);
             let (elapsed, context) = activity_timing(e);
             log = log
                 .child(line())
-                .when(selected == Some(i), |s| {
-                    s.child(bold("Selected step", 13., TEAL))
-                })
                 .child(
                     row()
                         .flex_wrap()
@@ -969,15 +1034,23 @@ impl Panel {
                                 .gap(px(7.))
                                 .child(icon(glyph, 15., ink))
                                 .child(bold(e.phase.step_label(), 14., INK))
-                                .child(label(result, 13., ink)),
+                                .child(label(result.replace(" · ", "  "), 13., ink)),
                         )
-                        .child(small(format!("{context} · {elapsed}"))),
+                        .child(small(format!("{context}  {elapsed}"))),
                 )
                 .child(if e.provider.is_some() {
                     replies::markdown(("agent-event", i), &e.message)
                 } else {
                     hint(e.message.clone())
                 });
+        }
+        if history.next().is_some() {
+            log = log.child(row().child(secondary(
+                "more-history",
+                "Show more",
+                Act::MoreHistory(id),
+                cx,
+            )));
         }
         body.child(log)
     }
@@ -987,6 +1060,16 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::HISTORY_LIMIT;
+
+    #[test]
+    fn isolated_measurements_survive_gaps() {
+        assert!(super::timing_chart(&[None]).is_none());
+        let single = super::timing_chart(&[Some(0)]).unwrap();
+        assert_eq!(single.matches("<rect").count(), 1);
+        let chart = super::timing_chart(&[Some(10), None, Some(15), Some(30)]).unwrap();
+        assert_eq!(chart.matches("<rect").count(), 3);
+        assert_eq!(chart.matches("<path").count(), 1);
+    }
 
     #[test]
     fn selected_attempt_moves_with_the_retained_suffix() {

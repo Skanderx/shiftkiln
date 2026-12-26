@@ -225,7 +225,7 @@ impl Panel {
                         p.review_ui.failed_launch = Some(id);
                         p.error = Some(format!("Try for #{id} exited with code {}.", failure.code));
                     } else {
-                        p.error = Some(format!("Try #{id} · {e:#}"));
+                        p.error = Some(format!("Try failed for #{id}. {e:#}"));
                     }
                     p.scroll.set_offset(point(px(0.), px(0.)));
                 } else {
@@ -415,6 +415,14 @@ impl Panel {
                     }
                     DiscardDraft | CancelDiscard => {
                         self.review_ui.discarding = matches!(cmd, DiscardDraft);
+                        w.focus(
+                            if self.review_ui.discarding {
+                                &self.keep_focus
+                            } else {
+                                &self.discard_focus
+                            },
+                            cx,
+                        );
                         return Ok(());
                     }
                     _ => bail!("Review changed. Open the task again."),

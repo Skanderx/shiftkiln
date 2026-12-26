@@ -98,7 +98,18 @@ fn corrections_keep_their_evidence_and_cannot_overwrite_newer_decisions() {
     f.bad(&change);
     let revise = [change.as_slice(), &["--replaces", &old]].concat();
     let new = f.ok(&revise);
+    let history = f.ok(&["spec", "history", "credit"]);
     f.bad(&revise);
+    f.bad(&[
+        "spec",
+        "retire",
+        "credit",
+        "--reason",
+        "Stale",
+        "--replaces",
+        &old,
+    ]);
+    assert_eq!(f.ok(&["spec", "history", "credit"]), history);
     assert_eq!(new["previous"], old.parse::<i64>().unwrap());
     assert_eq!(new["sources"], serde_json::json!([1, 3]));
     assert_eq!(f.ok(&["spec", "show", "credit"]), new);
@@ -122,6 +133,16 @@ fn corrections_keep_their_evidence_and_cannot_overwrite_newer_decisions() {
         &new["id"].to_string(),
     ]);
     assert_eq!(retired["state"], "retired");
+    assert_eq!(retired["title"], new["title"]);
+    f.bad(&[
+        "spec",
+        "retire",
+        "credit",
+        "--reason",
+        "Again",
+        "--replaces",
+        &retired["id"].to_string(),
+    ]);
     assert_eq!(f.ok(&["spec", "list"]), serde_json::json!([]));
     assert_eq!(
         f.ok(&["spec", "history", "credit"])
@@ -175,6 +196,47 @@ fn a_second_project_cannot_read_search_or_cite_the_first() {
     f.bad(&[
         "spec", "set", "new", "--title", "Claim", "--text", "Test", "--source", &id, "--repo", path,
     ]);
+    // The first citation succeeds before the foreign one forces a rollback.
+    let foreign = f.ok(&[
+        "memory",
+        "add",
+        "Other",
+        "--source",
+        "notes/1",
+        "--text",
+        "foreign-marker",
+        "--repo",
+        path,
+    ]);
+    let root = f.repo.to_str().unwrap();
+    let history = ["spec", "history", "confidential", "--repo", root];
+    let before = f.ok(&history);
+    f.bad(&[
+        "spec",
+        "set",
+        "confidential",
+        "--title",
+        "Claim",
+        "--text",
+        "Rejected",
+        "--replaces",
+        &spec,
+        "--source",
+        &id,
+        "--source",
+        &foreign["id"].to_string(),
+        "--repo",
+        root,
+    ]);
+    assert_eq!(f.ok(&history), before);
+    assert_eq!(
+        f.ok(&["spec", "show", "confidential", "--repo", root])["id"].to_string(),
+        spec
+    );
+    assert_eq!(
+        f.ok(&["memory", "read", &id, "--repo", root])["cited_by"],
+        serde_json::json!([before[0]["id"]])
+    );
     f.bad(&["memory", "list", "--repo", f.home.to_str().unwrap()]);
 }
 
@@ -188,7 +250,6 @@ fn selected_versions_follow_the_task_through_all_roles_without_private_history()
     );
     let old = decide(&f, "credit", "Provide printed receipts.", &source);
     let other = decide(&f, "refunds", "Unrelated refunds.", &source);
-    f.set("mode", "ok");
     f.set("capture", "yes");
     let args = [
         "add",
@@ -223,6 +284,13 @@ fn selected_versions_follow_the_task_through_all_roles_without_private_history()
     assert_eq!(new["state"], "current");
     // The worker consumes the approved snapshot. No memory file is needed.
     fs::rename(f.home.join("memory.sqlite3"), f.home.join("moved.sqlite3")).unwrap();
+    let reopened = f.ok(&["show", &task["id"].to_string()]);
+    assert_eq!(
+        reopened["task"]["specs"],
+        serde_json::json!([{
+            "id": task["spec_ids"][0], "key": "credit", "title": "Terms", "text": "Provide printed receipts."
+        }])
+    );
     f.ok(&["resume"]);
     let done = f.once();
     assert_eq!(done["task"]["status"], "done", "{done}");
@@ -262,9 +330,7 @@ fn no_attachment_keeps_old_tasks_and_unrelated_work_private() {
     f.set("capture", "yes");
     f.ready("ok");
     let saved = f.home.join("queue.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
-    state["version"] = 8.into();
-    fs::write(&saved, serde_json::to_vec(&state).unwrap()).unwrap();
+    f.edit_state(|s| s["version"] = 8.into());
     let before = fs::read(&saved).unwrap();
     assert_eq!(f.ok(&["spec", "list"]).as_array().unwrap().len(), 1);
     assert_eq!(fs::read(&saved).unwrap(), before);

@@ -545,21 +545,13 @@ impl Panel {
             .child(label(entry.text.clone(), 16., INK))
             .child(small(format!("Saved {}", local_time(h.created_at))));
         let mut links = row().flex_wrap().gap(px(8.));
-        if let Some(id) = h.previous {
-            links = links.child(secondary(
-                "memory-previous",
-                "Previous version",
-                Act::Memory(MemoryAct::Read(id)),
-                cx,
-            ));
-        }
-        if let Some(id) = h.replaced_by {
-            links = links.child(secondary(
-                "memory-next",
-                "Newer version",
-                Act::Memory(MemoryAct::Read(id)),
-                cx,
-            ));
+        for (id, key, name) in [
+            (h.previous, "memory-previous", "Previous version"),
+            (h.replaced_by, "memory-next", "Newer version"),
+        ] {
+            if let Some(id) = id {
+                links = links.child(secondary(key, name, Act::Memory(MemoryAct::Read(id)), cx));
+            }
         }
         if h.previous.is_some() || h.replaced_by.is_some() {
             page = page.child(links);

@@ -4,11 +4,11 @@ Open **Queue → Needs you** to answer questions, inspect held checks, integrate
 
 ![A finished task in Needs you. Codex suggests rotating the paper while holding the ruler. The checklist still reads zero of two, and a passed check has one local file.](interface/verification.png)
 
-Under **Verification**, choose **Show files** beside a check to see what the host saved for that attempt. A screenshot can show where the ruler ended up. To check whether it stayed aligned throughout a turn, try the gesture yourself. **Codex suggests checking** highlights one behavior from the review. It leaves your checklist unchanged.
+Under **Verification**, choose **Show files** beside a check to see what the host saved for that attempt. A screenshot can show where the ruler ended up. To check whether it stayed aligned throughout a turn, try the gesture yourself. The reviewer can suggest one behavior to check. It leaves your checklist unchanged.
 
 Run `shiftkiln proof 1` to inspect the tree, earlier checks, missing evidence and local folders for task 1. On a recurring failure, **Save regression draft** prepares a private case at the starting commit for a project with an active [workflow](open-factory.md). It never launches a replay.
 
-**Later** sets an optional review aside. Choose **Show … in main or deferred** to find it again, or open **Finished** and choose **Restore review**. The CLI equivalents are `shiftkiln review 7 defer` and `shiftkiln review 7 restore`. Required approvals and correction drafts stay visible.
+**Defer review** sets an optional review aside. Choose **Show … in main or deferred** to find it again, or open **Finished** and choose **Restore review**. The CLI equivalents are `shiftkiln review 7 defer` and `shiftkiln review 7 restore`. Required approvals and correction drafts stay visible.
 
 The app checks up to 4,096 commits in each repository's local main branch. It refreshes on opening the inbox. A match only establishes ancestry. Reverts can change behavior, and a squash, missing branch or shallow history can hide an integration. Only your explicit acceptance can release a gate.
 
@@ -28,7 +28,7 @@ Only configure **trusted** projects and programs. A Try command runs with your p
 
 Click **Try** or run `shiftkiln try 1`. Shiftkiln verifies the linked worktree, named branch, full commit ID, parent, Git tree, staged content and working files. A missing checkout or unexpected edit stops the launch. Inspect **Show files** and **Check logs**. If a command exits with an error, **Show Try log** reveals its local output file. Shiftkiln leaves local edits alone. Git-ignored files and external build caches are outside the snapshot. Choose a command that rebuilds the app from this checkout.
 
-The command starts in the task worktree. It receives `SHIFTKILN_TASK_ID`, `SHIFTKILN_COMMIT` and a private output directory in `SHIFTKILN_TRY_DIR`. Prefer that directory for generated files. The ordinary build environment is restricted as for checks. Try keeps the last 128 KiB of combined output in `checks/<id>/try.log`. One Try command can run per queue. **Stop command**, closing the app that launched it, Control-C in the launching terminal or a one-hour timeout stops the foreground process group. A browser or app already opened independently can stay open.
+The command starts in the task worktree. It receives `SHIFTKILN_TASK_ID`, `SHIFTKILN_COMMIT` and a private output directory in `SHIFTKILN_TRY_DIR`. Prefer that directory for generated files. The ordinary build environment is restricted as for checks. Try keeps the last 128 KiB of combined output in `checks/<id>/try.log`. One Try command can run per queue. **Stop Try**, closing the app that launched it, Control-C in the launching terminal or a one-hour timeout stops the foreground process group. A browser or app already opened independently can stay open.
 
 ### iPhone Simulator
 
@@ -44,11 +44,11 @@ For a nested project, append `--project App/Paperfold.xcodeproj` or `--workspace
 
 Use **How to try it** on a new task to supply one action and expected result per line. The CLI equivalent is repeatable `--step`. Both agents see these steps. Without explicit steps, the normal implementation turn can suggest up to three `TRY:` lines. If none are available, the checklist uses the acceptance criteria or task title. No extra model turn is needed.
 
-Check the steps as you go. They survive a restart. **Accept** becomes available when all are checked. It records your decision locally. Automated checks, Codex approval and your decision stay separate. Acceptance never merges or pushes. By default, dependent work can start from a completed commit before you review it.
+Check the steps as you go. They survive a restart. **Accept revision** becomes available when all are checked. It records your decision locally. Automated checks, reviewer approval and your decision stay separate. Acceptance never merges or pushes. By default, dependent work can start from a completed commit before you review it.
 
 A [workflow with an acceptance gate](open-factory.md#route-a-task-and-wait-for-a-human) shows its question in task detail. New dependent work waits for your approval. A correction you explicitly queue can proceed immediately. If you request a fix, those dependents follow its reviewed commit and wait for your acceptance there. Other branches can continue. Restarting a review leaves already prepared worktrees pinned to their existing commits.
 
-**Check again** resets the decision and step checkmarks on the same commit. **Save guide** pins this scenario for the same repository. Choose it under **How to try it** when creating another task. A copied guide starts unchecked. To change the starting revision too, use **Build on an earlier task**.
+**Restart review** resets the decision and step checkmarks on the same commit. **Save guide** pins this scenario for the same repository. Choose it under **How to try it** when creating another task. A copied guide starts unchecked. To change the starting revision too, use **Build on an earlier task**.
 
 ```sh
 shiftkiln review 1
@@ -61,11 +61,11 @@ shiftkiln add 'Preserve alignment after zooming' --guide-from 1
 
 ## Send a correction
 
-Choose **Needs a fix**, select the failing step and describe the result. You can choose a local PNG or JPEG or use **Paste image**. The private copy is limited to 12 MiB. It stays outside the worktree. Only the text of the confirmed task goes to the agents with their usual project context. Include any important visual detail in your note.
+Choose **Report a problem**, describe the result and select the failing step. You can choose a local PNG or JPEG or use **Paste image**. The private copy is limited to 12 MiB. It stays outside the worktree. Only the text of the confirmed task goes to the agents with their usual project context. Include any important visual detail in your note.
 
 ![Feedback form for the second review step with a description of the ruler slipping during rotation.](interface/report.png)
 
-**Preview fix** or **⌘↩** saves a private draft. It includes the original commit, steps, failed step, observation, acceptance criteria and recipients. You can leave and come back, edit, or discard. Check the preview before choosing **Queue fix**. Only that confirmation creates a dependent task. If the implementer changes, edit and preview again. Discarding a draft removes its private screenshot copy and leaves the original file alone.
+**Preview fix** or **⌘↩** saves a private draft. It includes the original commit, steps, failed step, observation, acceptance criteria and recipients. Choose **Keep private** to return without sharing. Reopen the task to edit or discard the draft. Check the preview before choosing **Queue fix**. Only that confirmation creates a dependent task. If the implementer changes, edit and preview again. Discarding a draft removes its private screenshot copy and leaves the original file alone.
 
 ```sh
 shiftkiln review 1 draft --step 2 --note 'The left end slips when I rotate the paper.'
