@@ -316,10 +316,16 @@ I recommend A to keep the list visible.
     fs::write(&file, serde_json::to_vec(&sample)?)?;
     let mut ui = Screen::new(&store, 960., 880., out)?;
     ui.click("question")?;
+    ui.absent("retry")?;
+    ui.tab_to_setting("Your answer or retry note")?;
+    ui.insert("Start with the list.")?;
     ui.reach("toggle-design")?;
     ui.click("toggle-design")?;
     ui.absent("design-preview")?;
-    ui.require("retry")?;
+    ensure!(
+        ui.require("retry")?.label() == Some("Send and restart"),
+        "Closing the preview lost the answer"
+    );
     ensure!(
         store.read()?.task(t.id)?.needs_input(),
         "Preview changed the queue"
@@ -893,10 +899,7 @@ fn main() -> Result<()> {
     ui.key("cmd-shift-p")?;
     ensure!(store.read()?.paused, "Keyboard pause failed");
     ui.click("question")?;
-    ensure!(
-        ui.require("retry")?.label() == Some("Retry without answer"),
-        "Empty answer implies a reply"
-    );
+    ui.absent("retry")?;
     ui.absent("check-edits")?;
     ui.insert("Show recent searches first.")?;
     ui.key("enter")?;
@@ -1195,8 +1198,9 @@ fn verify_pending_inspection(
     refresh(&mut ui, &state)?;
     ui.key("cmd-2")?;
     ui.click(("event", 1_usize))?;
-    ui.require("retry")?;
+    ui.absent("retry")?;
     ui.insert("Keep this answer.")?;
+    ui.require("retry")?;
     ui.click(("event", 3_usize))?;
     ui.require("discard")?;
     state["events"].as_array_mut().unwrap().push(next.clone());
@@ -1757,15 +1761,16 @@ fn verify_states(store: &Store, fixture: &serde_json::Value, out: &Path) -> Resu
     )?;
     let mut question = Screen::new(store, 1072., 736., out)?;
     question.click("question")?;
-    question.click("retry")?;
-    let queued = store.read()?;
-    let unanswered = queued.task(4)?;
+    question.insert("   ")?;
+    question.absent("retry")?;
+    let held_question = store.read()?;
+    let unanswered = held_question.task(4)?;
     ensure!(
-        unanswered.status == shiftkiln::Status::Queued
+        unanswered.needs_input()
             && unanswered.phase == shiftkiln::Phase::Implement
             && unanswered.guidance.is_empty()
             && unanswered.previous_question.is_none(),
-        "Retry without an answer sent guidance"
+        "Whitespace cleared a pending question"
     );
     sample["tasks"][0]["blocker"] = serde_json::Value::Null;
     sample["tasks"][0]["phase"] = "check".into();

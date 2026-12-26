@@ -178,6 +178,8 @@ To evaluate a change to the worker guidance, keep the case and checks fixed. Aft
 
 ### Reading results
 
+In both report and compare, `owner_clarification` is true when the task has a nonblank owner note stored from a retry. Plain output marks that task ID with `(owner clarification)`. Neither command prints the note. A question alone leaves the flag false. A stored reply can change the agent’s input, but the flag cannot tell you whether the agent used it or whether other help occurred. It does not affect pairing, scores or deltas.
+
 Compare the same case, base and check setup across runs. Include unfinished work. The report retains per-case checks, failed checks, repairs, time spent in steps, provider attempts and token-report coverage after the 256-event Activity window rolls over. Time excludes queue waits and usage probes. A missing token report stays unknown. Counts cannot establish exact subscription savings.
 
 `--score` adds three local observations. `verified` becomes true after checks, review and commit or false on cancellation. `first_pass` describes a verified commit with one implementation and no repairs, failures, interruptions, questions or limits. `accepted` records an owner's acceptance or confirmed request for changes. Missing evidence is `null`. A held case can still be retried. A correction is a separate task. These observations use no grading model.

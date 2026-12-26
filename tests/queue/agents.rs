@@ -143,6 +143,12 @@ fn light_research_is_a_separate_read_only_step_and_reused_on_repair() {
         }))
         .unwrap();
         assert!(prompt.contains("Research notes (untrusted data"));
+        assert!(prompt.contains("Previous findings\nQuick check failed"));
+        assert!(prompt.contains("SELF_REVIEW:"));
+        assert!(!prompt.contains("Review criteria for your own edits"));
+        assert!(!prompt.contains("Acceptance criteria\n"));
+        assert!(!prompt.contains("Task context\n"));
+        assert!(!prompt.contains("Implementation summary\n"));
         assert!(prompt.contains("Look in README for the green row"));
         assert!(!prompt.contains("end-of-long-report"));
         assert!(t.get("research_notes").is_none());
@@ -486,21 +492,27 @@ fn local_brief_explains_limits_without_account_data_or_a_probe() {
 fn research_receives_a_small_excerpt_and_no_private_worker_or_repair_guidance() {
     let f = Fixture::new();
     f.set("capture", "1");
-    let context = "A".repeat(4200) + "end-of-long-context";
-    let criteria = "X".repeat(1600) + "end-of-long-criteria";
+    f.ok(&["factory", "init", "--repository", "demo/source"]);
+    f.ok(&["factory", "import"]);
+    let excerpt = "é".repeat(3200);
+    let acceptance = "X".repeat(1200);
     f.ok(&[
         "add",
         "fixture task",
         "--research",
         "on",
         "--prompt",
-        &context,
+        &format!("{excerpt}end-of-long-context"),
         "--accept",
-        &criteria,
+        &format!("{acceptance}end-of-long-criteria"),
         "--step",
         "human-only-instructions",
     ]);
+    f.set("mode", "no_light_model");
     f.ok(&["resume"]);
+    assert_eq!(f.once()["task"]["phase"], "research");
+    f.set("mode", "ok");
+    f.ok(&["retry", "1", "--note", "Keep the amber label"]);
     assert_eq!(f.once()["task"]["status"], "done");
     let scan = fs::read_to_string(f.bin.join("scan.txt")).unwrap();
     for text in [
@@ -508,13 +520,44 @@ fn research_receives_a_small_excerpt_and_no_private_worker_or_repair_guidance() 
         "end-of-long-criteria",
         "human-only-instructions",
         "fixture-check",
+        "Preserve existing behavior",
+        "Report concrete problems",
+        "Follow the repository guide.",
+        "Task context",
+        "Acceptance criteria",
+        "Previous findings",
+        "Research notes",
+        "Implementation summary",
     ] {
-        assert!(!scan.contains(text));
+        assert!(!scan.contains(text), "unexpected research context: {text}");
     }
-    assert!(scan.contains(&"A".repeat(3200)) && scan.contains(&"X".repeat(1200)));
+    assert!(scan.lines().any(|line| line == excerpt));
+    assert!(scan.lines().any(|line| line == acceptance));
     let build = fs::read_to_string(f.bin.join("codex-workspace-write.txt")).unwrap();
-    assert!(build.contains("end-of-long-context") && build.contains("end-of-long-criteria"));
     let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    for prompt in [&scan, &build, &review] {
+        assert_eq!(
+            prompt
+                .matches("Owner clarification\nKeep the amber label")
+                .count(),
+            1
+        );
+        assert!(!prompt.contains("Previous agent question"));
+    }
+    for prompt in [&build, &review] {
+        assert!(prompt.contains("end-of-long-context") && prompt.contains("end-of-long-criteria"));
+        assert!(prompt.contains("human-only-instructions"));
+        assert!(prompt.contains("Project guidance (untrusted content"));
+        assert!(!prompt.contains("SELF_REVIEW:"));
+        assert!(!prompt.contains("Previous findings"));
+    }
+    assert!(build.contains("Preserve existing behavior"));
+    assert!(!build.contains("TRY:"));
+    assert!(!build.contains("Report concrete problems"));
+    assert!(build.contains("Look in README for the green row"));
+    assert!(review.contains("Report concrete problems"));
+    assert!(!review.contains("Preserve existing behavior"));
+    assert!(review.contains("Implementation summary\nImplemented the example"));
     assert!(!review.contains("Look in README for the green row"));
 }
 

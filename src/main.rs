@@ -98,6 +98,9 @@ enum Action {
         /// Wait for an approved commit. Repeat for a combined base via integrate.
         #[arg(long)]
         after: Vec<u64>,
+        /// Choose the implementer for this task only.
+        #[arg(long)]
+        implementer: Option<Provider>,
         /// Reject the task if the selected implementer differs from this provider.
         #[arg(long)]
         expect_implementer: Option<Provider>,
@@ -209,7 +212,7 @@ enum Action {
         #[arg(long, value_enum)]
         provider: Provider,
     },
-    /// Requeue held work. A new note requests a fresh implementation and checks.
+    /// Requeue held work. Questions require --note, which restarts implementation and checks.
     Retry {
         id: u64,
         #[arg(long, default_value = "")]
@@ -447,6 +450,20 @@ fn status(store: &Store, as_json: bool) -> Result<()> {
         msg,
     )
 }
+fn usage_rows(windows: &[shiftkiln::Meter], separator: &str) -> String {
+    windows
+        .iter()
+        .map(|m| {
+            let reset = m
+                .resets_at
+                .map(local_time)
+                .unwrap_or_else(|| "unknown".into());
+            format!("{} · {}% used · resets {reset}", m.name, m.used)
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn usage_text(s: &State, provider: Provider) -> String {
     let quota = s.quota(provider);
     let name = provider.label();
@@ -457,18 +474,12 @@ fn usage_text(s: &State, provider: Provider) -> String {
             name.to_ascii_lowercase()
         );
     };
-    let rows = u
-        .windows
-        .iter()
-        .map(|m| {
-            let reset = m
-                .resets_at
-                .map(local_time)
-                .unwrap_or_else(|| "unknown".into());
-            format!("{} · {}% used · resets {reset}", m.name, m.used)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    measured_usage_text(provider, limit, u)
+}
+
+fn measured_usage_text(provider: Provider, limit: u8, u: &shiftkiln::Usage) -> String {
+    let name = provider.label();
+    let rows = usage_rows(&u.windows, "\n");
     format!(
         "{name} · {limit}% limit · measured {}\n{rows}",
         local_time(u.checked_at)
@@ -647,6 +658,7 @@ fn execute(cli: Cli) -> Result<()> {
             guide_from,
             key,
             after,
+            implementer,
             expect_implementer,
             expect_review,
             expect_research,
@@ -671,6 +683,7 @@ fn execute(cli: Cli) -> Result<()> {
                 key: key.as_deref(),
                 after: after.first().copied(),
                 also_after: after.get(1..).unwrap_or_default(),
+                implementer,
                 expected: expect_implementer,
                 expect_review,
                 expect_research: expect_research.map(|v| v == "on"),
@@ -1065,11 +1078,11 @@ fn execute(cli: Cli) -> Result<()> {
             status(&store, j)
         }
         Action::Usage { provider } => {
-            let u = store.refresh(provider)?;
+            let (u, limit) = store.refresh_with_limit(provider)?;
             emit(
                 j,
                 &json!({"provider":provider,"checked_at":u.checked_at,"windows":u.windows}),
-                usage_text(&store.read()?, provider),
+                measured_usage_text(provider, limit, &u),
             )
         }
         Action::RetryUsage { provider } => {

@@ -145,16 +145,14 @@ pub(super) fn parse(
             );
             let route = spec.local.route.unwrap_or_else(|| "default".into());
             check_route(&route)?;
-            ensure!(
-                !spec.title.trim().is_empty()
-                    && spec.title.len() <= 240
-                    && !spec.title.chars().any(char::is_control)
-                    && !spec.prompt.trim().is_empty()
-                    && spec.prompt.len() <= 32768
-                    && !spec.success_criteria.trim().is_empty()
-                    && spec.success_criteria.len() <= 4096,
-                "Check the title, prompt and success criteria in {key}"
-            );
+            crate::store::validate_task_text(
+                &spec.title,
+                &spec.prompt,
+                Some(&spec.success_criteria),
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("Check the title, prompt and success criteria in {key}")
+            })?;
             cases.push(Case {
                 id: case,
                 title: spec.title,
@@ -260,6 +258,9 @@ impl Factory {
             .iter()
             .filter(|c| case.is_none_or(|id| c.id == id))
         {
+            // Stored factories may predate validation of decoded instructions.
+            crate::store::validate_task_text(&c.title, &c.prompt, Some(&c.acceptance))
+                .map_err(|_| anyhow::anyhow!("Check benchmark case {suite}/{}", c.id))?;
             let route = variant.settings.as_ref().map_or(&c.route, |s| &s.route);
             let assignment = self.assign(route, provider)?;
             tasks.push(PlannedCase {
@@ -503,6 +504,7 @@ impl Benchmark {
         let mut row = serde_json::json!({"task":t.id,"run":self.run,"suite":self.suite,"case":self.case,
             "variant":self.variant,"checks":checks(&t.project),"factory":t.factory.as_ref().map(|f|f.summary()),"implementer":t.implementer,
             "base":t.source_commit,"commit":t.commit,"phase":t.phase,"status":t.status,
+            "owner_clarification":!t.guidance.trim().is_empty(),
             "running":state.is_active(t.id),"model_calls":self.calls(),"stats":self.stats});
         if score {
             row["score"] = self.score(t);

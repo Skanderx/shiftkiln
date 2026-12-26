@@ -178,7 +178,7 @@ To investigate a wait, run `shiftkiln audit`. The [read-only audit](docs/agent-c
 | `shiftkiln retry-usage --provider codex` · `shiftkiln retry-usage --provider claude` | After fixing the worker’s login, let it recheck just that provider. Keeps any pause, reset wait and other provider error. |
 | `shiftkiln init . --check 'npm test'` | Register or update a repository for future tasks. |
 | `shiftkiln add 'Improve errors' --after 1` | Start from task 1’s approved commit once available. |
-| `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry the held step. |
+| `shiftkiln retry 1 --note 'Preserve the empty state'` | Ask for a new implementation. Omit the note to retry a technical stop. Questions require an answer. |
 | `shiftkiln retry 1 --checks` | Queue existing edits on a task marked **Awaiting checks**. |
 | `shiftkiln cancel 1` | Cancel queued or held work. Files remain on disk. |
 | `shiftkiln plan` | See which branches are ready and which changes require an earlier commit. |

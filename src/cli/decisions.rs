@@ -1,7 +1,7 @@
 use super::emit;
 use anyhow::Result;
 use serde_json::{Value, json};
-use shiftkiln::{MainHistory, Provider, State, StepPlan, Store, local_time};
+use shiftkiln::{MainHistory, Provider, State, StepPlan, Store, UsageWait, local_time};
 
 pub(super) fn explanation(info: &StepPlan) -> String {
     let mut line = format!(
@@ -16,10 +16,31 @@ pub(super) fn explanation(info: &StepPlan) -> String {
         line.push_str(&format!(" · inspect #{id}"));
     }
     if let Some(at) = info.next_at {
-        line.push_str(&format!(" · {}", local_time(at)));
+        let label = if info.reason == "provider_wait" {
+            "next check "
+        } else {
+            ""
+        };
+        line.push_str(&format!(" · {label}{}", local_time(at)));
     }
     if !info.downstream.is_empty() {
         line.push_str(&format!(" · {} downstream", info.downstream.len()));
+    }
+    match &info.usage_wait {
+        Some(UsageWait::Recheck) => line.push_str(" · awaiting fresh usage"),
+        Some(UsageWait::Saved {
+            checked_at,
+            limit,
+            windows,
+            refresh,
+        }) => {
+            let checked = checked_at
+                .map(local_time)
+                .unwrap_or_else(|| "unknown".into());
+            let rows = super::usage_rows(windows, "\n      ");
+            line.push_str(&format!("\n      Saved usage · measured {checked} · {limit}% limit\n      {rows}\n      Refresh with {refresh}"));
+        }
+        None => {}
     }
     line
 }

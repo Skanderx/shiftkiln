@@ -469,9 +469,8 @@ impl Panel {
                 );
         }
         let empty = self.form.retry.read(cx).value().trim().is_empty();
-        let copy = if empty && t.needs_input() {
-            "Retry without answer"
-        } else if empty {
+        let needs_answer = t.needs_input();
+        let copy = if empty {
             match t.phase {
                 Phase::Check => "Retry full check",
                 Phase::QuickCheck => "Retry quick check",
@@ -481,7 +480,7 @@ impl Panel {
                 Phase::Integration => "Retry integration",
                 _ => "Retry this step",
             }
-        } else if t.needs_input() {
+        } else if needs_answer {
             "Send and restart"
         } else {
             "Restart with note"
@@ -499,14 +498,13 @@ impl Panel {
                 ))
             })
             .when(
-                t.status == Status::Held && (!t.can_check_edits() || self.retry_note),
+                t.status == Status::Held
+                    && (!needs_answer || !empty)
+                    && (!t.can_check_edits() || self.retry_note),
                 |s| s.child(primary("retry", copy, Act::Retry(id), cx)),
             )
             .when(
-                t.status == Status::Held
-                    && t.phase != Phase::Integration
-                    && !t.needs_input()
-                    && empty,
+                t.status == Status::Held && t.phase != Phase::Integration && !needs_answer && empty,
                 |s| {
                     let title = if self.retry_note {
                         "Hide note"

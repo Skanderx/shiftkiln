@@ -186,25 +186,26 @@ fn reject_submodules(dir: &Path, rev: &str) -> Result<()> {
     Ok(())
 }
 
+fn task_branch(id: u64) -> String {
+    format!("shiftkiln/task-{id}")
+}
+
+fn task_ref(id: u64) -> String {
+    format!("refs/heads/{}", task_branch(id))
+}
+
 pub fn prepare(repo: &Path, dir: &Path, id: u64, base: Option<&str>) -> Result<String> {
     let repo = root(repo)?;
     let base = match base {
         Some(hash) => {
-            oid(hash)?;
-            ensure!(
-                read(
-                    &repo,
-                    &["rev-parse", "--verify", &format!("{hash}^{{commit}}")]
-                )? == hash,
-                "Invalid base commit"
-            );
+            require_commit(&repo, hash).context("Invalid base commit")?;
             hash.to_owned()
         }
         None => source_commit(&repo)?,
     };
     reject_submodules(&repo, &base)?;
-    let branch = format!("shiftkiln/task-{id}");
-    let reference = format!("refs/heads/{branch}");
+    let branch = task_branch(id);
+    let reference = task_ref(id);
     ensure!(
         read(&repo, &["for-each-ref", "--format=%(refname)", &reference])?.is_empty(),
         "Task branch {branch} already exists"
@@ -236,7 +237,7 @@ pub fn prepare(repo: &Path, dir: &Path, id: u64, base: Option<&str>) -> Result<S
 }
 
 fn head(dir: &Path, id: u64) -> Result<String> {
-    let expected = format!("refs/heads/shiftkiln/task-{id}");
+    let expected = task_ref(id);
     let gitdir = PathBuf::from(read(dir, &["rev-parse", "--absolute-git-dir"])?);
     let link =
         fs::read_to_string(gitdir.join("gitdir")).context("Expected a linked task worktree")?;
@@ -462,7 +463,7 @@ pub fn finish(dir: &Path, id: u64, base: &str, tree: &str, title: &str) -> Resul
     verify(dir, id, base, tree)?;
     let commit = read(dir, &["commit-tree", tree, "-p", base, "-m", title])?;
     // Compare-and-swap the named task ref. Never follow HEAD to another branch.
-    let branch = format!("refs/heads/shiftkiln/task-{id}");
+    let branch = task_ref(id);
     read(dir, &["update-ref", "--no-deref", &branch, &commit, base])?;
     Ok(commit)
 }
@@ -489,6 +490,8 @@ pub fn committed(dir: &Path, id: u64, base: &str, tree: &str) -> Result<Option<S
         actual == format!("{tree} {base}"),
         "Unexpected commit on task branch"
     );
+    // The tip may have moved while we inspected the commit. Recheck it
+    // along with the current index and files before crediting this result.
     verify(dir, id, &commit, tree)?;
     Ok(Some(commit))
 }
@@ -576,6 +579,51 @@ mod tests {
         read(&dir, &["commit", "--allow-empty", "-qm", "Extra commit"])?;
         assert!(committed(&dir, 6, &base, &tree).is_err());
         assert!(check_base(&dir, 6, &first).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_requires_the_base_as_the_only_parent() -> Result<()> {
+        let (_home, repo, dir) = fixture()?;
+        let base = prepare(&repo, &dir, 8, None)?;
+        fs::write(dir.join("tracked"), "approved")?;
+        let tree = snapshot(&dir, 8, &base)?;
+        let commit = finish(&dir, 8, &base, &tree, "Task")?;
+        assert_eq!(committed(&dir, 8, &base, &tree)?.as_ref(), Some(&commit));
+
+        // Same tree and expected first parent, but an extra parent.
+        let merge = read(
+            &dir,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &base,
+                "-p",
+                &commit,
+                "-m",
+                "Merge",
+            ],
+        )?;
+        read(&dir, &["update-ref", "HEAD", &merge, &commit])?;
+        verify(&dir, 8, &merge, &tree)?;
+        assert!(committed(&dir, 8, &base, &tree).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_preserves_staged_drift_even_when_files_match() -> Result<()> {
+        let (_home, repo, dir) = fixture()?;
+        let base = prepare(&repo, &dir, 9, None)?;
+        fs::write(dir.join("tracked"), "approved")?;
+        let tree = snapshot(&dir, 9, &base)?;
+        finish(&dir, 9, &base, &tree, "Task")?;
+        fs::write(dir.join("tracked"), "later edit")?;
+        read(&dir, &["add", "tracked"])?;
+        fs::write(dir.join("tracked"), "approved")?;
+        assert!(committed(&dir, 9, &base, &tree).is_err());
+        assert_eq!(read(&dir, &["show", ":tracked"])?, "later edit");
+        assert_eq!(fs::read_to_string(dir.join("tracked"))?, "approved");
         Ok(())
     }
 

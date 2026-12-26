@@ -387,14 +387,34 @@ impl Active {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(default)]
     pub checked_at: i64,
     pub windows: Vec<Meter>,
 }
 
+impl Meter {
+    fn limits_at(&self, limit: u8, at: i64) -> bool {
+        self.used >= limit && self.resets_at.is_none_or(|end| end > at)
+    }
+}
+
 impl Usage {
+    pub(crate) fn limiting_windows(&self, limit: u8, at: i64) -> impl Iterator<Item = &Meter> {
+        self.windows.iter().filter(move |m| m.limits_at(limit, at))
+    }
+
     // Unknown resets never grant capacity. A past reset grants permission
     // only to *measure again*, never to start work using a cached result.
     pub fn wait_until(&self, limit: u8, at: i64) -> Result<Option<i64>> {
+        self.evaluate_windows(limit, at, |_| {})
+    }
+
+    fn evaluate_windows(
+        &self,
+        limit: u8,
+        at: i64,
+        mut on_wait: impl FnMut(&Meter),
+    ) -> Result<Option<i64>> {
         ensure!(
             !self.windows.is_empty(),
             "No usage windows. Check your login and refresh usage."
@@ -402,13 +422,12 @@ impl Usage {
         let mut reset = None;
         for w in &self.windows {
             ensure!(w.used <= 100, "Invalid usage reading. Refresh usage.");
-            if w.used >= limit {
+            if w.limits_at(limit, at) {
                 let end = w.resets_at.context(
                     "Usage reached the limit with no reset time. Refresh usage before resuming.",
                 )?;
-                if end > at {
-                    reset = Some(reset.unwrap_or(0).max(end));
-                }
+                reset = Some(reset.unwrap_or(0).max(end));
+                on_wait(w);
             }
         }
         Ok(reset)
@@ -448,31 +467,31 @@ pub(crate) enum Gate {
 
 impl Quota {
     pub(crate) fn gate(&self, at: i64) -> Gate {
+        self.gate_with_usage(at).0
+    }
+
+    // Only attribute a decision to the saved reading when the gate consulted it.
+    pub(crate) fn gate_with_usage(&self, at: i64) -> (Gate, Option<&Usage>) {
         if let Some(reason) = &self.blocker {
-            return Gate::Blocked(reason.clone());
+            return (Gate::Blocked(reason.clone()), None);
         }
         if let Some(retry) = &self.recheck
             && retry.at > at
         {
-            return Gate::Wait(retry.at, "Awaiting fresh usage".into());
+            return (Gate::Wait(retry.at, "Awaiting fresh usage".into()), None);
         }
         let Some(usage) = &self.usage else {
-            return Gate::Ready;
+            return (Gate::Ready, None);
         };
-        match usage.wait_until(self.limit, at) {
+        let mut reached = Vec::new();
+        let gate = match usage.evaluate_windows(self.limit, at, |m| {
+            reached.push(format!("{} at {}%", m.name, m.used));
+        }) {
             Ok(None) => Gate::Ready,
             Err(e) => Gate::Blocked(e.to_string()),
-            Ok(Some(end)) => {
-                let reached = usage
-                    .windows
-                    .iter()
-                    .filter(|m| m.used >= self.limit && m.resets_at.is_some_and(|t| t > at))
-                    .map(|m| format!("{} at {}%", m.name, m.used))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                Gate::Wait(end, reached)
-            }
-        }
+            Ok(Some(end)) => Gate::Wait(end, reached.join(" · ")),
+        };
+        (gate, Some(usage))
     }
 }
 
@@ -818,6 +837,19 @@ impl State {
         Ok(())
     }
 
+    fn ready_for_slot(&self, at: i64) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(move |t| {
+            !self.is_active(t.id) && self.eligible(t) && self.waiting_on(t, at).is_none()
+        })
+    }
+
+    // Decide before checking conflicts. Even a conflicting ready draft
+    // prevents opening a third worktree, but a blocked draft does not.
+    pub(crate) fn ready_prepared(&self, at: i64) -> impl Iterator<Item = &Task> {
+        self.ready_for_slot(at)
+            .filter(|t| t.phase != Phase::Prepare)
+    }
+
     /// Select a free step under the same policy used for single-task runs.
     /// Never speculate on a dependency. Keep one suite, one Git mutation
     /// and one admission per provider in flight, even across repositories.
@@ -839,22 +871,15 @@ impl State {
             return None;
         }
         let busy = self.task(active.id).ok()?;
-        let ready =
-            |t: &&Task| t.id != busy.id && self.eligible(t) && self.waiting_on(t, at).is_none();
         let compatible = |other: &&Task| {
             busy.conflict(other, self.required_provider(other, at))
                 .is_none()
         };
-        // Even a conflicting ready draft prevents opening a third worktree.
-        let mut candidates = self.tasks.iter().filter(ready);
-        let mut prepared = candidates
-            .clone()
-            .filter(|t| t.phase != Phase::Prepare)
-            .peekable();
+        let mut prepared = self.ready_prepared(at).peekable();
         if prepared.peek().is_some() {
             prepared.find(compatible)
         } else {
-            candidates.find(compatible)
+            self.ready_for_slot(at).find(compatible)
         }
         .map(|t| t.id)
     }
@@ -1083,5 +1108,81 @@ mod tests {
         assert!(u.wait_until(85, 10).is_err());
         u.windows.clear();
         assert!(u.wait_until(85, 10).is_err());
+    }
+
+    #[test]
+    fn quota_admission_tracks_only_outstanding_windows() {
+        let mut state = State::default();
+        let provider = Provider::Claude;
+        let meter = |name: &str, used, resets_at| Meter {
+            name: name.into(),
+            used,
+            resets_at,
+        };
+        let usage = Usage {
+            checked_at: 1,
+            windows: vec![
+                meter("weekly", 66, Some(45)),
+                meter("session", 65, Some(30)),
+                meter("other", 64, Some(60)),
+            ],
+        };
+        state.claude.limit = 65;
+        state.claude.usage = Some(usage.clone());
+        state.codex.usage = Some(usage);
+        for (at, reason) in [
+            (10, "weekly at 66% · session at 65%"),
+            (30, "weekly at 66%"),
+        ] {
+            assert_eq!(
+                state.provider_admission(provider, at),
+                ("waiting", Some(45))
+            );
+            assert!(matches!(state.claude.gate(at), Gate::Wait(_, text) if text == reason));
+        }
+        assert_eq!(
+            state.provider_admission(provider, 45),
+            ("probe_before_call", None)
+        );
+        assert_eq!(
+            state.provider_admission(Provider::Codex, 10),
+            ("probe_before_call", None)
+        );
+    }
+
+    #[test]
+    fn quota_admission_rejects_partial_or_missing_readings() {
+        let mut state = State::default();
+        let provider = Provider::Codex;
+        let meter = |used, resets_at| Meter {
+            name: "Test".into(),
+            used,
+            resets_at,
+        };
+        for windows in [
+            vec![],
+            vec![meter(90, Some(50)), meter(101, Some(60))],
+            vec![meter(90, Some(50)), meter(85, None)],
+        ] {
+            state.codex.usage = Some(Usage {
+                checked_at: 1,
+                windows,
+            });
+            assert_eq!(
+                state.provider_admission(provider, 10),
+                ("unavailable", None)
+            );
+        }
+        state.codex.recheck = Some(Recheck { at: 20, count: 1 });
+        assert_eq!(
+            state.provider_admission(provider, 10),
+            ("waiting", Some(20))
+        );
+        assert_eq!(
+            state.provider_admission(provider, 20),
+            ("unavailable", None)
+        );
+        state.codex.blocker = Some("Retry usage".into());
+        assert!(matches!(state.codex.gate(10), Gate::Blocked(text) if text == "Retry usage"));
     }
 }

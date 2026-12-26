@@ -67,6 +67,14 @@ pub(super) enum BenchAction {
     },
 }
 
+fn trial_label(row: &serde_json::Value) -> String {
+    let mut label = format!("#{}", row["task"]);
+    if row["owner_clarification"] == true {
+        label.push_str(" (owner clarification)");
+    }
+    label
+}
+
 pub(super) fn bench(store: &Store, action: BenchAction, j: bool) -> Result<()> {
     match action {
         BenchAction::Draft { id } => {
@@ -162,8 +170,9 @@ pub(super) fn bench(store: &Store, action: BenchAction, j: bool) -> Result<()> {
                     )
                 };
                 lines.push(format!(
-                    "{label} · #{} → #{} · {detail}",
-                    a["task"], b["task"]
+                    "{label} · {} → {} · {detail}",
+                    trial_label(a),
+                    trial_label(b)
                 ));
             }
             emit(
@@ -179,8 +188,8 @@ pub(super) fn bench(store: &Store, action: BenchAction, j: bool) -> Result<()> {
                 let text = |k: &str| row[k].as_str().unwrap_or("—");
                 let stats = &row["stats"];
                 let mut line = format!(
-                    "#{} · {} · {} / {} · {} · {} · {} ms · {} repairs",
-                    row["task"],
+                    "{} · {} · {} / {} · {} · {} · {} ms · {} repairs",
+                    trial_label(row),
                     text("run"),
                     text("suite"),
                     text("case"),

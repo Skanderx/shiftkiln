@@ -1,4 +1,4 @@
-//! Black-box checks drive the installed CLI contract. No network or sign-in.
+//! Black-box checks drive the built CLI contract. No network or sign-in.
 use serde_json::Value;
 use shiftkiln::{Store, now};
 use std::{
@@ -98,6 +98,11 @@ grep -q green example.txt
         f
     }
     fn cmd(&self, args: &[&str]) -> Command {
+        let mut p = self.plain_cmd();
+        p.arg("--json").args(args);
+        p
+    }
+    fn plain_cmd(&self) -> Command {
         let mut p = Command::new(env!("CARGO_BIN_EXE_shiftkiln"));
         let mut paths = vec![self.bin.clone()];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -115,9 +120,7 @@ grep -q green example.txt
             .env("OPENAI_API_KEY", "should-never-reach-cli")
             .env("CODEX_API_KEY", "should-never-reach-cli")
             .env("GITHUB_TOKEN", "should-never-reach-cli")
-            .env("OPENAI_BASE_URL", "should-never-reach-cli")
-            .arg("--json")
-            .args(args);
+            .env("OPENAI_BASE_URL", "should-never-reach-cli");
         p
     }
     fn spawn(&self, args: &[&str]) -> Child {
@@ -413,6 +416,70 @@ fn mid_turn_refusal_saves_work_and_waits_for_a_new_measurement() {
 }
 
 #[test]
+fn lower_codex_limit_during_probe_guards_dispatch_and_resume() {
+    let f = Fixture::new();
+    f.ready("ok");
+    f.ok(&["limit", "90"]);
+    let reset = now() + 7200;
+    f.set("reset", &reset.to_string());
+    f.set("used", "80");
+    f.set("week", "79");
+    f.set("wait", "1");
+    f.set("pause_at", "usage");
+    let worker = f
+        .cmd(&["run", "--once"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    f.until(|| f.calls() == "usage\n");
+    f.ok(&["limit", "80"]);
+    f.clear_wait();
+    parse(worker.wait_with_output().unwrap());
+
+    let plan = f.ok(&["plan", "--explain"]);
+    let info = &plan["tasks"][0]["explanation"];
+    assert!(plan["next_step"].is_null());
+    assert_eq!(info["reason"], "provider_wait");
+    assert_eq!(info["provider"], "codex");
+    assert_eq!(info["next_at"], reset);
+    let wait = &info["usage_wait"];
+    assert_eq!(wait["source"], "saved");
+    assert_eq!(wait["limit"], 80);
+    assert_eq!(
+        wait["windows"],
+        serde_json::json!([{"name":"5h","used":80,"resets_at":reset}])
+    );
+    assert_eq!(f.ok(&["status"])["usage"]["windows"][1]["used"], 79);
+    let task = f.ok(&["show", "1"]);
+    assert_eq!(task["task"]["status"], "queued");
+    assert_eq!(task["task"]["attempts"], 0);
+    assert_eq!(f.calls(), "usage\n");
+
+    // An early reset clears the saved wait, but cannot lift a manual pause.
+    f.ok(&["pause"]);
+    f.set("used", "2");
+    assert_eq!(f.ok(&["usage"])["windows"][0]["used"], 2);
+    assert_eq!(f.ok(&["run", "--once"])["worker"]["mode"], "paused");
+    assert_eq!(f.calls(), "usage\nusage\n");
+
+    // The worker must act on its own measurement even after a low refresh.
+    f.set("used", "80");
+    f.ok(&["resume"]);
+    assert_eq!(f.once()["task"]["attempts"], 0);
+    assert_eq!(f.calls(), "usage\nusage\nusage\n");
+    f.set("used", "2");
+    f.ok(&["usage"]);
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["attempts"], 1);
+    assert_eq!(
+        f.calls(),
+        "usage\nusage\nusage\nusage\nusage\nimplement\nquick\nusage\nreview\nfull\n"
+    );
+}
+
+#[test]
 fn manual_pause_during_probe_or_model_and_exclusive_worker_lease() {
     for step in ["usage", "implement"] {
         let f = Fixture::new();
@@ -703,8 +770,13 @@ fn review_refusal_resumes_only_review_and_stops_after_two_refusals() {
     f.ok(&["usage"]);
     f.once();
     assert_eq!(f.calls().matches("review").count(), 2);
-    f.ok(&["retry", "1"]);
-    assert_eq!(f.once()["task"]["status"], "done");
+    assert_eq!(f.ok(&["retry", "1"])["phase"], "review");
+    let done = f.once();
+    assert_eq!(done["task"]["status"], "done");
+    assert_eq!(done["task"]["tree"], second["task"]["tree"]);
+    assert_eq!(done["task"]["verification"]["reviewed"], true);
+    assert_eq!(f.calls().matches("review").count(), 3);
+    assert_eq!(f.calls().matches("quick").count(), 1);
     assert_eq!(f.calls().matches("full").count(), 1);
 }
 
@@ -828,6 +900,91 @@ fn selecting_an_implementer_preserves_queued_work_and_legacy_accounts() {
 }
 
 #[test]
+fn usage_reports_the_saved_reading_without_reopening_the_queue() {
+    use shiftkiln::local_time;
+    use std::os::unix::process::CommandExt;
+
+    let f = Fixture::new();
+    f.ok(&["usage"]); // Seed a stale reading and create the meter lock before masking reads.
+    f.ok(&["usage", "--provider", "claude"]);
+    let claude = f.ok(&["limit", "68"])["providers"]["claude"].clone();
+    f.edit_state(|s| s["blocker"] = "Owner retry required".into());
+    let queue = f.home.join("queue.json");
+    let scratch = tempfile::tempdir_in(&f.home).unwrap();
+    let args = ["usage", "--provider", "codex"];
+    for (json, used) in [(false, 17), (true, 23)] {
+        f.set("used", &used.to_string());
+        let mut cmd = f.plain_cmd();
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.args(args).env("TMPDIR", scratch.path());
+        // The existing queue is readable. The atomic replacement can be written
+        // through its open descriptor, but reopening it for display would fail.
+        // SAFETY: umask is async-signal-safe and affects only the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o477);
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        // The same mask can leave the probe's empty working directory unlistable.
+        for entry in fs::read_dir(scratch.path()).unwrap() {
+            fs::remove_dir(entry.unwrap().path()).unwrap();
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::metadata(&queue).unwrap().permissions().mode() & 0o400,
+            0
+        );
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let saved = fs::read(&queue).unwrap();
+        let status = f.ok(&["status"]);
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["worker"]["mode"], "paused");
+        assert_eq!(status["providers"]["claude"], claude);
+        let codex = &status["providers"]["codex"];
+        assert_eq!(codex["blocker"], "Owner retry required");
+        assert_eq!(codex["limit"], 68);
+        let reading = &codex["usage"];
+        assert_eq!(status["usage"], *reading);
+        let windows = &reading["windows"];
+        assert_eq!(windows[0]["used"], used);
+        assert_eq!(windows[1]["used"], 30);
+        let text = format!(
+            "Codex · 68% limit · measured {}\n5h · {used}% used · resets {}\n7d · 30% used · resets {}",
+            local_time(reading["checked_at"].as_i64().unwrap()),
+            local_time(windows[0]["resets_at"].as_i64().unwrap()),
+            local_time(windows[1]["resets_at"].as_i64().unwrap()),
+        );
+        if json {
+            assert_eq!(
+                parse(out),
+                serde_json::json!({
+                    "provider": "codex", "checked_at": reading["checked_at"], "windows": windows
+                })
+            );
+        } else {
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), text);
+        }
+        let plain = f.plain_cmd().arg("status").output().unwrap();
+        assert!(plain.status.success());
+        assert!(String::from_utf8(plain.stdout).unwrap().contains(&text));
+        assert_eq!(fs::read(&queue).unwrap(), saved);
+    }
+    assert_eq!(
+        f.calls(),
+        "usage\nclaude-auth\nclaude-usage\nusage\nusage\n"
+    );
+}
+
+#[test]
 fn claude_usage_reads_only_the_subscription_and_preserves_codex_meters() {
     let f = Fixture::new();
     f.ok(&["usage"]);
@@ -863,6 +1020,7 @@ fn claude_implements_and_repairs_the_change_codex_only_reviews() {
     let f = Fixture::new();
     f.ok(&["implementer", "claude"]);
     f.set("claude_mode", "review_repair");
+    f.set("capture", "yes");
     f.ready("revise_once");
     // A change of preference must never reroute a repair or the original task.
     f.ok(&["implementer", "codex"]);
@@ -870,6 +1028,12 @@ fn claude_implements_and_repairs_the_change_codex_only_reviews() {
     assert_eq!(t["task"]["status"], "done", "{t}");
     assert_eq!(t["task"]["attempts"], 2);
     assert_eq!(t["task"]["implementer"], "claude");
+    let repair = fs::read_to_string(f.bin.join("claude-implementation.txt")).unwrap();
+    let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
+    assert!(repair.contains("Previous findings\nReview findings"));
+    assert!(!repair.contains("Implemented with the Claude Code CLI"));
+    assert!(review.contains("Implemented with the Claude Code CLI"));
+    assert!(!review.contains("Review findings"));
     assert_eq!(
         f.calls(),
         "claude-auth\nclaude-usage\nclaude-implement\nquick\nusage\nreview\n".repeat(2) + "full\n"
@@ -1155,6 +1319,57 @@ fn claude_revises_a_failed_check_without_being_asked_to_run_shell_commands() {
 }
 
 #[test]
+fn task_implementer_survives_replay_and_retry_without_changing_other_submissions() {
+    let f = Fixture::new();
+    f.ok(&["implementer", "claude"]);
+    let draft = ["add", "another draft", "--expect-implementer", "claude"];
+    let request = [
+        "add",
+        "fixture task",
+        "--key",
+        "once",
+        "--implementer",
+        "codex",
+        "--expect-implementer",
+        "codex",
+    ];
+    let added = f.ok(&request);
+    assert_eq!(added["implementer"], "codex");
+    assert_eq!(f.ok(&["show", "1"])["task"]["implementer"], "codex");
+    assert_eq!(f.ok(&["status"])["implementer"], "claude");
+
+    let queue = f.home.join("queue.json");
+    let before = fs::read(&queue).unwrap();
+    f.bad(&[
+        "add",
+        "fixture task",
+        "--key",
+        "once",
+        "--implementer",
+        "claude",
+    ]);
+    f.bad(&[
+        "add",
+        "new task",
+        "--implementer",
+        "codex",
+        "--expect-implementer",
+        "claude",
+    ]);
+    f.bad(&["add", "new task", "--expect-implementer", "codex"]);
+    assert_eq!(fs::read(&queue).unwrap(), before);
+
+    assert_eq!(f.ok(&request)["id"], added["id"]);
+    assert_eq!(f.ok(&["add", "normal task"])["implementer"], "claude");
+    assert_eq!(f.ok(&draft)["implementer"], "claude");
+    f.set("mode", "noop");
+    f.ok(&["resume"]);
+    assert_eq!(f.once()["task"]["status"], "held");
+    assert_eq!(f.ok(&["retry", "1"])["implementer"], "codex");
+    assert_eq!(f.ok(&["status"])["implementer"], "claude");
+}
+
+#[test]
 fn submitting_for_a_specific_implementer_never_silently_changes_recipients() {
     let f = Fixture::new();
     f.bad(&["add", "fixture task", "--expect-implementer", "claude"]);
@@ -1357,17 +1572,41 @@ fn codex_can_request_input_during_implementation_or_review_without_spending_a_re
         assert!(!report["task"]["revised"].as_bool().unwrap());
         assert_eq!(f.ok(&["list"])[0]["needs_input"], true);
         assert_eq!(f.ok(&["status"])["needs_input"], 1);
+        let file = Path::new(report["worktree"].as_str().unwrap()).join("example.txt");
+        let before = f.calls();
+        f.bad(&["retry", "1"]);
+        f.bad(&["retry", "1", "--note", "   "]);
+        assert_eq!(f.once()["task"], report["task"]);
+        assert_eq!(f.calls(), before);
+
         f.set("mode", "ok");
-        f.ok(&["retry", "1"]);
+        let queued = f.ok(&["retry", "1", "--note", "Target macOS"]);
+        assert_eq!(queued["phase"], "implement");
+        assert_eq!(queued["needs_input"], false);
+        assert_eq!(f.ok(&["status"])["needs_input"], 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "green\n");
+        let restart = f.ok(&["show", "1"]);
+        let task = &restart["task"];
+        assert_eq!(
+            task["previous_question"],
+            report["task"]["blocker"]["reason"]
+        );
+        assert_eq!(task["guidance"], "Target macOS");
+        assert_eq!(task["tree"], "");
+        assert!(task["verification"]["quick_ms"].is_null());
+        assert_eq!(task["verification"]["reviewed"], false);
+        assert_eq!(
+            task["verification"]["recent"],
+            report["task"]["verification"]["recent"]
+        );
         let done = f.once();
         assert_eq!(done["task"]["status"], "done");
-        assert_eq!(f.ok(&["status"])["needs_input"], 0);
-        if phase == "review" {
-            assert_eq!(
-                f.calls(),
-                "usage\nimplement\nquick\nusage\nreview\nusage\nreview\nfull\n"
-            );
-        }
+        assert_eq!(done["task"]["attempts"], 2);
+        assert_ne!(done["task"]["tree"], report["task"]["tree"]);
+        assert_eq!(
+            f.calls(),
+            format!("{before}usage\nimplement\nquick\nusage\nreview\nfull\n")
+        );
     }
 }
 
@@ -1515,6 +1754,10 @@ grep -q green example.txt || exit 17
         let review = fs::read_to_string(f.bin.join("codex-read-only.txt")).unwrap();
         assert!(repair.contains("fixture-check quick, exit 17"), "{repair}");
         assert_eq!(repair.contains("must end with a newline"), share);
+        assert_eq!(repair.contains("Check hint (untrusted data)"), share);
+        assert!(!repair.contains("private-check-marker"));
+        assert!(!review.contains("Previous findings"));
+        assert!(!review.contains("exit 17"));
         assert!(!review.contains("must end with a newline"));
         assert!(!report.to_string().contains("private-check-marker"));
         assert!(
@@ -2139,6 +2382,54 @@ fn private_review_changes_reject_stale_inputs_and_remove_only_the_copy() {
 }
 
 #[test]
+fn offline_first_submission() {
+    let f = Fixture::new();
+    let queue = f.home.join("queue.json");
+    let before = fs::read(&queue).unwrap();
+    assert_eq!(f.ok(&["plan"])["tasks"], serde_json::json!([]));
+    assert_eq!(fs::read(&queue).unwrap(), before);
+
+    let status = f.ok(&["status"]);
+    assert_eq!(status["worker"]["worker_online"], false);
+    assert_eq!(status["factories"], serde_json::json!([]));
+    assert_eq!(status["implementer"], "codex");
+    assert_eq!(status["agents"]["review"], "independent");
+    assert_eq!(status["agents"]["research"], false);
+
+    fn submission<'a>(key: &'a str, factory: &'a str, provider: &'a str) -> Vec<&'a str> {
+        let mut args = vec!["add", "Restore keyboard focus after search", "--key", key];
+        args.extend([
+            "--expect-factory",
+            factory,
+            "--expect-implementer",
+            provider,
+        ]);
+        args.extend(["--expect-review", "independent", "--expect-research", "off"]);
+        args
+    }
+    let add = submission("search/focus", "", "codex");
+    let task = f.ok(&add);
+    assert_eq!(task["id"], 1);
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["implementer"], "codex");
+    assert_eq!(f.ok(&add)["id"], task["id"]);
+
+    // A fresh key exercises the new-task guards instead of replaying task 1.
+    let saved = fs::read(&queue).unwrap();
+    f.bad(&submission("search/other", "stale", "codex"));
+    f.bad(&submission("search/other", "", "claude"));
+    let plan = f.ok(&["plan"]);
+    assert_eq!(plan["ready"], serde_json::json!([1]));
+    assert_eq!(
+        plan["tasks"][0]["base"],
+        git(&f.repo, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(f.ok(&["list"]).as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(&queue).unwrap(), saved);
+    assert!(f.calls().is_empty());
+}
+
+#[test]
 fn plan_distinguishes_independent_git_bases_from_required_predecessors() {
     let f = Fixture::new();
     let head = git(&f.repo, &["rev-parse", "HEAD"]);
@@ -2172,24 +2463,69 @@ fn plan_distinguishes_independent_git_bases_from_required_predecessors() {
 
 #[test]
 fn parallel_selection_prefers_the_oldest_compatible_prepared_task() {
-    use shiftkiln::{Active, Phase::*};
+    use shiftkiln::{Active, Phase::*, WaitGraph};
 
     let f = Fixture::new();
     f.ready("ok");
     f.ok(&["add", "second fixture task"]);
     f.ok(&["add", "third fixture task"]);
+    f.ok(&["add", "fresh checkout"]);
     f.ok(&["parallel", "on"]);
     let mut state = Store::open(Some(f.home.clone())).unwrap().read().unwrap();
 
     // Exercise the public scheduling policy on a snapshot without racing a worker.
-    for (busy, older, newer, expected) in [
-        (Implement, Implement, QuickCheck, Some(3)),
-        (Check, QuickCheck, Implement, Some(3)),
-        (Commit, Commit, QuickCheck, Some(3)),
-        (Implement, QuickCheck, Commit, Some(2)),
-        (Implement, Implement, Implement, None),
-        (QuickCheck, Check, Prepare, None),
-        (QuickCheck, Prepare, Implement, Some(3)),
+    let graph = WaitGraph::new(&state);
+    for (busy, older, newer, expected, reasons) in [
+        (
+            Implement,
+            Implement,
+            QuickCheck,
+            Some(3),
+            ["provider_busy", "next", "provider_busy"],
+        ),
+        (
+            Check,
+            QuickCheck,
+            Implement,
+            Some(3),
+            ["check_busy", "next", "finish_open_work"],
+        ),
+        (
+            Commit,
+            Commit,
+            QuickCheck,
+            Some(3),
+            ["git_busy", "next", "git_busy"],
+        ),
+        (
+            Implement,
+            QuickCheck,
+            Commit,
+            Some(2),
+            ["next", "queue_order", "provider_busy"],
+        ),
+        (Implement, Implement, Implement, None, ["provider_busy"; 3]),
+        (
+            QuickCheck,
+            Check,
+            Prepare,
+            None,
+            ["check_busy", "finish_open_work", "finish_open_work"],
+        ),
+        (
+            QuickCheck,
+            Prepare,
+            Implement,
+            Some(3),
+            ["finish_open_work", "next", "finish_open_work"],
+        ),
+        (
+            QuickCheck,
+            Prepare,
+            Prepare,
+            Some(2),
+            ["next", "queue_order", "queue_order"],
+        ),
     ] {
         state.active = Some(Active {
             id: 1,
@@ -2201,6 +2537,15 @@ fn parallel_selection_prefers_the_oldest_compatible_prepared_task() {
         state.tasks[0].phase = busy;
         state.tasks[1].phase = older;
         state.tasks[2].phase = newer;
+        for (task, reason) in state.tasks[1..].iter().zip(reasons) {
+            let plan = state.explain(task, 1, &graph);
+            assert_eq!(
+                plan.reason, reason,
+                "{busy:?}, {older:?}, {newer:?}, #{}",
+                task.id
+            );
+            assert_eq!(plan.related, reason.ends_with("_busy").then_some(1));
+        }
         assert_eq!(
             state.next_step(1),
             expected,

@@ -3,3 +3,4 @@
 *.log
 *.sqlite*
 .env
+/xcrun_db

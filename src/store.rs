@@ -27,6 +27,8 @@ pub struct Submission<'a> {
     pub key: Option<&'a str>,
     pub after: Option<u64>,
     pub also_after: &'a [u64],
+    /// Optional task selection. `expected` only asserts the resulting choice.
+    pub implementer: Option<Provider>,
     pub expected: Option<Provider>,
     pub expect_review: Option<crate::ReviewMode>,
     pub expect_research: Option<bool>,
@@ -34,6 +36,51 @@ pub struct Submission<'a> {
     pub route: Option<&'a str>,
     /// Empty means the caller saw a repository without a definition.
     pub expect_factory: Option<&'a str>,
+}
+
+pub(crate) fn validate_task_text(
+    title: &str,
+    prompt: &str,
+    acceptance: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        acceptance.is_none_or(|criteria| plain_text(criteria, 4096)),
+        "Use 1–4096 bytes of acceptance criteria, or omit the field"
+    );
+    ensure!(
+        !title.trim().is_empty() && title.len() <= 240 && !title.chars().any(char::is_control),
+        "Use a single-line title of 1–240 bytes"
+    );
+    ensure!(
+        plain_text(prompt, 32_768),
+        "Use a task description of 1–32768 bytes"
+    );
+    Ok(())
+}
+
+impl Submission<'_> {
+    // The repository and key already match. Compare normalized content and
+    // resolved guide steps separately from assertions on the pinned plan.
+    fn matches_request(&self, task: &Task, steps: &[String]) -> bool {
+        let same_route = match &task.factory {
+            Some(factory) => factory.route.name == self.route.unwrap_or("default"),
+            None => self.route.is_none(),
+        };
+        same_route
+            && self.implementer.is_none_or(|p| p == task.implementer)
+            && task.title == self.title
+            && task.prompt == self.prompt
+            && task
+                .specs
+                .iter()
+                .map(|item| item.id)
+                .eq(self.specs.iter().copied())
+            && task.acceptance.as_deref() == self.acceptance
+            && task.steps == steps
+            && task.guide_from == self.guide_from
+            && task.after == self.after
+            && task.also_after == self.also_after
+    }
 }
 
 /// Callers cannot bypass approval or override a Git base through Submission.
@@ -413,6 +460,12 @@ impl Store {
 
     pub(crate) fn append(s: &mut State, input: Submission<'_>, origin: Origin<'_>) -> Result<Task> {
         let correction = matches!(origin, Origin::Correction);
+        let input = Submission {
+            title: input.title.trim(),
+            prompt: input.prompt.trim(),
+            acceptance: input.acceptance.map(str::trim),
+            ..input
+        };
         let Submission {
             repo,
             steps,
@@ -424,6 +477,7 @@ impl Store {
             key,
             after,
             also_after,
+            implementer,
             expected,
             expect_review,
             expect_research,
@@ -447,13 +501,7 @@ impl Store {
             );
             Ok(())
         };
-        let acceptance = acceptance.map(str::trim);
-        if let Some(criteria) = acceptance {
-            ensure!(
-                plain_text(criteria, 4096),
-                "Use 1–4096 bytes of acceptance criteria, or omit the field"
-            );
-        }
+        validate_task_text(title, prompt, acceptance)?;
         let check_provider = |actual| -> Result<()> {
             ensure!(
                 expected.is_none_or(|p| p == actual),
@@ -461,16 +509,6 @@ impl Store {
             );
             Ok(())
         };
-        let title = title.trim();
-        let prompt = prompt.trim();
-        ensure!(
-            !title.is_empty() && title.len() <= 240 && !title.chars().any(char::is_control),
-            "Use a single-line title of 1–240 bytes"
-        );
-        ensure!(
-            plain_text(prompt, 32_768),
-            "Use a task description of 1–32768 bytes"
-        );
         if let Some(k) = key {
             ensure!(
                 !k.trim().is_empty() && k.len() <= 128 && !k.chars().any(char::is_control),
@@ -536,19 +574,7 @@ impl Store {
                 .find(|t| t.key.as_deref() == Some(k) && t.project.root == project.root)
         {
             ensure!(
-                t.title == title
-                    && t.prompt == prompt
-                    && t.specs.iter().map(|item| item.id).eq(specs.iter().copied())
-                    && t.acceptance.as_deref() == acceptance
-                    && t.steps == steps
-                    && t.guide_from == guide_from
-                    && t.after == after
-                    && t.also_after == also_after
-                    && t.factory
-                        .as_ref()
-                        .map_or("default", |f| f.route.name.as_str())
-                        == route.unwrap_or("default")
-                    && (route.is_none() || t.factory.is_some()),
+                input.matches_request(t, &steps),
                 "That key belongs to a different task. Inspect it or use a new key."
             );
             check_provider(t.implementer)?;
@@ -556,7 +582,8 @@ impl Store {
             check_factory(t.factory.as_ref().map(|f| f.fingerprint.as_str()))?;
             return Ok(t.clone());
         }
-        check_provider(s.implementer)?;
+        let implementer = implementer.unwrap_or(s.implementer);
+        check_provider(implementer)?;
         let active = s.factories.get(&project.root);
         check_factory(active.map(|f| f.fingerprint.as_str()))?;
         ensure!(
@@ -571,13 +598,13 @@ impl Store {
                 pinned
                     .as_ref()
                     .and_then(|f| f.route.implementer)
-                    .is_none_or(|p| p == s.implementer),
+                    .is_none_or(|p| p == implementer),
                 "This correction requires the original route's implementer. Review provider settings."
             );
             pinned
         } else {
             active
-                .map(|f| f.assign(route.unwrap_or("default"), s.implementer))
+                .map(|f| f.assign(route.unwrap_or("default"), implementer))
                 .transpose()?
         };
         ensure!(
@@ -599,7 +626,7 @@ impl Store {
         };
         let task = Task {
             id,
-            implementer: s.implementer,
+            implementer,
             agents: if matches!(origin, Origin::New(_)) {
                 crate::AgentSettings {
                     research: research.unwrap_or(s.agents.research),
@@ -800,15 +827,21 @@ impl Store {
             ensure!(!s.is_active(id), "Wait for the current step to finish");
             let t = s.task_mut(id).context("No task with this ID")?;
             ensure!(t.status == Status::Held, "Only held tasks can be retried");
+            let note = note.trim();
+            let needs_answer = t.needs_input();
+            ensure!(
+                !needs_answer || !note.is_empty(),
+                "Answer the pending question with a retry note before restarting."
+            );
             // The same worktree is kept. A new instruction always goes through
             // implementation and fresh verification, never straight to commit.
-            if !note.trim().is_empty() {
+            if !note.is_empty() {
                 ensure!(t.phase!=Phase::Integration,"Retry the combined check without a note. To replace this base, cancel and requeue the task.");
                 if !t.base.is_empty() && t.phase != Phase::Research {
                     t.phase = Phase::Implement;
                 }
-                t.guidance = note.trim().into();
-                if t.needs_input() {
+                t.guidance = note.into();
+                if needs_answer {
                     t.previous_question = t.blocker.as_ref().map(|b| b.message().to_owned());
                 } else {
                     t.previous_question = None;
@@ -820,7 +853,7 @@ impl Store {
             }
             // Retrying an interrupted check is a local operation. A failed
             // rerun must not silently replenish a spent model repair.
-            let local_rerun = note.trim().is_empty()
+            let local_rerun = note.is_empty()
                 && matches!(t.phase, Phase::QuickCheck | Phase::Check)
                 && t.verification.last_check().is_some_and(|r| {
                     r.phase == t.phase
@@ -872,6 +905,11 @@ impl Store {
     }
 
     pub fn refresh(&self, provider: Provider) -> Result<Usage> {
+        self.refresh_with_limit(provider).map(|(usage, _)| usage)
+    }
+
+    /// Return the reading and the provider limit in effect when it was saved.
+    pub fn refresh_with_limit(&self, provider: Provider) -> Result<(Usage, u8)> {
         let guard = self.meter_lock(provider)?;
         guard.try_lock().with_context(|| {
             format!("A {} usage check is already in progress", provider.label())
@@ -885,7 +923,7 @@ impl Store {
             let quota = s.quota_mut(provider);
             quota.usage = Some(usage.clone());
             quota.recheck = None;
-            Ok(usage)
+            Ok((usage, quota.limit))
         })
     }
 }

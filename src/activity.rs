@@ -51,7 +51,9 @@ pub struct SessionStats {
     #[serde(default)]
     pub research: usize,
     pub elapsed_ms: u64,
+    /// Attempts with usage, including explicit zero reports.
     pub reports: usize,
+    /// Sum of reported usage only. None when no attempt reported usage.
     pub tokens: Option<Tokens>,
 }
 
@@ -195,28 +197,28 @@ impl Stats {
             StepOutcome::Interrupted => stats.interruptions += 1,
             StepOutcome::Passed | StepOutcome::SelfReviewed => {}
         }
-        match event.phase {
-            Phase::QuickCheck => stats.verification.quick.record(event.outcome),
-            Phase::Review => stats.verification.review.record(event.outcome),
-            Phase::Check => stats.verification.full.record(event.outcome),
-            _ => {}
-        }
-        let stage = match event.phase {
-            Phase::Implement => Some(&mut stats.implementation_ms),
-            Phase::Research => Some(&mut stats.research_ms),
-            Phase::Review => Some(&mut stats.review_ms),
-            Phase::QuickCheck => Some(&mut stats.quick_check_ms),
-            Phase::Check => Some(&mut stats.full_check_ms),
-            Phase::Integration => Some(&mut stats.integration_ms),
-            _ => None,
+        let (duration, is_check) = match event.phase {
+            Phase::Implement => (Some(&mut stats.implementation_ms), false),
+            Phase::Research => (Some(&mut stats.research_ms), false),
+            Phase::Review => {
+                stats.verification.review.record(event.outcome);
+                (Some(&mut stats.review_ms), false)
+            }
+            Phase::QuickCheck => {
+                stats.verification.quick.record(event.outcome);
+                (Some(&mut stats.quick_check_ms), true)
+            }
+            Phase::Check => {
+                stats.verification.full.record(event.outcome);
+                (Some(&mut stats.full_check_ms), true)
+            }
+            Phase::Integration => (Some(&mut stats.integration_ms), true),
+            Phase::Prepare | Phase::Commit => (None, false),
         };
-        if let Some(duration) = stage {
+        if let Some(duration) = duration {
             *duration = duration.saturating_add(ms);
         }
-        if matches!(
-            event.phase,
-            Phase::QuickCheck | Phase::Check | Phase::Integration
-        ) {
+        if is_check {
             stats.checks += 1;
             stats.check_ms = stats.check_ms.saturating_add(ms);
             if matches!(
@@ -242,5 +244,92 @@ impl Stats {
             sum.input = sum.input.saturating_add(tokens.input);
             sum.output = sum.output.saturating_add(tokens.output);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn partial_usage_is_scoped_to_retained_attempts_then_task() {
+        use Phase::*;
+        use Provider::*;
+        use StepOutcome::*;
+
+        let mut state = State::default();
+        let event = |id, phase, outcome, provider, ms, tokens| Event {
+            id,
+            phase,
+            outcome,
+            provider,
+            tokens,
+            at: 0,
+            seconds: 0,
+            elapsed_ms: Some(ms),
+            message: String::new(),
+        };
+        let usage = |input, output| Some(Tokens { input, output });
+        // Only this first report falls outside the queue-wide window.
+        state.record(event(1, Implement, Passed, Some(Codex), 99, usage(90, 9)));
+        for _ in 0..HISTORY_LIMIT - 8 {
+            state.record(event(3, Prepare, Legacy, None, 1, None));
+        }
+        for step in [
+            event(1, Implement, Passed, Some(Codex), 10, None),
+            event(2, Implement, Passed, Some(Codex), 20, usage(7, 2)),
+            event(1, QuickCheck, Revision, None, 30, None),
+            event(1, Implement, SelfReviewed, Some(Codex), 40, usage(0, 0)),
+            event(2, Review, Passed, Some(Claude), 50, usage(8, 3)),
+            event(1, Review, Passed, Some(Claude), 60, None),
+            event(1, Check, Passed, None, 70, None),
+            event(1, Integration, Failed, None, 80, None),
+        ] {
+            state.record(step);
+        }
+
+        let all = state.stats(None);
+        assert_eq!(
+            (all.steps, all.legacy_steps, all.elapsed_ms),
+            (256, 248, 608)
+        );
+        let codex = all.providers.codex;
+        assert_eq!(
+            (codex.attempts, codex.reports, codex.elapsed_ms),
+            (3, 2, 70)
+        );
+        assert_eq!(codex.tokens, usage(7, 2));
+        let claude = all.providers.claude;
+        assert_eq!(
+            (claude.attempts, claude.reports, claude.elapsed_ms),
+            (2, 1, 110)
+        );
+        assert_eq!(claude.tokens, usage(8, 3));
+
+        let task = state.stats(Some(1));
+        assert_eq!((task.steps, task.elapsed_ms, task.revisions), (6, 290, 1));
+        assert_eq!(
+            (task.checks, task.failed_checks, task.check_ms),
+            (3, 2, 180)
+        );
+        assert_eq!((task.implementation_ms, task.review_ms), (50, 60));
+        assert_eq!(
+            (task.quick_check_ms, task.full_check_ms, task.integration_ms),
+            (30, 70, 80)
+        );
+        assert_eq!(task.verification.quick.changes_requested, 1);
+        assert_eq!(task.verification.full.passed, 1);
+        assert_eq!(task.verification.full.no_verdict, 0);
+        assert_eq!(task.verification.review.passed, 1);
+        assert_eq!(
+            serde_json::to_value(task.providers).unwrap(),
+            json!({
+                "codex": {"attempts":2,"reviews":0,"research":0,"self_reviews":1,
+                    "elapsed_ms":50,"reports":1,"tokens":{"input":0,"output":0}},
+                "claude": {"attempts":1,"reviews":1,"research":0,"self_reviews":0,
+                    "elapsed_ms":60,"reports":0,"tokens":null}
+            })
+        );
     }
 }
